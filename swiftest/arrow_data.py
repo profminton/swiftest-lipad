@@ -1023,17 +1023,6 @@ class SwiftestArrowStore:
         self._ledger_cache = ak.Array(_table_to_record_layout(tbl, record_name="SwiftestLedgerEntry", vector_cols={"L"}))
         return self._ledger_cache
 
-    def _conservation_table(self) -> Any | None:
-        """``conservation.arrows``, or for output of format version 2 the conservation columns of ``frames.arrows``."""
-        tbl = self._read_stream_table("conservation.arrows")
-        if tbl is not None:
-            return tbl
-        frames_tbl = self._read_stream_table("frames.arrows")
-        if frames_tbl is None or "KE_orbit" not in frames_tbl.schema.names:
-            return None
-        names = frames_tbl.schema.names
-        return frames_tbl.select(["frame_id", "time"] + [c for c in CONSERVATION_COLUMNS if c in names])
-
     @property
     def bodies(self) -> Any:
         """

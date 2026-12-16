@@ -941,7 +941,8 @@ contains
       !! Team size for a massive body pair kernel. These kernels give each thread its own acceleration buffer and add the
       !! buffers in thread order, so the team size sets the summation order and so the last bits of the accelerations.
       !! It therefore depends only on the pair count and the thread limit (OMP_NUM_THREADS), never on timing as
-      !! omp_tuning_nthreads does: a run gives the same result every time it is run with the same OMP_NUM_THREADS.
+      !! omp_tuning_nthreads does: a run gives the same result every time it is run with the same OMP_NUM_THREADS. It is
+      !! 1 or the full team, never a size in between, so the thread pool keeps one size (see omp_tuning_nthreads).
       implicit none
       integer(I8B), intent(in) :: npairs
          !! Number of pairs the kernel computes
@@ -950,7 +951,8 @@ contains
 
       nt = 1_I4B
       !$ if (omp_in_parallel()) return
-      !$ nt = int(max(1_I8B, min(int(omp_tuning_max_threads(), I8B), npairs / PAIRS_PER_THREAD)), I4B)
+      ! Serial, or the full team once there is work for two threads; never a size in between (see omp_tuning_nthreads)
+      !$ if (npairs >= 2_I8B * PAIRS_PER_THREAD) nt = omp_tuning_max_threads()
 
       return
    end function pair_nthreads
@@ -1025,18 +1027,8 @@ contains
             call pl%accel_int(param)
             ! The bodies' field accelerations, less the central body's reflex (cb%aobl)
             if (param%lnon_spherical_cb) call pl%accel_non_spherical_cb(self, t)
-            ! Non-gravitational forces are recorded on their own, so that the energy ledger can book the work they do (see
-            ! swiftest_util_book_ledger_kick_system)
-            if (param%lradiation) call pl%accel_radiation(self, param)
-            if (param%lextra_force) then
-               if (param%lenergy) call self%begin_ledger_accel(pl)
-               call pl%accel_user(self, param, t)
-               if (param%lenergy) then
-                  if (self%ledger_id_user_force == 0) self%ledger_id_user_force = self%get_ledger_id("user_force")
-                  call self%end_ledger_accel(pl, self%ledger_id_user_force)
-               end if
-            end if
-            if (param%lext_pert) call swiftest_ext_pert_accel_pl(self, param, t, lbary=.false.)
+            ! Radiation, the user-defined force and the external perturbers
+            call swiftest_kick_accel_extra_pl(pl, self, param, t, lbary=.false.)
          end if
          ! The reflex of the central body's figure, from the massive bodies just above
          aoblcb(:) = cb%aobl(:)
@@ -1092,6 +1084,66 @@ contains
 
       return
    end subroutine swiftest_kick_accel_total_system
+
+
+   module subroutine swiftest_kick_accel_extra_pl(pl, nbody_system, param, t, lbary)
+      !! author: David A. Minton
+      !!
+      !! Adds to pl%ah the accelerations of the massive bodies from radiation, the user-defined force and the external
+      !! perturbers, in that order. The user-defined force is recorded on its own, so that the kick can book the work it does
+      !! into the energy ledger (see swiftest_util_book_ledger_kick_system).
+      implicit none
+      ! Arguments
+      class(swiftest_pl),           intent(inout) :: pl
+         !! Swiftest massive body object (nbody_system%pl)
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
+      class(swiftest_parameters),   intent(inout) :: param
+         !! Current run configuration parameters
+      real(DP),                     intent(in)    :: t
+         !! Current time
+      logical,                      intent(in)    :: lbary
+         !! The integrator kicks barycentric velocities (passed to the external perturbers)
+
+      if (param%lradiation) call pl%accel_radiation(nbody_system, param)
+      if (param%lextra_force) then
+         if (param%lenergy) call nbody_system%begin_ledger_accel(pl)
+         call pl%accel_user(nbody_system, param, t)
+         if (param%lenergy) then
+            if (nbody_system%ledger_id_user_force == 0) &
+               nbody_system%ledger_id_user_force = nbody_system%get_ledger_id("user_force")
+            call nbody_system%end_ledger_accel(pl, nbody_system%ledger_id_user_force)
+         end if
+      end if
+      if (param%lext_pert) call swiftest_ext_pert_accel_pl(nbody_system, param, t, lbary=lbary)
+
+      return
+   end subroutine swiftest_kick_accel_extra_pl
+
+
+   module subroutine swiftest_kick_accel_extra_tp(tp, nbody_system, param, t, lbary)
+      !! author: David A. Minton
+      !!
+      !! Adds to tp%ah the accelerations of the test particles from the user-defined force and the external perturbers, in
+      !! that order.
+      implicit none
+      ! Arguments
+      class(swiftest_tp),           intent(inout) :: tp
+         !! Swiftest test particle object (nbody_system%tp)
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
+      class(swiftest_parameters),   intent(inout) :: param
+         !! Current run configuration parameters
+      real(DP),                     intent(in)    :: t
+         !! Current time
+      logical,                      intent(in)    :: lbary
+         !! The integrator kicks barycentric velocities (passed to the external perturbers)
+
+      if (param%lextra_force) call tp%accel_user(nbody_system, param, t)
+      if (param%lext_pert) call swiftest_ext_pert_accel_tp(nbody_system, param, t, lbary=lbary)
+
+      return
+   end subroutine swiftest_kick_accel_extra_tp
 
 
    module subroutine swiftest_kick_accel_velocity_system(self, param, t)
