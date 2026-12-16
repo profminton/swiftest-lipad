@@ -42,14 +42,15 @@ INTEGRATOR_FORTRAN_NAMES = {
     "regularized mixed variable symplectic": "rmvs",
     "wisdom-holman method": "whm",
     "democratic heliocentric": "helio",
-    "symba-ringmoons": "ringmoons",
+    "ringmoons": "ringmoons",
+    "ringmoons_symba": "ringmoons-symba",
     "symba-lipad": "lipad",
     "t+u 4th order": "tu4",
     "ias15": "ias15",
 }
 
 # Integrators built on SyMBA: they share its GMTINY split, rotation, and conservation tracking
-SYMBA_FAMILY = frozenset({"symba", "ringmoons", "lipad"})
+SYMBA_FAMILY = frozenset({"symba", "ringmoons", "ringmoons-symba", "lipad"})
 
 # The default value is Prof. Minton's Brimley/Cocoon line crossing date (aka MBCL)
 _mbday = datetime.date.fromisoformat("1976-08-05")

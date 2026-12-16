@@ -74,7 +74,7 @@ class Simulation:
         clean: bool = False,
         dask: bool = False,
         codename: Literal["Swiftest", "Swifter", "Swift"] = "Swiftest",
-        integrator: Literal["symba", "rmvs", "whm", "helio", "ringmoons", "lipad", "tu4", "ias15"] | None = None,
+        integrator: Literal["symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad", "tu4", "ias15"] | None = None,
         coarray: bool = False,
         verbose: bool = True,
         **kwargs: Any,
@@ -379,7 +379,7 @@ class Simulation:
         if len(kwargs) > 0:
             self.set_parameter(**kwargs)
 
-        if self.integrator == "ringmoons":
+        if self._is_ringmoons_integrator:
             self._ring = SwiftestDataset()
             self.param["RING_FILE"] = self.ring_file.name
 
@@ -638,6 +638,19 @@ class Simulation:
                     stacklevel=2,
                 )
             return
+
+        # Seeds can only become SyMBA bodies when MIN_GMFRAG is positive (the Fortran parameter reader makes the same switch)
+        if self.integrator == "ringmoons-symba":
+            min_gmfrag = self.param.get("MIN_GMFRAG", -1.0)
+            if min_gmfrag < 0.0 and self.param.get("COLLISION_MODEL") == "FRAGGLE":
+                min_gmfrag = self.param.get("GMTINY", 0.0)
+            if min_gmfrag <= 0.0:
+                warnings.warn(
+                    "MIN_GMFRAG <= 0, so seeds cannot become SyMBA bodies. Switching the integrator from "
+                    "ringmoons-symba to ringmoons.",
+                    stacklevel=2,
+                )
+                self.integrator = "ringmoons"
 
         if self.param.get("YORP", False):
             if not self.param["CHK_CLOSE"]:
@@ -1270,7 +1283,7 @@ class Simulation:
         codename : {"Swiftest", "Swifter", "Swift"}, default "Swiftest"
             Name of the n-body code that will be used.
             Parameter input file equivalent is None
-        integrator : {"symba","rmvs","whm","helio","ringmoons","lipad","tu4","ias15"}, default "symba"
+        integrator : {"symba","rmvs","whm","helio","ringmoons","ringmoons-symba","lipad","tu4","ias15"}, default "symba"
             Name of the n-body integrator that will be used when executing a run.
             Parameter input file equivalent is None
         t0 : float, default 0.0
@@ -1640,7 +1653,7 @@ class Simulation:
     def set_integrator(
         self,
         codename: None | Literal["Swiftest", "Swifter", "Swift"] = None,
-        integrator: Literal["symba", "rmvs", "whm", "helio", "ringmoons", "lipad", "tu4", "ias15"] | None = None,
+        integrator: Literal["symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad", "tu4", "ias15"] | None = None,
         mtiny: float | None = None,
         gmtiny: float | None = None,
         ias15_epsilon: float | None = None,
@@ -1654,7 +1667,7 @@ class Simulation:
         codename : {"swiftest", "swifter", "swift"}, optional
             The name of the code to use. Case-insensitive valid options are swiftest, swifter, and swift. Currently only swiftest is
             is supported for excuting runs with the run() method.
-        integrator : {"symba","rmvs","whm","helio","ringmoons","lipad","tu4","ias15"}, optional
+        integrator : {"symba","rmvs","whm","helio","ringmoons","ringmoons-symba","lipad","tu4","ias15"}, optional
             Name of the n-body integrator that will be used when executing a run.
         mtiny : float, optional
             The minimum mass of fully interacting bodies. Bodies below this mass interact with the larger bodies,
@@ -2184,7 +2197,7 @@ class Simulation:
 
             if rotation is not None:
                 if self.integrator in SYMBA_FAMILY:
-                    if not rotation:
+                    if not rotation and verbose:
                         warnings.warn(
                             "SyMBA always tracks rotation: rotation=False is ignored",
                             stacklevel=2,
@@ -2215,7 +2228,7 @@ class Simulation:
             elif not getattr(self, "_energy_explicit", False):
                 self.param["ENERGY"] = False
 
-            if self.integrator == "ringmoons":
+            if self._is_ringmoons_integrator:
                 tides = True
 
             if compute_conservation_values is not None:
@@ -5602,7 +5615,7 @@ class Simulation:
         if is_arrow_type(init_cond_file_type) or is_arrow_dataset_dir(init_cond_file):
             with SwiftestArrowStore(init_cond_file) as store:
                 self.init_cond = store.to_xarray(kind="data")
-                if self.integrator == "ringmoons" and store.ring is not None:
+                if self._is_ringmoons_integrator and store.ring is not None:
                     self.ring = store.ring
         elif "NETCDF" in init_cond_file_type:
             param_tmp = self.param.copy()
@@ -5800,10 +5813,10 @@ class Simulation:
                 self._arrow_store = SwiftestArrowStore(param_tmp["BIN_OUT"])
                 if not getattr(self, "_integrator_explicit", True):
                     # Python writes its own integrator names here, the Fortran writer its long ones ("Wisdom-Holman
-                    # Method", "SyMBA-RINGMOONS", ...)
+                    # Method", "RINGMOONS_SyMBA", ...)
                     meta_integ = str(self._arrow_store.metadata.get("integrator", "")).strip().lower()
                     meta_integ = constants.INTEGRATOR_FORTRAN_NAMES.get(meta_integ, meta_integ)
-                    if meta_integ in {"symba", "rmvs", "whm", "helio", "ringmoons", "lipad", "tu4", "ias15"}:
+                    if meta_integ in {"symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad", "tu4", "ias15"}:
                         self.integrator = meta_integ
                 self._data = SwiftestDataset()
                 self._collisions = SwiftestDataset()
@@ -6206,7 +6219,7 @@ class Simulation:
         if codename == "Swiftest":
             infile_name = Path(self.simdir) / param.get("NC_IN", "init_cond.swiftest")
             if is_arrow_type(self.param["IN_TYPE"]):
-                ring_to_write = self.ring if (self.integrator == "ringmoons" and len(self.ring) > 1) else None
+                ring_to_write = self.ring if (self._is_ringmoons_integrator and len(self.ring) > 1) else None
                 param_tmp = param.copy()
                 param_tmp["OUT_FORM"] = param["IN_FORM"]
                 frame = io.select_active_from_frame(self.init_cond, param_tmp, framenum=0)
@@ -6218,7 +6231,7 @@ class Simulation:
                     ring_ds=ring_to_write,
                     verbose=verbose,
                 )
-                if self.integrator == "ringmoons":
+                if self._is_ringmoons_integrator:
                     param["RING_FILE"] = str(param["NC_IN"])
             else:
                 io.swiftest_xr2infile(
@@ -6244,7 +6257,7 @@ class Simulation:
         elif verbose:
             warnings.warn(f"Saving to {codename} not supported", stacklevel=2)
 
-        if self.integrator == "ringmoons" and len(self.ring) > 1 and not is_arrow_type(self.param["IN_TYPE"]):
+        if self._is_ringmoons_integrator and len(self.ring) > 1 and not is_arrow_type(self.param["IN_TYPE"]):
             io.swiftest_xr2infile(
                 ds=self.ring, param=param, in_type=self.param["IN_TYPE"], infile_name=self.ring_file, verbose=verbose
             )
@@ -6441,13 +6454,13 @@ class Simulation:
             shutil.rmtree(self.simdir, ignore_errors=True)
             self.init_cond = SwiftestDataset()
             self.data = SwiftestDataset()
-            if self.integrator == "ringmoons":
+            if self._is_ringmoons_integrator:
                 self.ring = SwiftestDataset()
             return
         else:
             self.init_cond.load()
             self.init_cond.close()
-            if self.integrator == "ringmoons":
+            if self._is_ringmoons_integrator:
                 self.ring.load()
                 self.ring.close()
 
@@ -7006,7 +7019,7 @@ class Simulation:
     @property
     def integrator(self) -> str:
         """
-        Literal["symba","rmvs","whm","helio","ringmoons","lipad","tu4","ias15"]: The name of the integrator used in the simulation. Currently supports "symba", "rmvs", "whm", "helio", "ringmoons", "lipad" (SyMBA-LIPAD), "tu4" and "ias15".
+        Literal["symba","rmvs","whm","helio","ringmoons","ringmoons-symba","lipad","tu4","ias15"]: The name of the integrator used in the simulation. Currently supports "symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad" (SyMBA-LIPAD), "tu4" and "ias15".
         """
         return self._integrator
 
@@ -7015,15 +7028,23 @@ class Simulation:
         if not isinstance(value, str):
             raise TypeError("Integrator value must be a string")
 
-        valid_integrator = ["symba", "rmvs", "whm", "helio", "ringmoons", "lipad", "tu4", "ias15"]
-        if value.lower() not in valid_integrator:
+        valid_integrator = ["symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad", "tu4", "ias15"]
+        value = value.lower().replace("_", "-")
+        if value not in valid_integrator:
             raise ValueError(
                 f"{value} is not a valid integrator. Valid options are ",
                 ",".join(valid_integrator),
             )
 
-        self._integrator = value.lower()
+        self._integrator = value
         return
+
+    @property
+    def _is_ringmoons_integrator(self) -> bool:
+        """
+        bool: True if the integrator is one of the Ringmoons variants ("ringmoons" or "ringmoons-symba"), which carry a ring and seeds.
+        """
+        return self.integrator in ("ringmoons", "ringmoons-symba")
 
     @property
     def codename(self) -> str:
