@@ -45,6 +45,7 @@ INTEGRATOR_FORTRAN_NAMES = {
     "symba-ringmoons": "ringmoons",
     "symba-lipad": "lipad",
     "t+u 4th order": "tu4",
+    "ias15": "ias15",
 }
 
 # Integrators built on SyMBA: they share its GMTINY split, rotation, and conservation tracking
