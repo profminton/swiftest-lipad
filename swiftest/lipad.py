@@ -8,15 +8,22 @@ as published by the Free Software Foundation, either version 3 of the License, o
 The settings of the SyMBA-LIPAD integrator (``integrator="lipad"``), a reimplementation of LIPAD, the Lagrangian
 Integrator for Planetary Accretion and Dynamics of Levison, Duncan & Thommes (2012, AJ 144, 119).
 
+Importing this module (``swiftest`` does) registers the integrator with :func:`swiftest.extensions.register_integrator`,
+which makes ``Simulation(integrator="lipad")`` and the ``lipad_*`` keyword arguments work, and adds
+:meth:`Simulation.set_lipad <set_lipad>` and :meth:`Simulation.get_lipad <get_lipad>` to the ``Simulation`` class.
+
 Each setting is one ``LIPAD_*`` key of the parameter file. The table below gives, for each keyword argument of
 :meth:`swiftest.Simulation.set_lipad`, its key and its type. Values are in the simulation's units unless noted.
 """
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
+from .extensions import register_integrator
 from .io import _str2bool
+from .simulation import Simulation
 
 #: Keyword argument of ``set_lipad`` -> (parameter-file key, type, description)
 LIPAD_SETTINGS: dict[str, tuple[str, type, str]] = {
@@ -363,3 +370,134 @@ def coerce_lipad_value(arg: str, value: Any) -> Any:
     if arg == "collision_kernel" and text not in _KERNEL_VALUES:
         raise ValueError(f"{key} must be one of {', '.join(_KERNEL_VALUES)}, not {value!r}")
     return text
+
+
+def set_lipad(sim: Simulation, mass_embryo: float | None = None, **kwargs: Any) -> dict[str, Any]:
+    """
+    Sets the parameters of the SyMBA-LIPAD integrator (``integrator="lipad"``). Returns a dictionary of the parameters
+    that were set. Called as the method ``sim.set_lipad(...)``, and by :meth:`swiftest.Simulation.set_parameter` with the
+    ``lipad_*`` keyword arguments.
+
+    SyMBA-LIPAD reimplements LIPAD, the Lagrangian Integrator for Planetary Accretion and Dynamics of Levison, Duncan &
+    Thommes (2012, AJ 144, 119). Bodies below ``GMTINY`` are tracers, each standing for many planetesimals of one size,
+    and bodies at or above ``gmembryo`` are full embryos. Each argument sets one ``LIPAD_*`` key of the parameter file;
+    arguments left out keep their current value, and keys never set take the integrator's defaults. Values are in the
+    simulation's units. The same settings can be passed to :meth:`swiftest.Simulation.set_parameter` or to the
+    ``Simulation`` constructor with a ``lipad_`` prefix, as in ``lipad_gas_density0``.
+
+    Parameters
+    ----------
+    sim : Simulation
+        The simulation
+    mass_embryo : float, optional
+        Mass at or above which a body is a full embryo. Sets ``gmembryo`` to ``G * mass_embryo``; give one or the
+        other.
+    **kwargs : Any
+        Any of the settings in :data:`swiftest.lipad.LIPAD_SETTINGS`:
+
+        - ``gmembryo``: G*mass at or above which a body is a full embryo (default 100 GMTINY)
+        - ``density_ps``: bulk density of planetesimals (default 3000 kg/m^3)
+        - ``radius_ps_init``: planetesimal radius of tracers given none of their own
+        - ``radius_frag_min``, ``radius_dust``: smallest fragment radius (default 1 m) and dust radius (30 micron)
+        - ``nstat_ratio``: N-body steps per statistical step (default 3)
+        - ``nbin_r``, ``nbin_s``, ``rmin_disk``, ``rmax_disk``: bins and edges of the disk field
+        - ``isolation_ch``: isolation spacing in mutual Hill radii
+        - ``qstar_q0``, ``qstar_alpha``, ``qstar_b``, ``qstar_beta``, ``qstar_radius_ref``: the Q*_D power laws
+        - ``collisional_damping``, ``viscous_stirring``, ``dynamical_friction``, ``fragmentation``: process switches
+        - ``gas_density0`` (zero for no gas), ``gas_density_index``, ``gas_scale_height0``, ``gas_flare``,
+          ``gas_r_ref``, ``gas_rin``, ``gas_rout``, ``gas_tdecay``, ``gas_t_shutoff``, ``gas_dt_shutoff``,
+          ``gas_gamma``, ``gas_drag``: the gas disk
+        - ``type1`` (default off), ``type1_ca``, ``type1_ce``, ``type1_edge_width``, ``type1_ca_edge``,
+          ``type1_gmmin``, ``type1_gmmax``, ``type1_rhill_off``: Type I migration and damping by the gas disk
+        - ``gaps`` (default off), ``gaps_alpha``, ``gaps_repulsive``, ``gaps_edamp``: gaps opened in the gas disk by
+          embryos and sub-embryos; with gaps on, ``type1_gmmax`` cannot be set, since the gaps decide which bodies
+          are too big for Type I
+        - ``self_gravity`` (default off), ``self_gravity_nphi``: radial self-gravity of the tracer disk by the
+          particle-mesh method on the annuli of the disk field
+        - ``drag_ts_split``, ``drag_ts_terminal``: stopping-time thresholds of the three drag regimes
+        - ``dust``: ``"DYNAMIC"`` to follow dust tracers, ``"DISCARD"`` to remove them as LIPAD does
+        - ``migration``, ``migration_dt``, ``migration_nhill``, ``migration_navg``: planetesimal-driven migration of
+          sub-embryos (default on, evaluated every 25 y from encounters of 7 Hill radii, averaged over 15)
+        - ``embryo_fragmentation`` (default off), ``emfrag_gmmax``, ``emfrag_rhill``, ``emfrag_restitution_n``,
+          ``emfrag_restitution_t``, ``emfrag_generate``, ``emfrag_vfrag``: LIPAD's collision model for embryos and
+          sub-embryos, which can bounce, erode, or be disrupted, with the ejecta turned into new tracers; it replaces
+          the collision model, which must be ``"merge"``
+
+        Other keyword arguments are ignored, so that :meth:`swiftest.Simulation.set_parameter` can pass all of its
+        arguments here.
+
+    Returns
+    -------
+    lipad_dict : dict
+        The ``LIPAD_*`` entries of the parameter dictionary that were set
+    """
+    verbose = kwargs.pop("verbose", sim.verbose)
+    updates = {arg: val for arg, val in kwargs.items() if arg in LIPAD_SETTINGS and val is not None}
+    if mass_embryo is not None:
+        if "gmembryo" in updates:
+            raise ValueError("Give mass_embryo or gmembryo, not both")
+        updates["gmembryo"] = sim.GU * mass_embryo
+    if updates and sim.integrator != "lipad" and verbose:
+        warnings.warn("LIPAD settings are only used by the lipad integrator.", stacklevel=2)
+
+    lipad_dict = {}
+    for arg, val in updates.items():
+        key = LIPAD_SETTINGS[arg][0]
+        sim.param[key] = coerce_lipad_value(arg, val)
+        lipad_dict[key] = sim.param[key]
+    if verbose:
+        for key, val in lipad_dict.items():
+            print(f"{LIPAD_KEYS[key]:<{sim._getter_column_width}} {val}")
+    return lipad_dict
+
+
+def get_lipad(sim: Simulation, arg_list: str | list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+    """
+    Returns the ``LIPAD_*`` entries of the parameter dictionary that are set. Called as the method ``sim.get_lipad()``,
+    and by :meth:`swiftest.Simulation.get_parameter` for a simulation that uses the lipad integrator.
+
+    Parameters
+    ----------
+    sim : Simulation
+        The simulation
+    arg_list : str or list of str, optional
+        Settings to return, named as the arguments of :func:`set_lipad`. Default is all that are set.
+    **kwargs : Any
+        Ignored, so that :meth:`swiftest.Simulation.get_parameter` can pass all of its arguments here.
+
+    Returns
+    -------
+    lipad_dict : dict
+        The requested ``LIPAD_*`` entries that are set
+    """
+    verbose = kwargs.pop("verbose", sim.verbose)
+    if arg_list is None:
+        args = list(LIPAD_SETTINGS)
+    else:
+        args = [arg_list] if isinstance(arg_list, str) else list(arg_list)
+    lipad_dict = {
+        LIPAD_SETTINGS[a][0]: sim.param[LIPAD_SETTINGS[a][0]] for a in args if a in LIPAD_SETTINGS and LIPAD_SETTINGS[a][0] in sim.param
+    }
+    if verbose:
+        for key, val in lipad_dict.items():
+            print(f"{LIPAD_KEYS[key]:<{sim._getter_column_width}} {val}")
+    return lipad_dict
+
+
+#: The integrator as the Python side knows it: its name, its Fortran name (written to metadata.json), its parameter-file
+#: keys and keyword arguments, and the per-body planetesimal size columns of pl_states.arrows
+LIPAD_INTEGRATOR = register_integrator(
+    "lipad",
+    "SyMBA-LIPAD",
+    family="symba",
+    param_prefix="LIPAD",
+    param_keys={key: f"lipad_{arg}" for key, arg in LIPAD_KEYS.items()},
+    setter=set_lipad,
+    getter=get_lipad,
+    extra_kwargs=("lipad_mass_embryo",),
+    pl_state_columns=("mass_ps", "radius_ps"),
+)
+
+# The setter and getter are also methods of Simulation, as sim.set_lipad(...) and sim.get_lipad(...)
+Simulation.set_lipad = set_lipad
+Simulation.get_lipad = get_lipad
