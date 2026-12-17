@@ -80,7 +80,7 @@ submodule(lipad) s_lipad_stir
 
 contains
 
-   module subroutine lipad_stir_viscous_system(self, param, t, dt)
+   module subroutine lipad_stir_viscous_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Excites the random velocities of tracers through gravitational encounters with planetesimals of their own size or
@@ -92,8 +92,10 @@ contains
       !! on the order of the tracers or the number of threads.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -113,7 +115,7 @@ contains
       if (dt <= 0.0_DP) return
       if (.not. self%lipad_param%lviscous_stirring) return
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       if (self%disk%nmember == 0) return
@@ -128,7 +130,7 @@ contains
 
       !$omp parallel do default(shared) schedule(dynamic) private(i)
       do i = 1, npl
-         call stir_one(self, pl, param, i, dt, key, step_word, sini, dv(:, i), tir(i), dlzk(:, i), lkicked(i))
+         call stir_one(self, nbody_system, pl, param, i, dt, key, step_word, sini, dv(:, i), tir(i), dlzk(:, i), lkicked(i))
       end do
       !$omp end parallel do
 
@@ -145,13 +147,13 @@ contains
          end do
       end do
       call lipad_collide_restore_lz(self%disk, pl, dlz, dv, lkicked)
-      call self%apply_kicks(param, dv, lkicked, "viscous_stirring")
+      call self%apply_kicks(nbody_system, param, dv, lkicked, "viscous_stirring")
 
       return
    end subroutine lipad_stir_viscous_system
 
 
-   subroutine stir_one(self, pl, param, i, dt, key, step_word, sini, dv, tir, dlzk, lkicked)
+   subroutine stir_one(self, nbody_system, pl, param, i, dt, key, step_word, sini, dv, tir, dlzk, lkicked)
       !! author: David A. Minton
       !!
       !! Finds and applies the encounters of one tracer with the planetesimals of each size bin no smaller than its own,
@@ -159,8 +161,10 @@ contains
       !! writes nothing shared, so it can run in parallel over tracers.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(in)  :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(in) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(in) :: nbody_system
+         !! Swiftest nbody system object
       class(lipad_pl),            intent(in)  :: pl
          !! LIPAD massive body object
       class(swiftest_parameters), intent(in)  :: param
@@ -214,7 +218,7 @@ contains
       is_t = self%disk%bin_s(s_t)
       tir = ir
 
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       cphi = pl%rh(1, i) / rcyl
       sphi = pl%rh(2, i) / rcyl
       z = pl%rh(3, i)

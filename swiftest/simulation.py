@@ -26,7 +26,7 @@ import numpy as np
 import numpy.typing as npt
 import xarray as xr
 
-from . import constants, init_cond, io, legacy, tool
+from . import constants, extensions, init_cond, io, legacy, tool
 from .arrow_data import (
     BODY_GRAVITY_FILENAME,
     HAS_ARROW_STACK,
@@ -37,9 +37,8 @@ from .arrow_data import (
     is_arrow_type,
     write_arrow_init_cond,
 )
-from .constants import SYMBA_FAMILY
+from .constants import IntegratorName
 from .data import SwiftestDataset
-from .lipad import LIPAD_KEYS, LIPAD_SETTINGS, coerce_lipad_value
 from .migrate import MigrationReport, detect_legacy_simulation, migrate_simulation
 from .physical_properties import get_physical_properties
 
@@ -74,7 +73,7 @@ class Simulation:
         clean: bool = False,
         dask: bool = False,
         codename: Literal["Swiftest", "Swifter", "Swift"] = "Swiftest",
-        integrator: Literal["symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad", "tu4", "ias15"] | None = None,
+        integrator: IntegratorName | str | None = None,
         coarray: bool = False,
         verbose: bool = True,
         **kwargs: Any,
@@ -135,9 +134,9 @@ class Simulation:
             the legacy format is detected automatically: its inputs (and, with `read_data`, its binary output) are
             loaded without modifying `simdir`, ready for inspection or for :meth:`~swiftest.Simulation.convert`.
             See also :meth:`~swiftest.Simulation.from_legacy`.
-        integrator : {"symba", "rmvs", "whm", "helio", "ringmoons", "lipad", "tu4", "ias15"}, optional
-            The integrator to use. Defaults to "symba" for new simulations; for an existing or legacy simulation it
-            defaults to the integrator recorded in (or inferred from) its files.
+        integrator : str, optional
+            The integrator to use (see :attr:`integrator` for the names). Defaults to "symba" for new simulations; for an
+            existing or legacy simulation it defaults to the integrator recorded in (or inferred from) its files.
         coarray : bool, default False
             If true, will employ Coarrays on test particle structures to run in single program/multiple data parallel mode.
             In order to use this capability, Swiftest must be compiled for Coarray support. Only certain integrators can use
@@ -179,8 +178,9 @@ class Simulation:
         self._restart = False
         self._external_perturbers: Simulation | None = None
 
-        # Define a dictionary that maps parameter names used in `param.in` files to arguments passed to Simulation() and `set_parameter()`
-        self._param_to_argument = {
+        # Define a dictionary that maps parameter names used in `param.in` files to arguments passed to Simulation() and
+        # `set_parameter()`. The `_param_to_argument` property adds those of registered integrators.
+        self._builtin_param_to_argument = {
             "T0": "t0",
             "TSTART": "tstart",
             "TSTOP": "tstop",
@@ -236,7 +236,6 @@ class Simulation:
             "YARKOVSKY_MODEL": "yarkovsky_model",
             "YARKOVSKY_RHO_CP": "yarkovsky_rho_cp",
             "YARKOVSKY_SCHACH": "yarkovsky_schach",
-            **{key: f"lipad_{arg}" for key, arg in LIPAD_KEYS.items()},
         }
 
         # Define default parameters
@@ -412,7 +411,7 @@ class Simulation:
         output_dir: os.PathLike | str | None = None,
         *,
         codename: Literal["Swift", "Swifter"] | None = None,
-        integrator: Literal["symba", "rmvs", "whm", "helio", "ringmoons", "lipad", "tu4", "ias15"] | None = None,
+        integrator: IntegratorName | str | None = None,
         param_file: os.PathLike | str = "param.in",
         start_file: os.PathLike | str | None = None,
         gmtiny: float | None = None,
@@ -440,8 +439,8 @@ class Simulation:
             (preserving the original legacy ``param.in`` by writing ``param.swiftest.in``).
         codename : {"Swift", "Swifter"}, optional
             Legacy code format; auto-detected when omitted.
-        integrator : {"symba", "rmvs", "whm", "helio", "ringmoons", "lipad", "tu4", "ias15"}, optional
-            Target Swiftest integrator; inferred from legacy flags when omitted.
+        integrator : str, optional
+            Target Swiftest integrator (see :attr:`integrator`); inferred from legacy flags when omitted.
         param_file : path-like or str, default "param.in"
             Legacy parameter filename inside ``source_dir``.
         start_file : path-like or str, optional
@@ -1243,11 +1242,8 @@ class Simulation:
         }
 
         tstep_out = None
-        if (
-            arg_list is None
-            or "tstep_out" in arg_list
-            or "istep_out" in arg_list
-            and ("ISTEP_OUT" in self.param and "DT" in self.param)
+        if (arg_list is None or "tstep_out" in arg_list or "istep_out" in arg_list) and (
+            "ISTEP_OUT" in self.param and "DT" in self.param
         ):
             istep_out = self.param["ISTEP_OUT"]
             dt = self.param["DT"]
@@ -1283,8 +1279,8 @@ class Simulation:
         codename : {"Swiftest", "Swifter", "Swift"}, default "Swiftest"
             Name of the n-body code that will be used.
             Parameter input file equivalent is None
-        integrator : {"symba","rmvs","whm","helio","ringmoons","ringmoons-symba","lipad","tu4","ias15"}, default "symba"
-            Name of the n-body integrator that will be used when executing a run.
+        integrator : str, default "symba"
+            Name of the n-body integrator that will be used when executing a run (see :attr:`integrator`).
             Parameter input file equivalent is None
         t0 : float, default 0.0
             The reference time for the start of the simulation. Defaults is 0.0.
@@ -1575,7 +1571,7 @@ class Simulation:
         if "verbose" in kwargs:
             self.verbose = kwargs.pop("verbose")
 
-        valid_args = list(self._param_to_argument.values()) + [
+        builtin_args = list(self._builtin_param_to_argument.values()) + [
             "codename",
             "integrator",
             "coarray",
@@ -1593,8 +1589,8 @@ class Simulation:
             "minimum_fragment_mass",
             "nfrag_reference_mass",
             "ephemeris_date",
-            "lipad_mass_embryo",
         ]
+        valid_args = builtin_args + extensions.extension_kwargs()
 
         unrecognized = [k for k, v in kwargs.items() if k not in valid_args]
         if len(unrecognized) > 0:
@@ -1610,9 +1606,11 @@ class Simulation:
         param_dict.update(self.set_output_files(**kwargs))
         param_dict.update(self.set_distance_range(**kwargs))
         param_dict.update(self.set_feature(**kwargs))
-        lipad_kwargs = {k.removeprefix("lipad_"): v for k, v in kwargs.items() if k.startswith("lipad_")}
-        if lipad_kwargs:
-            param_dict.update(self.set_lipad(verbose=kwargs.get("verbose", self.verbose), **lipad_kwargs))
+        # Arguments of registered integrators go to their setters; the built-in arguments are never theirs
+        ext_kwargs = {k: v for k, v in kwargs.items() if k not in builtin_args}
+        if ext_kwargs:
+            for ext in extensions.registered_integrators():
+                param_dict.update(ext.set(self, ext_kwargs, self.verbose))
 
         # Non-returning setters
         if "ephemeris_date" in kwargs:
@@ -1645,6 +1643,15 @@ class Simulation:
         param_dict.update(self.get_output_files(**kwargs))
         param_dict.update(self.get_distance_range(**kwargs))
         param_dict.update(self.get_feature(**kwargs))
+        ext = extensions.get_extension(self.integrator)
+        if ext is not None:
+            arg_list = kwargs.get("arg_list")
+            if isinstance(arg_list, str):
+                arg_list = [arg_list]
+            if arg_list is not None:
+                arg_list = [a for a in arg_list if a in ext.kwargs]
+            if arg_list is None or arg_list:
+                param_dict.update(ext.get(self, arg_list, kwargs.get("verbose", self.verbose)))
 
         self.get_ephemeris_date(**kwargs)
 
@@ -1653,7 +1660,7 @@ class Simulation:
     def set_integrator(
         self,
         codename: None | Literal["Swiftest", "Swifter", "Swift"] = None,
-        integrator: Literal["symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad", "tu4", "ias15"] | None = None,
+        integrator: IntegratorName | str | None = None,
         mtiny: float | None = None,
         gmtiny: float | None = None,
         ias15_epsilon: float | None = None,
@@ -1667,8 +1674,8 @@ class Simulation:
         codename : {"swiftest", "swifter", "swift"}, optional
             The name of the code to use. Case-insensitive valid options are swiftest, swifter, and swift. Currently only swiftest is
             is supported for excuting runs with the run() method.
-        integrator : {"symba","rmvs","whm","helio","ringmoons","ringmoons-symba","lipad","tu4","ias15"}, optional
-            Name of the n-body integrator that will be used when executing a run.
+        integrator : str, optional
+            Name of the n-body integrator that will be used when executing a run (see :attr:`integrator`).
         mtiny : float, optional
             The minimum mass of fully interacting bodies. Bodies below this mass interact with the larger bodies,
             but not each other (SyMBA only). Only mtiny or gmtiny is accepted, not both.
@@ -1705,8 +1712,8 @@ class Simulation:
 
         if mtiny is not None or gmtiny is not None:
             if verbose:
-                if self.integrator not in SYMBA_FAMILY:
-                    warnings.warn("mtiny and gmtiny are only used by SyMBA and the integrators built on it.", stacklevel=2)
+                if not self._acts_as_symba:
+                    warnings.warn("mtiny and gmtiny are only used by SyMBA.", stacklevel=2)
                 if mtiny is not None and gmtiny is not None:
                     warnings.warn("Only set mtiny or gmtiny, not both. Using gmtiny", stacklevel=2)
 
@@ -1784,7 +1791,7 @@ class Simulation:
                 key = valid_var[arg]
                 if key in integrator_dict:
                     if arg == "gmtiny":
-                        if self.integrator in SYMBA_FAMILY:
+                        if self._in_symba_family:
                             print(f"{arg:<{self._getter_column_width}} {integrator_dict[key]} {self.DU_name}^3 / {self.TU_name}^2 ")
                             print(f"{'mtiny':<{self._getter_column_width}} {integrator_dict[key] / self.GU} {self.MU_name}")
                     else:
@@ -2083,7 +2090,7 @@ class Simulation:
             if collision_model is not None:
                 collision_model = collision_model.upper()
                 fragmentation = collision_model in fragmentation_models
-                if self.codename != "Swiftest" and self.integrator not in SYMBA_FAMILY and fragmentation:
+                if self.codename != "Swiftest" and not self._in_symba_family and fragmentation:
                     if verbose:
                         warnings.warn(
                             "Fragmentation is only available on Swiftest SyMBA and its Ringmoons variant.",
@@ -2196,7 +2203,7 @@ class Simulation:
                 update_list.append("radiation")
 
             if rotation is not None:
-                if self.integrator in SYMBA_FAMILY:
+                if self._acts_as_symba or self.integrator == "ringmoons":
                     if not rotation and verbose:
                         warnings.warn(
                             "SyMBA always tracks rotation: rotation=False is ignored",
@@ -2223,7 +2230,7 @@ class Simulation:
                 self.param["ROTATION"] = True
                 update_list.append("rotation")
 
-            if self.integrator in SYMBA_FAMILY:
+            if self._in_symba_family:
                 self.param["ENERGY"] = True
             elif not getattr(self, "_energy_explicit", False):
                 self.param["ENERGY"] = False
@@ -2232,7 +2239,7 @@ class Simulation:
                 tides = True
 
             if compute_conservation_values is not None:
-                if self.integrator in ("symba", "lipad"):
+                if self._acts_as_symba:
                     if not compute_conservation_values and verbose:
                         warnings.warn(
                             "Energy, angular momentum, and mass conservation values are computed by default for SyMBA. This option is ignored",
@@ -2383,107 +2390,6 @@ class Simulation:
                     print(f"{arg:<{self._getter_column_width}} NOT SET")
 
         return feature_dict
-
-    def set_lipad(self, mass_embryo: float | None = None, **kwargs: Any) -> dict[str, Any]:
-        """
-        Sets the parameters of the SyMBA-LIPAD integrator (``integrator="lipad"``). Returns a dictionary of the parameters
-        that were set.
-
-        SyMBA-LIPAD reimplements LIPAD, the Lagrangian Integrator for Planetary Accretion and Dynamics of Levison, Duncan &
-        Thommes (2012, AJ 144, 119). Bodies below ``GMTINY`` are tracers, each standing for many planetesimals of one size,
-        and bodies at or above ``gmembryo`` are full embryos. Each argument sets one ``LIPAD_*`` key of the parameter file;
-        arguments left out keep their current value, and keys never set take the integrator's defaults. Values are in the
-        simulation's units. The same settings can be passed to :meth:`set_parameter` or to the ``Simulation`` constructor
-        with a ``lipad_`` prefix, as in ``lipad_gas_density0``.
-
-        Parameters
-        ----------
-        mass_embryo : float, optional
-            Mass at or above which a body is a full embryo. Sets ``gmembryo`` to ``G * mass_embryo``; give one or the
-            other.
-        **kwargs : Any
-            Any of the settings in :data:`swiftest.lipad.LIPAD_SETTINGS`:
-
-            - ``gmembryo``: G*mass at or above which a body is a full embryo (default 100 GMTINY)
-            - ``density_ps``: bulk density of planetesimals (default 3000 kg/m^3)
-            - ``radius_ps_init``: planetesimal radius of tracers given none of their own
-            - ``radius_frag_min``, ``radius_dust``: smallest fragment radius (default 1 m) and dust radius (30 micron)
-            - ``nstat_ratio``: N-body steps per statistical step (default 3)
-            - ``nbin_r``, ``nbin_s``, ``rmin_disk``, ``rmax_disk``: bins and edges of the disk field
-            - ``isolation_ch``: isolation spacing in mutual Hill radii
-            - ``qstar_q0``, ``qstar_alpha``, ``qstar_b``, ``qstar_beta``, ``qstar_radius_ref``: the Q*_D power laws
-            - ``collisional_damping``, ``viscous_stirring``, ``dynamical_friction``, ``fragmentation``: process switches
-            - ``gas_density0`` (zero for no gas), ``gas_density_index``, ``gas_scale_height0``, ``gas_flare``,
-              ``gas_r_ref``, ``gas_rin``, ``gas_rout``, ``gas_tdecay``, ``gas_t_shutoff``, ``gas_dt_shutoff``,
-              ``gas_gamma``, ``gas_drag``: the gas disk
-            - ``type1`` (default off), ``type1_ca``, ``type1_ce``, ``type1_edge_width``, ``type1_ca_edge``,
-              ``type1_gmmin``, ``type1_gmmax``, ``type1_rhill_off``: Type I migration and damping by the gas disk
-            - ``gaps`` (default off), ``gaps_alpha``, ``gaps_repulsive``, ``gaps_edamp``: gaps opened in the gas disk by
-              embryos and sub-embryos; with gaps on, ``type1_gmmax`` cannot be set, since the gaps decide which bodies
-              are too big for Type I
-            - ``self_gravity`` (default off), ``self_gravity_nphi``: radial self-gravity of the tracer disk by the
-              particle-mesh method on the annuli of the disk field
-            - ``drag_ts_split``, ``drag_ts_terminal``: stopping-time thresholds of the three drag regimes
-            - ``dust``: ``"DYNAMIC"`` to follow dust tracers, ``"DISCARD"`` to remove them as LIPAD does
-            - ``migration``, ``migration_dt``, ``migration_nhill``, ``migration_navg``: planetesimal-driven migration of
-              sub-embryos (default on, evaluated every 25 y from encounters of 7 Hill radii, averaged over 15)
-            - ``embryo_fragmentation`` (default off), ``emfrag_gmmax``, ``emfrag_rhill``, ``emfrag_restitution_n``,
-              ``emfrag_restitution_t``, ``emfrag_generate``, ``emfrag_vfrag``: LIPAD's collision model for embryos and
-              sub-embryos, which can bounce, erode, or be disrupted, with the ejecta turned into new tracers; it replaces
-              the collision model, which must be ``"merge"``
-
-            Other keyword arguments are ignored, so that :meth:`set_parameter` can pass all of its arguments here.
-
-        Returns
-        -------
-        lipad_dict : dict
-            The ``LIPAD_*`` entries of the parameter dictionary that were set
-        """
-        verbose = kwargs.pop("verbose", self.verbose)
-        updates = {arg: val for arg, val in kwargs.items() if arg in LIPAD_SETTINGS and val is not None}
-        if mass_embryo is not None:
-            if "gmembryo" in updates:
-                raise ValueError("Give mass_embryo or gmembryo, not both")
-            updates["gmembryo"] = self.GU * mass_embryo
-        if updates and self.integrator != "lipad" and verbose:
-            warnings.warn("LIPAD settings are only used by the lipad integrator.", stacklevel=2)
-
-        lipad_dict = {}
-        for arg, val in updates.items():
-            key = LIPAD_SETTINGS[arg][0]
-            self.param[key] = coerce_lipad_value(arg, val)
-            lipad_dict[key] = self.param[key]
-        if verbose:
-            for key, val in lipad_dict.items():
-                print(f"{LIPAD_KEYS[key]:<{self._getter_column_width}} {val}")
-        return lipad_dict
-
-    def get_lipad(self, arg_list: str | list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
-        """
-        Returns the ``LIPAD_*`` entries of the parameter dictionary that are set.
-
-        Parameters
-        ----------
-        arg_list : str or list of str, optional
-            Settings to return, named as the arguments of :meth:`set_lipad`. Default is all that are set.
-        **kwargs : Any
-            Ignored, so that :meth:`get_parameter` can pass all of its arguments here.
-
-        Returns
-        -------
-        lipad_dict : dict
-            The requested ``LIPAD_*`` entries that are set
-        """
-        verbose = kwargs.pop("verbose", self.verbose)
-        if arg_list is None:
-            args = list(LIPAD_SETTINGS)
-        else:
-            args = [arg_list] if isinstance(arg_list, str) else list(arg_list)
-        lipad_dict = {LIPAD_SETTINGS[a][0]: self.param[LIPAD_SETTINGS[a][0]] for a in args if a in LIPAD_SETTINGS and LIPAD_SETTINGS[a][0] in self.param}
-        if verbose:
-            for key, val in lipad_dict.items():
-                print(f"{LIPAD_KEYS[key]:<{self._getter_column_width}} {val}")
-        return lipad_dict
 
     def set_init_cond_files(
         self,
@@ -4932,7 +4838,7 @@ class Simulation:
                 xr.where(np.isnan(Gmass) | (Gmass == 0.0), TP_TYPE_NAME, PL_TYPE_NAME),
             )
             if (
-                self.integrator in SYMBA_FAMILY
+                self._in_symba_family
                 and "GMTINY" in self.param
                 and self.param["GMTINY"] is not None
             ):
@@ -4972,7 +4878,7 @@ class Simulation:
             ds["ntp"] = Gmass.where((ds.id != 0) & (~np.isnan(Gmass) & (Gmass == 0.0))).count(dim=[count_dim])
             ds["npl"] = Gmass.where((ds.id != 0) & (~np.isnan(Gmass) & (Gmass > 0.0))).count(dim=[count_dim])
             if (
-                self.integrator in SYMBA_FAMILY
+                self._in_symba_family
                 and "GMTINY" in self.param
                 and self.param["GMTINY"] is not None
             ):
@@ -4981,7 +4887,7 @@ class Simulation:
             ds["ntp"] = ds.id.where(ds.id != 0).count(dim=[count_dim])
             ds["npl"] = xr.zeros_like(ds["ntp"])
             if (
-                self.integrator in SYMBA_FAMILY
+                self._in_symba_family
                 and "GMTINY" in self.param
                 and self.param["GMTINY"] is not None
             ):
@@ -5815,8 +5721,8 @@ class Simulation:
                     # Python writes its own integrator names here, the Fortran writer its long ones ("Wisdom-Holman
                     # Method", "RINGMOONS_SyMBA", ...)
                     meta_integ = str(self._arrow_store.metadata.get("integrator", "")).strip().lower()
-                    meta_integ = constants.INTEGRATOR_FORTRAN_NAMES.get(meta_integ, meta_integ)
-                    if meta_integ in {"symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad", "tu4", "ias15"}:
+                    meta_integ = extensions.python_integrator_name(meta_integ) or meta_integ
+                    if meta_integ in extensions.integrator_names():
                         self.integrator = meta_integ
                 self._data = SwiftestDataset()
                 self._collisions = SwiftestDataset()
@@ -6120,8 +6026,7 @@ class Simulation:
             "k2",
             "tidal_time_lag",
             "Q",
-            "mass_ps",
-            "radius_ps",
+            *extensions.pl_state_columns(),
         ]
 
         vars = [k for k in ic_vars if k in ds]
@@ -7019,7 +6924,10 @@ class Simulation:
     @property
     def integrator(self) -> str:
         """
-        Literal["symba","rmvs","whm","helio","ringmoons","ringmoons-symba","lipad","tu4","ias15"]: The name of the integrator used in the simulation. Currently supports "symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad" (SyMBA-LIPAD), "tu4" and "ias15".
+        str: The name of the integrator used in the simulation. The built-in integrators are "symba" (SyMBA), "rmvs"
+        (Regularized Mixed Variable Symplectic), "whm" (Wisdom-Holman Method), "helio" (Democratic Heliocentric),
+        "ringmoons" and "ringmoons-symba" (SyMBA with a Ringmoons ring and seeds), "tu4" (T+U 4th order) and "ias15"
+        (IAS15). Integrators registered with :func:`swiftest.extensions.register_integrator` are accepted as well.
         """
         return self._integrator
 
@@ -7028,8 +6936,8 @@ class Simulation:
         if not isinstance(value, str):
             raise TypeError("Integrator value must be a string")
 
-        valid_integrator = ["symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "lipad", "tu4", "ias15"]
-        value = value.lower().replace("_", "-")
+        valid_integrator = extensions.integrator_names()
+        value = extensions.normalize_integrator_name(value)
         if value not in valid_integrator:
             raise ValueError(
                 f"{value} is not a valid integrator. Valid options are ",
@@ -7038,6 +6946,29 @@ class Simulation:
 
         self._integrator = value
         return
+
+    @property
+    def _param_to_argument(self) -> dict[str, str]:
+        """
+        dict: Parameter-file keys mapped to the arguments of :meth:`set_parameter`, with those of the integrators
+        registered with :func:`swiftest.extensions.register_integrator`.
+        """
+        return {**self._builtin_param_to_argument, **extensions.param_key_map()}
+
+    @property
+    def _in_symba_family(self) -> bool:
+        """
+        bool: True if the integrator is built on SyMBA (:data:`~swiftest.constants.SYMBA_FAMILY`, or registered in its
+        family with :func:`swiftest.extensions.register_integrator`).
+        """
+        return self.integrator in extensions.symba_family()
+
+    @property
+    def _acts_as_symba(self) -> bool:
+        """
+        bool: True for SyMBA itself and for integrators registered in its family, but not for the Ringmoons variants.
+        """
+        return extensions.acts_as_symba(self.integrator)
 
     @property
     def _is_ringmoons_integrator(self) -> bool:

@@ -88,6 +88,37 @@ documentation shows the entries under "Unreleased" at the top of :doc:`whats-new
 ``uvx towncrier build --version X.Y.Z`` moves them into ``docs/whats-new.rst`` and deletes the fragments.
 
 
+Integrators built on SyMBA outside this repository
+==================================================
+
+An integrator built on SyMBA in a fork or a separate package (its Fortran side compiled into the Swiftest library)
+should not edit ``swiftest/simulation.py``, ``swiftest/constants.py`` or ``swiftest/arrow_data.py`` to make the Python
+side accept it, since every such edit conflicts with later changes upstream. Register it instead, once, when its
+module is imported:
+
+.. code-block:: python
+
+   from swiftest.extensions import register_integrator
+
+   register_integrator(
+       "mysymba",              # Simulation(integrator="mysymba"), and the name passed to the Fortran driver
+       "symba-mine",           # the name the Fortran side writes to metadata.json
+       family="symba",         # treated as SyMBA: GMTINY, Fraggle, ENERGY and rotation always on
+       param_prefix="MINE",
+       param_keys={"MINE_DENSITY": "mine_density"},  # read from and written to param.in
+       setter=set_mine,        # set_mine(sim, verbose=..., density=...) -> {"MINE_DENSITY": ...}
+       getter=get_mine,        # get_mine(sim, arg_list, verbose=...) -> {"MINE_DENSITY": ...}
+       extra_kwargs=("mine_mass_ref",),  # passed to the setter, but not a param.in key
+       pl_state_columns=("mass_ps",),    # extra per-body columns of pl_states.arrows
+   )
+
+Keyword arguments that start with ``mine_`` and are named in ``param_keys`` or ``extra_kwargs`` then go, without the
+prefix, from ``set_parameter`` and the ``Simulation`` constructor to the setter, and the values read from ``param.in``
+reach it as strings. The built-in integrators are listed once, in ``swiftest.constants.IntegratorName``; the ones
+built on SyMBA are ``swiftest.constants.SYMBA_FAMILY``, and ``swiftest.extensions.symba_family()`` adds the registered
+ones. See the docstring of ``register_integrator`` for the details, and ``tests/test_extensions.py`` for an example.
+
+
 .. _fortran_style_guide:
 
 ===========================
@@ -271,6 +302,16 @@ Declarations should be aligned into tidy visual columns containing:
     takes the space: ``write(param%display_unit, *)``.
 
 * Do not put spaces between procedure names and opening parentheses: use ``sqrt(r2)``, never ``sqrt (r2)``.
+
+2.5 Line Length
+---------------
+
+* No source line may be longer than **512 characters**, comments included. This is the limit the build sets for
+  gfortran (``-ffree-line-length-512`` in ``cmake/Modules/SetSwiftestFlags.cmake``). The Fortran 2018 standard allows
+  only 132 characters, but the other compilers Swiftest supports (Intel ifx and LLVM flang) accept longer lines without
+  a flag.
+* Within that limit, break a line where it helps readability, not to meet a fixed width. Use a trailing ``&`` and indent
+  the continuation line so that it lines up with what it continues.
 
 ----------------------------------
 3. FORD Documentation Standards

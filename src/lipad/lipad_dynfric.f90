@@ -54,7 +54,7 @@ submodule(lipad) s_lipad_dynfric
 
 contains
 
-   module subroutine lipad_dynfric_system(self, param, t, dt)
+   module subroutine lipad_dynfric_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Applies dynamical friction to tracers and sub-embryos over the interval dt. The decelerations are found against a
@@ -62,8 +62,10 @@ contains
       !! applied together (serial), so the result does not depend on the number of threads.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -84,7 +86,7 @@ contains
       fac = 0.0_DP
       if (self%lipad_param%lshort_tstop) fac = self%lipad_param%gas_factor(t)
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       if (self%disk%nmember == 0) return
@@ -93,7 +95,7 @@ contains
 
       !$omp parallel do default(shared) schedule(dynamic) private(i)
       do i = 1, npl
-         call dynfric_one(self, pl, param, i, dt, fac, dv(:, i), tir(i), dlzk(:, i), lkicked(i))
+         call dynfric_one(self, nbody_system, pl, param, i, dt, fac, dv(:, i), tir(i), dlzk(:, i), lkicked(i))
       end do
       !$omp end parallel do
 
@@ -108,13 +110,13 @@ contains
          end do
       end do
       call lipad_collide_restore_lz(self%disk, pl, dlz, dv, lkicked)
-      call self%apply_kicks(param, dv, lkicked, "dynamical_friction")
+      call self%apply_kicks(nbody_system, param, dv, lkicked, "dynamical_friction")
 
       return
    end subroutine lipad_dynfric_system
 
 
-   subroutine dynfric_one(self, pl, param, i, dt, fac, dv, tir, dlzk, lkicked)
+   subroutine dynfric_one(self, nbody_system, pl, param, i, dt, fac, dv, tir, dlzk, lkicked)
       !! author: David A. Minton
       !!
       !! Finds the dynamical friction on one body from the size bins of its annulus and returns the change in its velocity,
@@ -122,8 +124,10 @@ contains
       !! shared, so it can run in parallel over bodies.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(in)  :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(in) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(in) :: nbody_system
+         !! Swiftest nbody system object
       class(lipad_pl),            intent(in)  :: pl
          !! LIPAD massive body object
       class(swiftest_parameters), intent(in)  :: param
@@ -178,7 +182,7 @@ contains
       ir = self%disk%bin_r(rcyl)
       if (ir == 0) return
 
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       cphi = pl%rh(1, i) / rcyl
       sphi = pl%rh(2, i) / rcyl
       vc = sqrt(GMcb / rcyl)

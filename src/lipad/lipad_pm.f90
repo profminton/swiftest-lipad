@@ -70,7 +70,7 @@ contains
    end subroutine lipad_pm_setup
 
 
-   module subroutine lipad_pm_kick_system(self, param, t, dt)
+   module subroutine lipad_pm_kick_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Kicks tracers and sub-embryos with the radial self-gravity of the tracer disk over dt, and books the change in
@@ -96,8 +96,10 @@ contains
       !! Adapted from LIPAD routine pm_kick (swift_lipadBC.f).
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -117,7 +119,7 @@ contains
       if (.not. allocated(self%disk)) return
       if (self%pm%n /= self%disk%nbin_r) call lipad_pm_setup(self%pm, self%disk, self%lipad_param%self_gravity_nphi)
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       n = self%pm%n
       allocate(mb(n), pot_all(n))
@@ -187,7 +189,7 @@ contains
          !$omp end parallel do
       end associate
 
-      call self%apply_kicks(param, dv, lkicked, "self_gravity")
+      call self%apply_kicks(nbody_system, param, dv, lkicked, "self_gravity")
 
       return
    end subroutine lipad_pm_kick_system

@@ -449,7 +449,7 @@ contains
          Lnew(:) = Lnew(:) + tpar * dt * Lhat(:)
          ! The spin is kept as its value at the start plus the change since then (see swiftest_obl_kick_cb_spin)
          cb%dL(:) = Lnew(:) - cb%L0(:)
-         cb%rot(:) = cb%L0(:) * RAD2DEG / Icb + cb%dL(:) * RAD2DEG / Icb
+         call swiftest_obl_set_cb_rot(cb)
 
          if (lbook) then
             call swiftest_obl_pot_system(nbody_system)
@@ -763,7 +763,7 @@ contains
       end if
       display_style = "NESTED"
       call swiftest_io_get_args(integrator, param_file_name, display_style, from_cli=.false.)
-      child%param%integrator = trim(adjustl(integrator))
+      call child%param%set_integrator(integrator)
       child%param%display_style = display_style
       call child%param%read_in(param_file_name)
 
@@ -852,7 +852,7 @@ contains
          call swiftest_ext_pert_advance(child, nbody_system, param)
       end if
 
-      write(unit, *) "External perturbers: ", trim(child%dir), " (", trim(adjustl(child%param%integrator)), "), ", &
+      write(unit, *) "External perturbers: ", trim(child%dir), " (", child%param%integrator_label(), "), ", &
                      nbody_system%ext_pert%npert, " perturbers, ", param%ext_pert_nsub, " steps per perturber step"
 
       return

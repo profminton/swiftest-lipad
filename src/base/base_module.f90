@@ -23,7 +23,10 @@ module base
    !>    Each parameter is initialized to a default values.
    type, abstract :: base_parameters
       character(STRMAX) :: integrator
-         !! Name of the nbody integrator used
+         !! Name of the nbody integrator used. For an extension's integrator this is the built-in integrator it runs as
+      character(STRMAX) :: extension = ""
+         !! Name of the extension's integrator the run uses, such as one built on SyMBA outside this repository (see
+         !! swiftest_extension.f90). Empty for a built-in integrator
       character(STRMAX) :: param_file_name
          !! The name of the parameter file
       real(DP)  :: t0 =  0.0_DP
@@ -204,8 +207,8 @@ module base
       character(STRMAX) :: ring_file            = RING_FILE
          !! Name of binary file for ring data in Ringmoons
       character(STRMAX), dimension(:), allocatable :: ext_param_name
-         !! Names of the parameters read for an integrator extension (those starting with one of EXT_PARAM_PREFIXES), 
-         !! which the extension parses itself. They are written back out unchanged, so restarts keep them
+         !! Names of the parameters that belong to an extension (see swiftest_extension_owns_param), which the extension
+         !! parses itself. They are written back out unchanged, so restarts keep them
       character(STRMAX), dimension(:), allocatable :: ext_param_value
          !! Values of the extension parameters, as text
       logical :: lext_pert = .false.
@@ -1572,9 +1575,9 @@ module base
 
 
       pure subroutine base_util_sort_dp(arr)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input DP precision array in place into ascending numerical order using quicksort. 
+         !! author: David A. Minton
+         !!
+         !! Sort input DP precision array in place into ascending numerical order using quicksort.
          implicit none
          ! Arguments
          real(DP), dimension(:), intent(inout) :: arr
@@ -1587,12 +1590,12 @@ module base
 
 
       pure subroutine base_util_sort_index_dp(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input DP precision array by index in ascending numerical order using quick sort. 
-         !! This algorithm works well for partially sorted arrays (which is usually the case here). 
-         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously 
-         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it. 
+         !! author: David A. Minton
+         !!
+         !! Sort input DP precision array by index in ascending numerical order using quick sort.
+         !! This algorithm works well for partially sorted arrays (which is usually the case here).
+         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously
+         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it.
          implicit none
          ! Arguments
          real(DP),     dimension(:),              intent(in)    :: arr
@@ -1611,29 +1614,29 @@ module base
          allocate(tmparr, mold=arr)
          tmparr(:) = arr(ind(:))
          call base_util_sort_qsort_DP(tmparr, ind)
-      
+
          return
       end subroutine base_util_sort_index_dp
 
 
       recursive pure subroutine base_util_sort_qsort_DP(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input DP precision array by index in ascending numerical order using quicksort sort. 
+         !! author: David A. Minton
+         !!
+         !! Sort input DP precision array by index in ascending numerical order using quicksort sort.
          implicit none
          ! Arguments
          real(DP), dimension(:), intent(inout)           :: arr
             !! Array to sort in place
-         integer(I4B),dimension(:),intent(out), optional :: ind
+         integer(I4B), dimension(:), intent(out), optional :: ind
             !! Index array, permuted in step with arr
-         
-         ! Internals 
+
+         ! Internals
          integer :: iq
 
          if (size(arr) > 1) then
             if (present(ind)) then
                call base_util_sort_partition_DP(arr, iq, ind)
-               call base_util_sort_qsort_DP(arr(:iq-1),ind(:iq-1))
+               call base_util_sort_qsort_DP(arr(:iq-1), ind(:iq-1))
                call base_util_sort_qsort_DP(arr(iq:),  ind(iq:))
             else
                call base_util_sort_partition_DP(arr, iq)
@@ -1645,12 +1648,12 @@ module base
          return
       end subroutine base_util_sort_qsort_DP
 
-   
+
       pure subroutine base_util_sort_partition_DP(arr, marker, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Partition function for quicksort on DP type 
-         !! 
+         !! author: David A. Minton
+         !!
+         !! Partition function for quicksort on DP type
+         !!
          implicit none
          ! Arguments
          real(DP),     intent(inout), dimension(:)           :: arr
@@ -1671,7 +1674,7 @@ module base
          x = arr(ipiv)
          i = 0
          j = narr + 1
-      
+
          do
             j = j - 1
             do
@@ -1703,16 +1706,16 @@ module base
                return
             endif
          end do
-   
+
          return
       end subroutine base_util_sort_partition_DP
-   
+
 
       pure subroutine base_util_sort_i4b(arr)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input integer array in place into ascending numerical order using quick sort. 
-         !! This algorithm works well for partially sorted arrays (which is usually the case here) 
+         !! author: David A. Minton
+         !!
+         !! Sort input integer array in place into ascending numerical order using quick sort.
+         !! This algorithm works well for partially sorted arrays (which is usually the case here)
          implicit none
          ! Arguments
          integer(I4B), dimension(:), intent(inout) :: arr
@@ -1725,11 +1728,11 @@ module base
 
 
       pure subroutine base_util_sort_index_I4B(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input integer array by index in ascending numerical order using quicksort. 
-         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously 
-         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it. 
+         !! author: David A. Minton
+         !!
+         !! Sort input integer array by index in ascending numerical order using quicksort.
+         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously
+         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it.
          implicit none
          ! Arguments
          integer(I4B), dimension(:),              intent(in)  :: arr
@@ -1754,11 +1757,11 @@ module base
 
 
       pure subroutine base_util_sort_index_I4B_I8Bind(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input integer array by index in ascending numerical order using quicksort. 
-         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously 
-         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it. 
+         !! author: David A. Minton
+         !!
+         !! Sort input integer array by index in ascending numerical order using quicksort.
+         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously
+         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it.
          implicit none
          ! Arguments
          integer(I4B), dimension(:),              intent(in)  :: arr
@@ -1783,11 +1786,11 @@ module base
 
 
       pure subroutine base_util_sort_index_I8B_I8Bind(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input integer array by index in ascending numerical order using quicksort. 
-         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously 
-         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it. 
+         !! author: David A. Minton
+         !!
+         !! Sort input integer array by index in ascending numerical order using quicksort.
+         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously
+         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it.
          implicit none
          ! Arguments
          integer(I8B), dimension(:),              intent(in)  :: arr
@@ -1812,9 +1815,9 @@ module base
 
 
       recursive pure subroutine base_util_sort_qsort_I4B(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input I4B array by index in ascending numerical order using quicksort. 
+         !! author: David A. Minton
+         !!
+         !! Sort input I4B array by index in ascending numerical order using quicksort.
          implicit none
          ! Arguments
          integer(I4B), dimension(:), intent(inout)          :: arr
@@ -1827,7 +1830,7 @@ module base
          if (size(arr) > 1) then
             if (present(ind)) then
                call base_util_sort_partition_I4B(arr, iq, ind)
-               call base_util_sort_qsort_I4B(arr(:iq-1),ind(:iq-1))
+               call base_util_sort_qsort_I4B(arr(:iq-1), ind(:iq-1))
                call base_util_sort_qsort_I4B(arr(iq:),  ind(iq:))
             else
                call base_util_sort_partition_I4B(arr, iq)
@@ -1841,10 +1844,10 @@ module base
 
 
       recursive pure subroutine base_util_sort_qsort_I4B_I8Bind(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input I4B array by index in ascending numerical order using quicksort. 
-         !! 
+         !! author: David A. Minton
+         !!
+         !! Sort input I4B array by index in ascending numerical order using quicksort.
+         !!
          implicit none
          ! Arguments
          integer(I4B), dimension(:), intent(inout)          :: arr
@@ -1857,7 +1860,7 @@ module base
          if (size(arr) > 1_I8B) then
             if (present(ind)) then
                call base_util_sort_partition_I4B_I8Bind(arr, iq, ind)
-               call base_util_sort_qsort_I4B_I8Bind(arr(:iq-1_I8B),ind(:iq-1_I8B))
+               call base_util_sort_qsort_I4B_I8Bind(arr(:iq-1_I8B), ind(:iq-1_I8B))
                call base_util_sort_qsort_I4B_I8Bind(arr(iq:),  ind(iq:))
             else
                call base_util_sort_partition_I4B_I8Bind(arr, iq)
@@ -1871,9 +1874,9 @@ module base
 
 
       recursive pure subroutine base_util_sort_qsort_I8B_I8Bind(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input I8B array by index in ascending numerical order using quicksort. 
+         !! author: David A. Minton
+         !!
+         !! Sort input I8B array by index in ascending numerical order using quicksort.
          implicit none
          ! Arguments
          integer(I8B), dimension(:), intent(inout)          :: arr
@@ -1886,7 +1889,7 @@ module base
          if (size(arr) > 1_I8B) then
             if (present(ind)) then
                call base_util_sort_partition_I8B_I8Bind(arr, iq, ind)
-               call base_util_sort_qsort_I8B_I8Bind(arr(:iq-1_I8B),ind(:iq-1_I8B))
+               call base_util_sort_qsort_I8B_I8Bind(arr(:iq-1_I8B), ind(:iq-1_I8B))
                call base_util_sort_qsort_I8B_I8Bind(arr(iq:),  ind(iq:))
             else
                call base_util_sort_partition_I8B_I8Bind(arr, iq)
@@ -1898,16 +1901,16 @@ module base
          return
       end subroutine base_util_sort_qsort_I8B_I8Bind
 
-   
+
       pure subroutine base_util_sort_partition_I4B(arr, marker, ind)
-         
-            !! author: David A. Minton 
-         
-            !! 
-         
-            !! Partition function for quicksort on I4B type 
-         
-            !! 
+
+            !! author: David A. Minton
+
+            !!
+
+            !! Partition function for quicksort on I4B type
+
+            !!
          implicit none
          ! Arguments
          integer(I4B), intent(inout), dimension(:)           :: arr
@@ -1928,7 +1931,7 @@ module base
          x = arr(ipiv)
          i = 0
          j = narr + 1
-      
+
          do
             j = j - 1
             do
@@ -1960,15 +1963,15 @@ module base
                return
             endif
          end do
-   
+
          return
       end subroutine base_util_sort_partition_I4B
 
 
       pure subroutine base_util_sort_partition_I4B_I8Bind(arr, marker, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Partition function for quicksort on I4B type 
+         !! author: David A. Minton
+         !!
+         !! Partition function for quicksort on I4B type
          implicit none
          ! Arguments
          integer(I4B), intent(inout), dimension(:)           :: arr
@@ -1989,7 +1992,7 @@ module base
          x = arr(ipiv)
          i = 0_I8B
          j = narr + 1_I8B
-      
+
          do
             j = j - 1_I8B
             do
@@ -2021,15 +2024,15 @@ module base
                return
             endif
          end do
-   
+
          return
       end subroutine base_util_sort_partition_I4B_I8Bind
 
 
       pure subroutine base_util_sort_partition_I8B_I8Bind(arr, marker, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Partition function for quicksort on I8B type with I8B index 
+         !! author: David A. Minton
+         !!
+         !! Partition function for quicksort on I8B type with I8B index
          implicit none
          ! Arguments
          integer(I8B), intent(inout), dimension(:)           :: arr
@@ -2050,7 +2053,7 @@ module base
          x = arr(ipiv)
          i = 0_I8B
          j = narr + 1_I8B
-      
+
          do
             j = j - 1_I8B
             do
@@ -2082,16 +2085,16 @@ module base
                return
             endif
          end do
-   
+
          return
       end subroutine base_util_sort_partition_I8B_I8Bind
 
 
       pure subroutine base_util_sort_sp(arr)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input DP precision array in place into ascending numerical order using quicksort. 
-         !! 
+         !! author: David A. Minton
+         !!
+         !! Sort input DP precision array in place into ascending numerical order using quicksort.
+         !!
          implicit none
          ! Arguments
          real(SP), dimension(:), intent(inout) :: arr
@@ -2104,11 +2107,11 @@ module base
 
 
       pure subroutine base_util_sort_index_sp(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input DP precision array by index in ascending numerical order using quicksort. 
-         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously 
-         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it. 
+         !! author: David A. Minton
+         !!
+         !! Sort input DP precision array by index in ascending numerical order using quicksort.
+         !! If ind is supplied already allocated, we assume it is an existing index array (e.g. a previously
+         !! sorted array). If it is not allocated, this subroutine swiftest_allocates it.
          implicit none
          ! Arguments
          real(SP),     dimension(:),              intent(in)    :: arr
@@ -2127,29 +2130,29 @@ module base
          allocate(tmparr, mold=arr)
          tmparr(:) = arr(ind(:))
          call base_util_sort_qsort_SP(tmparr, ind)
-      
+
          return
       end subroutine base_util_sort_index_sp
 
 
       recursive pure subroutine base_util_sort_qsort_SP(arr, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Sort input DP precision array by index in ascending numerical order using quicksort. 
+         !! author: David A. Minton
+         !!
+         !! Sort input DP precision array by index in ascending numerical order using quicksort.
          implicit none
          ! Arguments
          real(SP), dimension(:), intent(inout)           :: arr
             !! Array to sort in place
-         integer(I4B),dimension(:),intent(out), optional :: ind
+         integer(I4B), dimension(:), intent(out), optional :: ind
             !! Index array, permuted in step with arr
-         
-         ! Internals 
+
+         ! Internals
          integer :: iq
 
          if (size(arr) > 1) then
             if (present(ind)) then
                call base_util_sort_partition_SP(arr, iq, ind)
-               call base_util_sort_qsort_SP(arr(:iq-1),ind(:iq-1))
+               call base_util_sort_qsort_SP(arr(:iq-1), ind(:iq-1))
                call base_util_sort_qsort_SP(arr(iq:),  ind(iq:))
             else
                call base_util_sort_partition_SP(arr, iq)
@@ -2163,9 +2166,9 @@ module base
 
 
       pure subroutine base_util_sort_partition_SP(arr, marker, ind)
-         !! author: David A. Minton 
-         !! 
-         !! Partition function for quicksort on SP type 
+         !! author: David A. Minton
+         !!
+         !! Partition function for quicksort on SP type
          implicit none
          ! Arguments
          real(SP),     intent(inout), dimension(:)           :: arr
@@ -2186,7 +2189,7 @@ module base
          x = arr(ipiv)
          i = 0
          j = narr + 1
-      
+
          do
             j = j - 1
             do
@@ -2218,26 +2221,26 @@ module base
                return
             endif
          end do
-   
+
          return
       end subroutine base_util_sort_partition_SP
 
 
       pure subroutine base_util_sort_rearrange_arr_char_string(arr, ind, n)
-         !! author: David A. Minton 
-         !! 
-         !! Rearrange a single array of character string in-place from an index list. 
+         !! author: David A. Minton
+         !!
+         !! Rearrange a single array of character string in-place from an index list.
          implicit none
          ! Arguments
-         character(len=STRMAX), dimension(:), allocatable, intent(inout) :: arr 
-            !! Destination array  
-         integer(I4B),          dimension(:),              intent(in)    :: ind 
-            !! Index to rearrange against 
-         integer(I4B),                                     intent(in)    :: n   
-            !! Number of elements in arr and ind to rearrange 
+         character(len=STRMAX), dimension(:), allocatable, intent(inout) :: arr
+            !! Destination array
+         integer(I4B),          dimension(:),              intent(in)    :: ind
+            !! Index to rearrange against
+         integer(I4B),                                     intent(in)    :: n
+            !! Number of elements in arr and ind to rearrange
          ! Internals
-         character(len=STRMAX), dimension(:), allocatable  :: tmp 
-            !! Temporary copy of arry used during rearrange operation 
+         character(len=STRMAX), dimension(:), allocatable  :: tmp
+            !! Temporary copy of arry used during rearrange operation
 
          if (.not. allocated(arr) .or. n <= 0) return
          allocate(tmp, mold=arr)
@@ -2249,20 +2252,20 @@ module base
 
 
       pure subroutine base_util_sort_rearrange_arr_DP(arr, ind, n)
-         !! author: David A. Minton 
-         !! 
-         !! Rearrange a single array of DP type in-place from an index list. 
+         !! author: David A. Minton
+         !!
+         !! Rearrange a single array of DP type in-place from an index list.
          implicit none
          ! Arguments
-         real(DP),     dimension(:), allocatable, intent(inout) :: arr 
-            !! Destination array  
-         integer(I4B), dimension(:),              intent(in)  :: ind 
-            !! Index to rearrange against 
-         integer(I4B),                            intent(in)  :: n   
-            !! Number of elements in arr and ind to rearrange 
+         real(DP),     dimension(:), allocatable, intent(inout) :: arr
+            !! Destination array
+         integer(I4B), dimension(:),              intent(in)  :: ind
+            !! Index to rearrange against
+         integer(I4B),                            intent(in)  :: n
+            !! Number of elements in arr and ind to rearrange
          ! Internals
-         real(DP), dimension(:), allocatable :: tmp 
-            !! Temporary copy of array used during rearrange operation 
+         real(DP), dimension(:), allocatable :: tmp
+            !! Temporary copy of array used during rearrange operation
 
          if (.not. allocated(arr) .or. n <= 0) return
          allocate(tmp, mold=arr)
@@ -2274,24 +2277,24 @@ module base
 
 
       pure subroutine base_util_sort_rearrange_arr_DPvec(arr, ind, n)
-         !! author: David A. Minton 
-         !! 
-         !! Rearrange a single array of (NDIM,n) DP-type vectors in-place from an index list. 
+         !! author: David A. Minton
+         !!
+         !! Rearrange a single array of (NDIM,n) DP-type vectors in-place from an index list.
          implicit none
          ! Arguments
-         real(DP),     dimension(:,:), allocatable, intent(inout) :: arr 
-            !! Destination array  
-         integer(I4B), dimension(:),                intent(in)    :: ind 
-            !! Index to rearrange against 
-         integer(I4B),                              intent(in)    :: n   
-            !! Number of elements in arr and ind to rearrange 
+         real(DP),     dimension(:,:), allocatable, intent(inout) :: arr
+            !! Destination array
+         integer(I4B), dimension(:),                intent(in)    :: ind
+            !! Index to rearrange against
+         integer(I4B),                              intent(in)    :: n
+            !! Number of elements in arr and ind to rearrange
          ! Internals
-         real(DP), dimension(:,:), allocatable :: tmp 
-            !! Temporary copy of array used during rearrange operation 
+         real(DP), dimension(:,:), allocatable :: tmp
+            !! Temporary copy of array used during rearrange operation
 
          if (.not. allocated(arr) .or. n <= 0) return
          allocate(tmp, mold=arr)
-         tmp(:,1:n) = arr(:, ind)
+         tmp(:, 1:n) = arr(:, ind)
          call move_alloc(tmp, arr)
 
          return
@@ -2299,20 +2302,20 @@ module base
 
 
       pure subroutine base_util_sort_rearrange_arr_I4B(arr, ind, n)
-         !! author: David A. Minton 
-         !! 
-         !! Rearrange a single array of integers in-place from an index list. 
+         !! author: David A. Minton
+         !!
+         !! Rearrange a single array of integers in-place from an index list.
          implicit none
          ! Arguments
-         integer(I4B), dimension(:), allocatable, intent(inout) :: arr 
-            !! Destination array  
-         integer(I4B), dimension(:),              intent(in)    :: ind 
-            !! Index to rearrange against 
-         integer(I4B),                             intent(in)    :: n   
-            !! Number of elements in arr and ind to rearrange 
+         integer(I4B), dimension(:), allocatable, intent(inout) :: arr
+            !! Destination array
+         integer(I4B), dimension(:),              intent(in)    :: ind
+            !! Index to rearrange against
+         integer(I4B),                             intent(in)    :: n
+            !! Number of elements in arr and ind to rearrange
          ! Internals
-         integer(I4B), dimension(:), allocatable                :: tmp 
-            !! Temporary copy of array used during rearrange operation 
+         integer(I4B), dimension(:), allocatable                :: tmp
+            !! Temporary copy of array used during rearrange operation
 
          if (.not. allocated(arr) .or. n <= 0) return
          allocate(tmp, mold=arr)
@@ -2323,20 +2326,20 @@ module base
       end subroutine base_util_sort_rearrange_arr_I4B
 
       pure subroutine base_util_sort_rearrange_arr_I4B_I8Bind(arr, ind, n)
-         !! author: David A. Minton 
-         !! 
-         !! Rearrange a single array of integers in-place from an index list. 
+         !! author: David A. Minton
+         !!
+         !! Rearrange a single array of integers in-place from an index list.
          implicit none
          ! Arguments
-         integer(I4B), dimension(:), allocatable, intent(inout) :: arr 
-            !! Destination array  
-         integer(I8B), dimension(:),              intent(in)    :: ind 
-            !! Index to rearrange against 
-         integer(I8B),                            intent(in)    :: n   
-            !! Number of elements in arr and ind to rearrange 
+         integer(I4B), dimension(:), allocatable, intent(inout) :: arr
+            !! Destination array
+         integer(I8B), dimension(:),              intent(in)    :: ind
+            !! Index to rearrange against
+         integer(I8B),                            intent(in)    :: n
+            !! Number of elements in arr and ind to rearrange
          ! Internals
-         integer(I4B), dimension(:), allocatable                :: tmp 
-            !! Temporary copy of array used during rearrange operation 
+         integer(I4B), dimension(:), allocatable                :: tmp
+            !! Temporary copy of array used during rearrange operation
 
          if (.not. allocated(arr) .or. n <= 0_I8B) return
          allocate(tmp, mold=arr)
@@ -2348,20 +2351,20 @@ module base
 
 
       pure subroutine base_util_sort_rearrange_arr_logical_I8Bind(arr, ind, n)
-         !! author: David A. Minton 
-         !! 
-         !! Rearrange a single array of logicals in-place from an index list. 
+         !! author: David A. Minton
+         !!
+         !! Rearrange a single array of logicals in-place from an index list.
          implicit none
          ! Arguments
-         logical,      dimension(:), allocatable, intent(inout) :: arr 
-            !! Destination array  
-         integer(I8B), dimension(:),              intent(in)    :: ind 
-            !! Index to rearrange against 
-         integer(I8B),                            intent(in)    :: n   
-            !! Number of elements in arr and ind to rearrange 
+         logical,      dimension(:), allocatable, intent(inout) :: arr
+            !! Destination array
+         integer(I8B), dimension(:),              intent(in)    :: ind
+            !! Index to rearrange against
+         integer(I8B),                            intent(in)    :: n
+            !! Number of elements in arr and ind to rearrange
          ! Internals
-         logical, dimension(:), allocatable                :: tmp 
-            !! Temporary copy of array used during rearrange operation 
+         logical, dimension(:), allocatable                :: tmp
+            !! Temporary copy of array used during rearrange operation
 
          if (.not. allocated(arr) .or. n <= 0) return
          allocate(tmp, mold=arr)
@@ -2373,20 +2376,20 @@ module base
 
 
       pure subroutine base_util_sort_rearrange_arr_logical(arr, ind, n)
-         !! author: David A. Minton 
-         !! 
-         !! Rearrange a single array of logicals in-place from an index list. 
+         !! author: David A. Minton
+         !!
+         !! Rearrange a single array of logicals in-place from an index list.
          implicit none
          ! Arguments
-         logical,      dimension(:), allocatable, intent(inout) :: arr 
-            !! Destination array  
-         integer(I4B), dimension(:),              intent(in)    :: ind 
-            !! Index to rearrange against 
-         integer(I4B),                            intent(in)    :: n   
-            !! Number of elements in arr and ind to rearrange 
+         logical,      dimension(:), allocatable, intent(inout) :: arr
+            !! Destination array
+         integer(I4B), dimension(:),              intent(in)    :: ind
+            !! Index to rearrange against
+         integer(I4B),                            intent(in)    :: n
+            !! Number of elements in arr and ind to rearrange
          ! Internals
-         logical, dimension(:), allocatable                :: tmp 
-            !! Temporary copy of array used during rearrange operation 
+         logical, dimension(:), allocatable                :: tmp
+            !! Temporary copy of array used during rearrange operation
 
          if (.not. allocated(arr) .or. n <= 0) return
          allocate(tmp, mold=arr)

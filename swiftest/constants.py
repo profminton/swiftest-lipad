@@ -11,6 +11,7 @@ If not, see: https://www.gnu.org/licenses.
 """
 
 import datetime
+import typing
 
 import numpy as np
 
@@ -44,13 +45,19 @@ INTEGRATOR_FORTRAN_NAMES = {
     "democratic heliocentric": "helio",
     "ringmoons": "ringmoons",
     "ringmoons_symba": "ringmoons-symba",
-    "symba-lipad": "lipad",
     "t+u 4th order": "tu4",
     "ias15": "ias15",
 }
 
-# Integrators built on SyMBA: they share its GMTINY split, rotation, and conservation tracking
-SYMBA_FAMILY = frozenset({"symba", "ringmoons", "ringmoons-symba", "lipad"})
+# The integrators built into Swiftest, by the names the Python API uses: "symba" (SyMBA), "rmvs" (Regularized Mixed
+# Variable Symplectic), "whm" (Wisdom-Holman Method), "helio" (Democratic Heliocentric), "ringmoons" and
+# "ringmoons-symba" (SyMBA with a Ringmoons ring and seeds), "tu4" (T+U 4th order) and "ias15" (IAS15). Integrators
+# registered with swiftest.extensions.register_integrator are accepted as well, wherever an integrator name is.
+IntegratorName = typing.Literal["symba", "rmvs", "whm", "helio", "ringmoons", "ringmoons-symba", "tu4", "ias15"]
+INTEGRATOR_NAMES = typing.get_args(IntegratorName)
+
+# The built-in integrators built on SyMBA: they share its GMTINY split, collision models and conservation tracking
+SYMBA_FAMILY = frozenset({"symba", "ringmoons", "ringmoons-symba"})
 
 # The default value is Prof. Minton's Brimley/Cocoon line crossing date (aka MBCL)
 _mbday = datetime.date.fromisoformat("1976-08-05")

@@ -54,7 +54,7 @@ submodule(lipad) s_lipad_gen
       !! Counts of cancelled entries per restart-file key
 contains
 
-   module subroutine lipad_gen_read_system(self, param)
+   module subroutine lipad_gen_read_system(self, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Reads the generation file and, unless LIPAD_GEN_MASS is given, sets the mass of a generated tracer to that of the
@@ -62,8 +62,10 @@ contains
       !! mtracer). Keeps LIPAD_GEN_MASS and LIPAD_GEN_NEXT with the LIPAD_* keys, so that they are written to restart files.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       ! Internals
@@ -125,7 +127,7 @@ contains
 
          if (lp%gen_mass <= 0.0_DP) then
             lp%gen_mass = param%GMTINY / param%GU * (1.0_DP - 1.0e-8_DP)
-            call lipad_parts(self, pl=pl)
+            call lipad_parts(nbody_system, pl=pl)
             do i = pl%nbody, 1, -1
                if ((pl%status(i) /= INACTIVE) .and. (pl%lipad_class(i) == LIPAD_CLASS_TRACER)) then
                   lp%gen_mass = pl%mass(i)
@@ -156,7 +158,7 @@ contains
    end subroutine lipad_gen_read_system
 
 
-   module subroutine lipad_gen_tracers_system(self, param, t)
+   module subroutine lipad_gen_tracers_system(self, nbody_system, param, t)
       !! author: David A. Minton
       !!
       !! Adds as tracers the entries of the generation file whose time is not after t (to within a millionth of a step),
@@ -165,8 +167,10 @@ contains
       !! planetesimal density (LIPAD's gen_part1).
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -183,7 +187,7 @@ contains
       class(lipad_pl), pointer :: pl
 
       if (.not. allocated(self%gen_t)) return
-      associate(lp => self%lipad_param, cb => self%cb)
+      associate(lp => self%lipad_param, cb => nbody_system%cb)
          n = 0
          do j = lp%gen_next, size(self%gen_t)
             if (self%gen_t(j) > t + 1.0e-6_DP * param%dt) exit
@@ -214,16 +218,16 @@ contains
          if (lp%ldust_accretion) call store_blocks(self, param)
          if (nnew == 0) return
 
-         call lipad_parts(self, pl=pl)
+         call lipad_parts(nbody_system, pl=pl)
          npl = pl%nbody
          if (param%lenergy) then
-            call self%get_energy_and_momentum(param)
-            E_before = self%te
-            L_before(:) = self%L_total(:)
-            pe_pairs_before = self%pe_pairs
+            call nbody_system%get_energy_and_momentum(param)
+            E_before = nbody_system%te
+            L_before(:) = nbody_system%L_total(:)
+            pe_pairs_before = nbody_system%pe_pairs
          end if
          GM_before = sum(pl%Gmass(1:npl), pl%status(1:npl) /= INACTIVE)
-         id_new = self%maxid + 1
+         id_new = nbody_system%maxid + 1
 
          ! Each new tracer starts as a copy of an existing body, whose state is then replaced
          allocate(adds, mold=pl)
@@ -263,17 +267,17 @@ contains
                adds%rot(:, k) = 0.0_DP
                adds%Ip(:, k) = 0.4_DP
             end if
-            self%maxid = self%maxid + 1
-            adds%id(k) = self%maxid
+            nbody_system%maxid = nbody_system%maxid + 1
+            adds%id(k) = nbody_system%maxid
             adds%status(k) = ACTIVE
             write(newname, GENFMT) adds%id(k)
             call adds%info(k)%set_value(name=newname, status="ACTIVE", origin_type="Generated", origin_time=t, &
                                         origin_rh=adds%rh(:, k), origin_vh=adds%vh(:, k))
          end do
-         if (allocated(self%pl_adds)) deallocate(self%pl_adds)
-         allocate(self%pl_adds, source=adds)
-         call pl%rearray(self, param)
-         call self%pl_adds%setup(0, param)
+         if (allocated(nbody_system%pl_adds)) deallocate(nbody_system%pl_adds)
+         allocate(nbody_system%pl_adds, source=adds)
+         call pl%rearray(nbody_system, param)
+         call nbody_system%pl_adds%setup(0, param)
          call pl%rh2rb(cb)
          call pl%vh2vb(cb)
          call pl%classify(param, lp)
@@ -281,9 +285,9 @@ contains
 
          GM_after = sum(pl%Gmass(1:pl%nbody), pl%status(1:pl%nbody) /= INACTIVE)
          if (param%lenergy) then
-            call self%get_energy_and_momentum(param, pe_pairs=pe_pairs_with_new(pl, id_new, pe_pairs_before))
-            id = self%get_ledger_id("tracer_generation")
-            call self%book_ledger(id, dE=self%te - E_before, dL=self%L_total(:) - L_before(:), dGM=GM_after - GM_before)
+            call nbody_system%get_energy_and_momentum(param, pe_pairs=pe_pairs_with_new(pl, id_new, pe_pairs_before))
+            id = nbody_system%get_ledger_id("tracer_generation")
+            call nbody_system%book_ledger(id, dE=nbody_system%te - E_before, dL=nbody_system%L_total(:) - L_before(:), dGM=GM_after - GM_before)
          end if
       end associate
 
@@ -291,7 +295,7 @@ contains
    end subroutine lipad_gen_tracers_system
 
 
-   module subroutine lipad_gen_dust_split_system(self, param, t)
+   module subroutine lipad_gen_dust_split_system(self, nbody_system, param, t)
       !! author: David A. Minton
       !!
       !! Splits each tracer whose mass has grown by a factor of 2 or more with dust (dust_growth) into whole copies: a tracer
@@ -305,8 +309,10 @@ contains
       !! header for the corrections.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -329,12 +335,12 @@ contains
       class(lipad_pl), pointer :: pl
 
       if (.not. self%lipad_param%ldust_accretion) return
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       if (.not. any((pl%dust_growth(1:npl) >= 2.0_DP) .and. (pl%status(1:npl) /= INACTIVE) &
                     .and. (pl%lipad_class(1:npl) == LIPAD_CLASS_TRACER))) return
-      associate(lp => self%lipad_param, cb => self%cb, nr => self%disk%nbin_r)
+      associate(lp => self%lipad_param, cb => nbody_system%cb, nr => self%disk%nbin_r)
          ! Entries still to come in each annulus that have not been cancelled
          allocate(npending(nr))
          npending(:) = -self%gen_cancel(:)
@@ -344,13 +350,13 @@ contains
          end do
 
          if (param%lenergy) then
-            call self%get_energy_and_momentum(param)
-            E_before = self%te
-            L_before(:) = self%L_total(:)
-            pe_pairs_before = self%pe_pairs
+            call nbody_system%get_energy_and_momentum(param)
+            E_before = nbody_system%te
+            L_before(:) = nbody_system%L_total(:)
+            pe_pairs_before = nbody_system%pe_pairs
          end if
          GM_before = sum(pl%Gmass(1:npl), pl%status(1:npl) /= INACTIVE)
-         id_new = self%maxid + 1
+         id_new = nbody_system%maxid + 1
          tword = self%rng_counter(param, t)
          mu = cb%Gmass
 
@@ -415,8 +421,8 @@ contains
                adds%emfrag_mass(k) = 0.0_DP
                adds%emfrag_radius_ps(k) = 0.0_DP
                adds%emfrag_q(k) = 0.0_DP
-               self%maxid = self%maxid + 1
-               adds%id(k) = self%maxid
+               nbody_system%maxid = nbody_system%maxid + 1
+               adds%id(k) = nbody_system%maxid
                adds%status(k) = ACTIVE
                write(newname, DUSTFMT) adds%id(k)
                call adds%info(k)%set_value(name=newname, status="ACTIVE", origin_type="Dust", origin_time=t, &
@@ -427,10 +433,10 @@ contains
          call store_blocks(self, param)
          if (ncopy == 0) return
 
-         if (allocated(self%pl_adds)) deallocate(self%pl_adds)
-         allocate(self%pl_adds, source=adds)
-         call pl%rearray(self, param)
-         call self%pl_adds%setup(0, param)
+         if (allocated(nbody_system%pl_adds)) deallocate(nbody_system%pl_adds)
+         allocate(nbody_system%pl_adds, source=adds)
+         call pl%rearray(nbody_system, param)
+         call nbody_system%pl_adds%setup(0, param)
          call pl%rh2rb(cb)
          call pl%vh2vb(cb)
          call pl%classify(param, lp)
@@ -438,9 +444,9 @@ contains
 
          GM_after = sum(pl%Gmass(1:pl%nbody), pl%status(1:pl%nbody) /= INACTIVE)
          if (param%lenergy) then
-            call self%get_energy_and_momentum(param, pe_pairs=pe_pairs_with_new(pl, id_new, pe_pairs_before))
-            id = self%get_ledger_id("dust_accretion")
-            call self%book_ledger(id, dE=self%te - E_before, dL=self%L_total(:) - L_before(:), dGM=GM_after - GM_before)
+            call nbody_system%get_energy_and_momentum(param, pe_pairs=pe_pairs_with_new(pl, id_new, pe_pairs_before))
+            id = nbody_system%get_ledger_id("dust_accretion")
+            call nbody_system%book_ledger(id, dE=nbody_system%te - E_before, dL=nbody_system%L_total(:) - L_before(:), dGM=GM_after - GM_before)
          end if
       end associate
 
@@ -453,8 +459,8 @@ contains
       !!
       !! Annulus of the disk grid of entry j of the generation file, or 0 off the grid
       implicit none
-      class(lipad_nbody_system), target, intent(in) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(in) :: self
+         !! LIPAD add-on
       integer(I4B),              intent(in) :: j
          !! Index of the entry of the generation file
       integer(I4B)                          :: ir
@@ -517,8 +523,8 @@ contains
       !! Keeps the dust reservoir and the counts of cancelled entries of the generation file with the LIPAD_* keys, so that
       !! they are written to restart files
       implicit none
-      class(lipad_nbody_system),  target, intent(in)    :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(in) :: self
+         !! LIPAD add-on
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
 
@@ -536,8 +542,8 @@ contains
       !! something, are kept; LIPAD_DUST_SEEDED marks that the reservoir has been seeded, so that it is read back even
       !! when empty.
       implicit none
-      class(lipad_nbody_system),  target, intent(in)    :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(in) :: self
+         !! LIPAD add-on
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       integer(I4B) :: ib, i1, i2, nr, i
