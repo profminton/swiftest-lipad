@@ -1,11 +1,11 @@
 ! Copyright 2026 - David Minton
 ! This file is part of Swiftest.
-! Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License 
+! Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 ! as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
-! Swiftest is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty 
+! Swiftest is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty
 ! of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
-! You should have received a copy of the GNU General Public License along with Swiftest. 
-! If not, see: https://www.gnu.org/licenses. 
+! You should have received a copy of the GNU General Public License along with Swiftest.
+! If not, see: https://www.gnu.org/licenses.
 !
 ! The Kepler solvers in this file are adapted from REBOUND (https://github.com/hannorein/rebound, GPL-3.0), by Hanno Rein
 ! and collaborators (Rein & Liu 2012, A&A 537, A128). We thank the REBOUND project for making them freely available:
@@ -31,17 +31,17 @@ contains
       !!
       !! Drift the bodies along their two-body orbits about the central body (heliocentric positions and velocities).
       !!
-      !! Adapted from Hal Levison's Swift routine drift_tp.f 
+      !! Adapted from Hal Levison's Swift routine drift_tp.f
       !! Adapted from David E. Kaufmann's Swifter routine whm_drift_tp.f90
       implicit none
       ! Arguments
-      class(swiftest_body),         intent(inout) :: self   
+      class(swiftest_body),         intent(inout) :: self
          !! Swiftest test particle data structure
-      class(swiftest_nbody_system), target, intent(inout) :: nbody_system 
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
          !! Swiftest nbody system object
-      class(swiftest_parameters),   intent(in)    :: param  
-         !! Current run configuration parameters 
-      real(DP),                     intent(in)    :: dt     
+      class(swiftest_parameters),   intent(in)    :: param
+         !! Current run configuration parameters
+      real(DP),                     intent(in)    :: dt
          !! Stepsize
 
       call swiftest_drift_body_kepler(self, nbody_system, param, dt, ldemocratic=.false.)
@@ -134,47 +134,6 @@ contains
    end subroutine swiftest_drift_discard_errors
 
 
-   module subroutine swiftest_drift_report_lost(id, mu, dt, r, v, lstdout)
-      !! author: David A. Minton
-      !!
-      !! Report a massive body whose Kepler drift failed, before the integrator stops the run. The report goes to the
-      !! collision log, or to standard output.
-      implicit none
-      ! Arguments
-      integer(I4B),              intent(in) :: id
-         !! Id of the body that failed to drift
-      real(DP),                  intent(in) :: mu
-         !! G*mass the body was drifted about
-      real(DP),                  intent(in) :: dt
-         !! Step of the failed drift
-      real(DP), dimension(NDIM), intent(in) :: r
-         !! Position of the body
-      real(DP), dimension(NDIM), intent(in) :: v
-         !! Velocity of the body
-      logical,                   intent(in) :: lstdout
-         !! Write the report to standard output instead of the collision log
-      ! Internals
-      character(len=STRMAX) :: message
-
-      if (lstdout) then
-         write(*,*) " Planet ", id, " is lost!!!!!!!!!!"
-         write(*,*) mu, dt
-         write(*,*) r(:)
-         write(*,*) v(:)
-         write(*,*) " STOPPING "
-      else
-         write(message, *) " Planet ", id, " is lost!!!!!!!!!!", new_line('a'), &
-                           mu, dt, new_line('a'), &
-                           r(:), new_line('a'), &
-                           v(:), new_line('a'), &
-                           " STOPPING "
-         call swiftest_io_log_one_message(COLLISION_LOG_OUT, message)
-      end if
-
-      return
-   end subroutine swiftest_drift_report_lost
-
-
    module subroutine swiftest_drift_all(mu, x, v, n, param, dt, lmask, iflag)
       !! author: David A. Minton
       !!
@@ -182,23 +141,23 @@ contains
       !! arrays for the vectorized Kepler solver, then scattered back. With GR on, each body's step is scaled by its
       !! orbital energy.
       !!
-      !! Adapted from Hal Levison's Swift routine drift_tp.f 
+      !! Adapted from Hal Levison's Swift routine drift_tp.f
       !! Adapted from David E. Kaufmann's Swifter routine whm_drift_tp.f9
       implicit none
       ! Arguments
-      real(DP), dimension(:),     intent(in)    :: mu    
+      real(DP), dimension(:),     intent(in)    :: mu
          !! Vector of gravitational constants
-      real(DP), dimension(:,:),   intent(inout) :: x, v  
+      real(DP), dimension(:,:),   intent(inout) :: x, v
          !! Position and velocity vectors
-      integer(I4B),               intent(in)    :: n     
+      integer(I4B),               intent(in)    :: n
          !! number of bodies
-      class(swiftest_parameters), intent(in)    :: param 
+      class(swiftest_parameters), intent(in)    :: param
          !! Current run configuration parameters
-      real(DP),                   intent(in)    :: dt    
+      real(DP),                   intent(in)    :: dt
          !! Stepsize
-      logical, dimension(:),      intent(in)    :: lmask 
+      logical, dimension(:),      intent(in)    :: lmask
          !! Logical mask of size self%nbody that determines which bodies to drift.
-      integer(I4B), dimension(:), intent(out)   :: iflag 
+      integer(I4B), dimension(:), intent(out)   :: iflag
          !! Vector of error flags. 0 means no problem
       ! Internals
       integer(I4B), parameter :: NCHUNK = 256
@@ -265,7 +224,7 @@ contains
       real(DP),     dimension(:), contiguous, intent(inout) :: rx, ry, rz, vx, vy, vz
          !! Position and velocity components (updated in place)
       real(DP),     dimension(:), contiguous, intent(in)    :: dt !! Time to drift each body
-      integer(I4B), dimension(:), contiguous, intent(out)   :: iflag !! Error flag of each body: nonzero where the solve failed
+      integer(I4B), dimension(:), contiguous, intent(out)   :: iflag !! Error flag of each body: nonzero where the solve failed, which leaves its state unchanged
       ! Internals
       integer(I4B), parameter :: NWIDE = 64, NMID = 8, NNARROW = 4 !! Lane counts of the groups, widest first
       integer(I4B), parameter :: NHALLEY = 2
@@ -338,7 +297,7 @@ contains
       real(DP),     intent(in)    :: mu !! G*(central mass + body mass)
       real(DP),     intent(inout) :: rx, ry, rz, vx, vy, vz !! Position and velocity components (updated in place)
       real(DP),     intent(in)    :: dt !! Time to drift (either sign)
-      integer(I4B), intent(out)   :: iflag !! Error flag: nonzero if the new state is not finite
+      integer(I4B), intent(out)   :: iflag !! Error flag: nonzero if the new state is not finite, which leaves the state unchanged
       ! Internals
       integer(I4B), parameter :: NMAX_QUART = 64, NMAX_NEWT = 32, NMAX_BISECT = 200
       real(DP) :: x0, y0, z0, u0, w0, s0
@@ -485,8 +444,13 @@ contains
       vy = w0 + (fdh * y0 + gdh * w0)
       vz = s0 + (fdh * z0 + gdh * s0)
 
+      ! A failed drift leaves the state where it was, so that the caller can discard the body with a finite state
       if (.not. (ieee_is_finite(rx) .and. ieee_is_finite(ry) .and. ieee_is_finite(rz) .and. &
-                 ieee_is_finite(vx) .and. ieee_is_finite(vy) .and. ieee_is_finite(vz))) iflag = 1
+                 ieee_is_finite(vx) .and. ieee_is_finite(vy) .and. ieee_is_finite(vz))) then
+         iflag = 1
+         rx = x0; ry = y0; rz = z0
+         vx = u0; vy = w0; vz = s0
+      end if
 
       return
    end subroutine swiftest_drift_one
@@ -551,16 +515,16 @@ contains
       !! record the times of the phases at the step's start and end (see swiftest_drift_cb_rotphase_at)
       !! Units: degrees
       !!
-      !! initial 0 is set at the x-axis 
+      !! initial 0 is set at the x-axis
       implicit none
       ! Arguments
-      class(swiftest_cb),           intent(inout) :: self   
+      class(swiftest_cb),           intent(inout) :: self
          !! Swiftest central body data structure
-      class(swiftest_parameters),   intent(in)    :: param  
-         !! Current run configuration parameters 
+      class(swiftest_parameters),   intent(in)    :: param
+         !! Current run configuration parameters
       real(DP),                     intent(in)    :: t
          !! Time at the start of the step
-      real(DP),                     intent(in)    :: dt     
+      real(DP),                     intent(in)    :: dt
          !! Stepsize
 
       ! The phase at the end of the step, for the kicks at its end; the step stores it in rotphase when it is done

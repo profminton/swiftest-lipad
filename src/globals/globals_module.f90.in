@@ -64,7 +64,6 @@ module globals
    character(*), parameter :: INT_SYMBA              = "SyMBA"
    character(*), parameter :: INT_RINGMOONS          = "RINGMOONS"
    character(*), parameter :: INT_RINGMOONS_SYMBA    = "RINGMOONS_SyMBA"
-   character(*), parameter :: INT_LIPAD              = "SyMBA-LIPAD"
 
 
    integer(I4B), parameter :: STRMAX = 512 !! Maximum size of character strings
@@ -136,8 +135,6 @@ module globals
    character(*), parameter :: NC_INFILE        = 'init_cond.swiftest'
    character(*), parameter :: BIN_OUTFILE      = 'data.swiftest'
    character(*), parameter :: RING_FILE        = 'data.swiftest'
-   character(*), dimension(1), parameter :: EXT_PARAM_PREFIXES = ['LIPAD_']
-      !! Parameter names starting with one of these belong to an integrator extension, which reads them itself
    integer(I4B), parameter :: BINUNIT          = 20 !! File unit number for the binary output file
    integer(I4B), parameter :: PARTICLEUNIT     = 44 !! File unit number for the binary particle info output file
    integer(I4B), parameter :: LUN              = 42 !! File unit number for files that are opened and closed within a single

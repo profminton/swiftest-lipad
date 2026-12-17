@@ -540,14 +540,15 @@ contains
             integrator = INT_SYMBA
          case('RINGMOONS')
             integrator = INT_RINGMOONS
-         case('LIPAD')
-            integrator = INT_LIPAD
          case('RINGMOONS-SYMBA', 'RINGMOONS_SYMBA')
             integrator = INT_RINGMOONS_SYMBA
          case default
-            integrator = UNKNOWN_INTEGRATOR
-            write(*,*) trim(adjustl(arg(1))) // ' is not a valid integrator.'
-            call base_util_exit(USAGE)
+            ! An extension's integrator runs as the built-in integrator it builds on (see swiftest_extension.f90)
+            if (.not. swiftest_extension_integrator(arg(1), integrator)) then
+               integrator = UNKNOWN_INTEGRATOR
+               write(*,*) trim(adjustl(arg(1))) // ' is not a valid integrator.'
+               call base_util_exit(USAGE)
+            end if
          end select
          param_file_name = trim(adjustl(arg(2)))
       end if
@@ -992,8 +993,8 @@ contains
                ! Accept obsolete settings in existing parameter and restart files.
                case ("NPLMAX", "NTPMAX", "SPIN_PRECESSION")
                case default
-                  if (any(index(param_name, EXT_PARAM_PREFIXES) == 1)) then
-                     ! Kept for the integrator extension that reads it (see ext_param_name), and written back out
+                  if (swiftest_extension_owns_param(param_name)) then
+                     ! Kept for the extension that reads it (see ext_param_name), and written back out
                      if (.not. allocated(param%ext_param_name)) allocate(param%ext_param_name(0), param%ext_param_value(0))
                      param%ext_param_name = [param%ext_param_name, [character(STRMAX) :: param_name]]
                      param%ext_param_value = [param%ext_param_value, [character(STRMAX) :: param_value]]
@@ -1225,7 +1226,7 @@ contains
          end if
 
          if ((param%integrator == INT_RMVS) .or. (param%integrator == INT_SYMBA) .or. (param%integrator == INT_RINGMOONS) &
-             .or. (param%integrator == INT_RINGMOONS_SYMBA) .or. (param%integrator == INT_LIPAD)) then
+             .or. (param%integrator == INT_RINGMOONS_SYMBA)) then
             if (.not.param%lclose) then
                write(iomsg, *) 'This integrator requires CHK_CLOSE to be enabled.'
                iostat = -1
@@ -1234,7 +1235,7 @@ contains
          end if
 
          param%lmtiny_pl = (param%integrator == INT_SYMBA) .or. (param%integrator == INT_RINGMOONS) &
-                           .or. (param%integrator == INT_RINGMOONS_SYMBA) .or. (param%integrator == INT_LIPAD)
+                           .or. (param%integrator == INT_RINGMOONS_SYMBA)
 
          if (param%lmtiny_pl .and. param%GMTINY < 0.0_DP) then
             write(iomsg, *) "GMTINY invalid or not set: ", param%GMTINY
@@ -1315,7 +1316,7 @@ contains
          ! The integrators that split off the Kepler motion carry pseudovelocities with GR (Saha & Tremaine 1994); T+U
          ! and IAS15 carry true velocities and apply the velocity-dependent acceleration of Quinn et al. (1991)
          select case(param%integrator)
-         case(INT_WHM, INT_RMVS, INT_HELIO, INT_SYMBA, INT_RINGMOONS, INT_RINGMOONS_SYMBA, INT_LIPAD)
+         case(INT_WHM, INT_RMVS, INT_HELIO, INT_SYMBA, INT_RINGMOONS, INT_RINGMOONS_SYMBA)
             param%lgr_pseudovel = param%lgr
          case(INT_TU4, INT_IAS15)
             param%lgr_pseudovel = .false.
@@ -1391,7 +1392,7 @@ contains
          end if
 
          if ((param%integrator == INT_SYMBA) .or. (param%integrator == INT_RINGMOONS) &
-             .or. (param%integrator == INT_RINGMOONS_SYMBA) .or. (param%integrator == INT_LIPAD)) then
+             .or. (param%integrator == INT_RINGMOONS_SYMBA)) then
             if (.not.param%lenergy) then
                write(iomsg, *) 'This integrator requires ENERGY to be enabled.'
                iostat = -1

@@ -840,6 +840,41 @@ contains
    end function lipad_util_gas_factor_param
 
 
+   module subroutine lipad_util_construct_system(nbody_system, param)
+      !! author: David A. Minton
+      !!
+      !! Builds a SyMBA-LIPAD system: SyMBA's central body, test particles, and encounter and collision lists, with LIPAD
+      !! massive bodies. Called from swiftest_extension_construct_system in place of SyMBA's own constructor. The run then
+      !! takes the integrator name LIPAD_INTEGRATOR, which it writes to its output.
+      implicit none
+      ! Arguments
+      class(swiftest_nbody_system), allocatable, target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object, to be allocated
+      class(swiftest_parameters),                intent(inout) :: param
+         !! Current run configuration parameters
+
+      allocate(lipad_nbody_system :: nbody_system)
+      select type(nbody_system)
+      class is (lipad_nbody_system)
+         allocate(symba_cb :: nbody_system%cb)
+         allocate(lipad_pl :: nbody_system%pl)
+         allocate(symba_tp :: nbody_system%tp)
+
+         allocate(symba_tp :: nbody_system%tp_discards)
+         allocate(lipad_pl :: nbody_system%pl_adds)
+         allocate(lipad_pl :: nbody_system%pl_discards)
+
+         allocate(symba_list_pltp     :: nbody_system%pltp_encounter)
+         allocate(symba_list_plpl     :: nbody_system%plpl_encounter)
+         allocate(collision_list_plpl :: nbody_system%plpl_collision)
+         allocate(collision_list_pltp :: nbody_system%pltp_collision)
+      end select
+      param%integrator = LIPAD_INTEGRATOR
+
+      return
+   end subroutine lipad_util_construct_system
+
+
    module subroutine lipad_util_register_ledger_entries_system(self, param)
       !! author: David A. Minton
       !!

@@ -293,9 +293,9 @@ contains
          !! author: David A. Minton
          !!
          !! Books the change in energy and angular momentum made by the non-conservative part of the kick, anc. The kinetic
-         !! energy, including that of the central body, whose barycentric velocity is -sum(Gm v) / GMcb, is quadratic in 
+         !! energy, including that of the central body, whose barycentric velocity is -sum(Gm v) / GMcb, is quadratic in
          !! the velocities, so the share of the kick that anc makes is exactly sum(m (v_mid - w_mid) . dv_nc), with v_mid
-         !! the velocity halfway through the kick and w_mid that of the central body (see 
+         !! the velocity halfway through the kick and w_mid that of the central body (see
          !! swiftest_util_book_ledger_kick_system). Active bodies are taken by their status, as pl%lmask is scratch space
          !! inside the recursion (symba_util_pl_at_level).
          implicit none

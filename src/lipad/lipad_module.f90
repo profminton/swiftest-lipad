@@ -80,6 +80,10 @@ module lipad
    integer(I4B), parameter :: LIPAD_EMFRAG_NSTATE    = 4
       !! Number of values of the pending exchange saved per body when embryo fragmentation is on
 
+   character(*), parameter :: LIPAD_INTEGRATOR       = "SyMBA-LIPAD"
+      !! Name of the integrator in the output (metadata.json) and the log. The integrator reads in as SyMBA (see
+      !! swiftest_extension.f90), and takes this name once its system is built
+
    integer(I4B) :: lipad_nmigr_state = 0
       !! Number of migration state values saved per body in pl_states.arrows: 0, or 2 + LIPAD_MIGRATION_NAVG when migration
       !! is on. A module variable rather than a component of lipad_pl, because the output writer asks a body object made
@@ -844,6 +848,14 @@ module lipad
          real(DP)                            :: fac
             !! Gas density at time t relative to its initial value
       end function lipad_util_gas_factor_param
+
+      module subroutine lipad_util_construct_system(nbody_system, param)
+         implicit none
+         class(swiftest_nbody_system), allocatable, target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object, to be allocated
+         class(swiftest_parameters),                intent(inout) :: param
+            !! Current run configuration parameters
+      end subroutine lipad_util_construct_system
 
       module subroutine lipad_util_register_ledger_entries_system(self, param)
          implicit none
