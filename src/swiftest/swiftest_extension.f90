@@ -6,18 +6,13 @@
 ! of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
 ! You should have received a copy of the GNU General Public License along with Swiftest.
 ! If not, see: https://www.gnu.org/licenses.
-
 submodule(swiftest) s_swiftest_extension
    !! The extension points of Swiftest, filled in by this fork for its one extension, the SyMBA-LIPAD integrator
-   !! (src/lipad). LIPAD runs as SyMBA: its integrator name reads in as SyMBA, so that every check Swiftest makes of SyMBA
-   !! applies to it, and it builds its own system in swiftest_extension_construct_system. It owns the parameters whose
-   !! names start with LIPAD_, which it parses itself.
-   use lipad, only: lipad_util_construct_system
+   !! (src/lipad). LIPAD runs as SyMBA: param%integrator is SyMBA, so that every check Swiftest makes of SyMBA applies to
+   !! it, and param%extension is LIPAD_INTEGRATOR, which tells swiftest_extension_construct_system to build a LIPAD
+   !! system. It owns the parameters whose names start with LIPAD_, which it parses itself.
+   use lipad, only: lipad_util_construct_system, LIPAD_INTEGRATOR
    implicit none
-
-   logical :: llipad = .false.
-      !! .true. once the LIPAD integrator has been asked for, until the system is built. The name reads in as SyMBA, so
-      !! this is what tells swiftest_extension_construct_system to build a LIPAD system
 
 contains
 
@@ -40,18 +35,18 @@ contains
    end function swiftest_extension_owns_param
 
 
-   module function swiftest_extension_integrator(name, integrator) result(lfound)
+   module function swiftest_extension_integrator(name, integrator, extension) result(lfound)
       !! author: David A. Minton
       !!
-      !! Recognizes the name of the SyMBA-LIPAD integrator, LIPAD (or its Fortran name, SyMBA-LIPAD), which runs as SyMBA,
-      !! and records that the system to be built is a LIPAD one.
+      !! Recognizes the name of the SyMBA-LIPAD integrator, LIPAD (or its own name, SyMBA-LIPAD), which runs as SyMBA.
       implicit none
       ! Arguments
       character(len=*),              intent(in)    :: name
          !! Integrator name given on the command line, in upper case
       character(len=:), allocatable, intent(inout) :: integrator
-         !! The built-in integrator the extension's integrator runs as (one of the INT_ names), if it is found. It may be
-         !! unallocated on entry (swiftest_io_get_args deallocates it before it reads the name)
+         !! The built-in integrator the extension's integrator runs as (one of the INT_ names), if it is found
+      character(len=:), allocatable, intent(inout) :: extension
+         !! The extension's own name for its integrator, as the run reports it, if it is found
       ! Result
       logical                                      :: lfound
          !! True if the name is the integrator of an extension
@@ -59,7 +54,7 @@ contains
       select case(trim(adjustl(name)))
       case("LIPAD", "SYMBA-LIPAD", "SYMBA_LIPAD")
          integrator = INT_SYMBA
-         llipad = .true.
+         extension = LIPAD_INTEGRATOR
          lfound = .true.
       case default
          lfound = .false.
@@ -72,7 +67,7 @@ contains
    module subroutine swiftest_extension_construct_system(nbody_system, param, lhandled)
       !! author: David A. Minton
       !!
-      !! Builds the SyMBA-LIPAD system when the LIPAD integrator was asked for (lipad_util_construct_system).
+      !! Builds the SyMBA-LIPAD system when the run uses the LIPAD integrator (lipad_util_construct_system).
       implicit none
       ! Arguments
       class(swiftest_nbody_system), allocatable, target, intent(inout) :: nbody_system
@@ -82,8 +77,7 @@ contains
       logical,                                   intent(out)   :: lhandled
          !! True if the extension built the system, so the integrator's own constructor is skipped
 
-      lhandled = llipad .and. (param%integrator == INT_SYMBA)
-      llipad = .false.
+      lhandled = (param%extension == LIPAD_INTEGRATOR)
       if (lhandled) call lipad_util_construct_system(nbody_system, param)
 
       return

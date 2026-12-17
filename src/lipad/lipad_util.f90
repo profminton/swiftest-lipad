@@ -128,8 +128,8 @@ contains
       !! author: David A. Minton
       !!
       !! The share of body i of the outermost encounter radius of a pair: RHSCALE = 6.5 Hill radii, as in LIPAD, in place of
-      !! the free-fall radius of SyMBA (symba_util_shell_radius). A pebble is tested for capture at the gas-assisted radius 
-      !! (lipad_util_bondi_radius), which can reach the Hill radius, only while it is in an encounter, so the shells must 
+      !! the free-fall radius of SyMBA (symba_util_shell_radius). A pebble is tested for capture at the gas-assisted radius
+      !! (lipad_util_bondi_radius), which can reach the Hill radius, only while it is in an encounter, so the shells must
       !! enclose the Hill sphere at every step size; the free-fall radius falls below the Hill radius for short steps.
       !!
       !! Adapted from Hal Levison's LIPAD (swift_lipadBC.f), whose encounter radii are RHSCALE * rhill * RSHELL**irec.
@@ -633,7 +633,7 @@ contains
          call base_util_exit(FAILURE, param%display_unit)
       end if
       if (self%lemfrag .and. (upper(param%collision_model) /= "MERGE")) then
-         ! Embryo fragmentation is LIPAD's own collision model for embryos and sub-embryos; Fraggle and the bounce model 
+         ! Embryo fragmentation is LIPAD's own collision model for embryos and sub-embryos; Fraggle and the bounce model
          ! are the alternatives to it
          write(*,*) "LIPAD_EMBRYO_FRAGMENTATION needs COLLISION_MODEL = MERGE: it replaces the collision model"
          call base_util_exit(FAILURE, param%display_unit)
@@ -740,7 +740,7 @@ contains
       !! file distributed with LIPAD version BC: rocky planetesimals of density 3 g/cm^3, a smallest fragment of 1 m, dust
       !! of 30 microns, a disk field from 0.5 to 60 AU, the Benz & Asphaug (1999) disruption law for basalt at 5 km/s, and
       !! sub-embryo migration rates evaluated every 25 y from encounters of 7 Hill radii, averaged over 15 evaluations.
-      !! With embryo fragmentation, bodies above 10^-3 solar masses (about 3 Earth masses) always merge, as in that input 
+      !! With embryo fragmentation, bodies above 10^-3 solar masses (about 3 Earth masses) always merge, as in that input
       !! file.
       !! The gas disk shape defaults to the Hayashi (1981) nebula, with a scale height of 0.047 AU at 1 AU.
       !!
@@ -865,9 +865,9 @@ contains
       !! author: David A. Minton
       !!
       !! Builds a SyMBA-LIPAD system: a SyMBA system whose massive bodies are LIPAD's, with the LIPAD add-on, which reads
-      !! the LIPAD parameters here, before any body is set up or read (lipad_addon_setup). Called from
-      !! swiftest_extension_construct_system in place of SyMBA's own constructor. The run then takes the integrator name
-      !! LIPAD_INTEGRATOR, which it writes to its output.
+      !! the LIPAD parameters in its setup hook, before any body is set up or read (lipad_addon_setup). Called from
+      !! swiftest_extension_construct_system in place of SyMBA's own constructor. The run reports the integrator name
+      !! LIPAD_INTEGRATOR, which it keeps in param%extension.
       implicit none
       ! Arguments
       class(swiftest_nbody_system), allocatable, target, intent(inout) :: nbody_system
@@ -888,17 +888,12 @@ contains
 
          allocate(nbody_system%addons(1))
          allocate(lipad_addon :: nbody_system%addons(1)%item)
-         select type(addon => nbody_system%addons(1)%item)
-         class is (lipad_addon)
-            call addon%setup(param)
-         end select
 
          allocate(symba_list_pltp     :: nbody_system%pltp_encounter)
          allocate(symba_list_plpl     :: nbody_system%plpl_encounter)
          allocate(collision_list_plpl :: nbody_system%plpl_collision)
          allocate(collision_list_pltp :: nbody_system%pltp_collision)
       end select
-      param%integrator = LIPAD_INTEGRATOR
 
       return
    end subroutine lipad_util_construct_system
@@ -978,10 +973,10 @@ contains
       !! author: David A. Minton
       !!
       !! Removes every dust tracer (planetesimals smaller than the smallest fragment) from the system, as LIPAD's
-      !! production runs do with the input option to discard the smallest fragments. The energy, angular momentum, and 
+      !! production runs do with the input option to discard the smallest fragments. The energy, angular momentum, and
       !! mass the dust carried are booked in the "dust_discard" ledger entry.
       !!
-      !! This is for runs that do not need the dust, and for comparisons with LIPAD. With LIPAD_DUST = DYNAMIC (the 
+      !! This is for runs that do not need the dust, and for comparisons with LIPAD. With LIPAD_DUST = DYNAMIC (the
       !! default) dust is followed instead, using the terminal velocity approximation of lipad_gas_drift_pl.
       implicit none
       ! Arguments
@@ -1564,8 +1559,8 @@ contains
    module subroutine lipad_util_xv2aei_pl(self, cb)
       !! author: David A. Minton
       !!
-      !! Updates the semimajor axis, eccentricity, and inclination of tracers and dust from their heliocentric position and 
-      !! velocity. These are the only orbital elements the disk field uses, so the node, argument of pericenter, and anomaly 
+      !! Updates the semimajor axis, eccentricity, and inclination of tracers and dust from their heliocentric position and
+      !! velocity. These are the only orbital elements the disk field uses, so the node, argument of pericenter, and anomaly
       !! that a full conversion (xv2el) computes are skipped. Elements of embryos and sub-embryos are left unchanged.
       implicit none
       ! Arguments
@@ -1607,7 +1602,7 @@ contains
       subroutine ensure_size(arr)
          !! author: David A. Minton
          !!
-         !! Allocates an element array if it is missing or too small. Unlike xv2el, an array that is already large enough 
+         !! Allocates an element array if it is missing or too small. Unlike xv2el, an array that is already large enough
          !! is reused rather than reallocated on every call
          implicit none
          real(DP), dimension(:), allocatable, intent(inout) :: arr
@@ -1627,7 +1622,7 @@ contains
    module subroutine lipad_util_rearray_pl(self, nbody_system, param)
       !! author: David A. Minton
       !!
-      !! Removes discarded bodies and adds the products of collisions, as in SyMBA, then marks the disk field, orbital 
+      !! Removes discarded bodies and adds the products of collisions, as in SyMBA, then marks the disk field, orbital
       !! elements, and classes as out of date so that the next statistical step rebuilds them. SyMBA sorts the bodies by id
       !! before it sorts them by mass, so that tracers of equal mass keep the order a restarted run reads them in.
       implicit none
@@ -1641,7 +1636,7 @@ contains
       ! Internals
       class(lipad_addon), pointer :: lp
 
-      ! Called with self, not self%symba_pl: the spill and sort inside must dispatch to lipad_pl, or the LIPAD arrays 
+      ! Called with self, not self%symba_pl: the spill and sort inside must dispatch to lipad_pl, or the LIPAD arrays
       ! would not follow the bodies they belong to
       call swiftest_util_rearray_pl(self, nbody_system, param)
 
@@ -1934,18 +1929,20 @@ contains
    end subroutine lipad_addon_dealloc
 
 
-   module subroutine lipad_addon_setup(self, param)
+   module subroutine lipad_addon_setup(self, nbody_system, param)
       !! author: David A. Minton
       !!
-      !! Reads the LIPAD parameters (the LIPAD_* keys of the parameter file) and fills in their defaults. Called when the
-      !! system is built (lipad_util_construct_system), because the extra per-body state that LIPAD saves depends on them
+      !! Reads the LIPAD parameters (the LIPAD_* keys of the parameter file) and fills in their defaults. Called as soon as
+      !! the system is built (the add-on setup hook, from swiftest_util_setup_construct_system), because the extra per-body state that LIPAD saves depends on them
       !! and must be known before any body is set up or read in. A new run takes the key of the random number generator
       !! from SEED here, and keeps it with the LIPAD_* keys so that it is written to restart files.
       implicit none
       ! Arguments
-      class(lipad_addon),         intent(inout) :: self
+      class(lipad_addon),           target, intent(inout) :: self
          !! LIPAD add-on
-      class(swiftest_parameters), intent(inout) :: param
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object, built but with no bodies read in yet
+      class(swiftest_parameters),           intent(inout) :: param
          !! Current run configuration parameters (holds the LIPAD_* keys of the parameter file)
       ! Internals
       character(STRMAX) :: keyval
@@ -2177,7 +2174,7 @@ contains
                   E0 = 0.0_DP
                   if (id > 0) E0 = nbody_system%ledger(id)%E
                   call self%apply_kicks(nbody_system, param, dv, lkicked, "subembryo_accretion")
-                  ! collision_resolve_plpl books the whole change in energy over the collisions to E_collisions; this 
+                  ! collision_resolve_plpl books the whole change in energy over the collisions to E_collisions; this
                   ! part belongs to the ledger instead
                   if (id > 0) nbody_system%E_collisions = nbody_system%E_collisions - (nbody_system%ledger(id)%E - E0)
 
@@ -2240,12 +2237,12 @@ contains
    module subroutine lipad_util_apply_kicks_system(self, nbody_system, param, dv, lkicked, ledger_name)
       !! author: David A. Minton
       !!
-      !! Adds velocity changes to bodies and books the change in the energy and angular momentum of the system to a ledger 
+      !! Adds velocity changes to bodies and books the change in the energy and angular momentum of the system to a ledger
       !! entry. The velocity changes are heliocentric; the barycentric velocities, and with them the central body's, follow
       !! from vh2vb.
       !!
       !! The change in kinetic energy is exact, not a difference of two large energies (see swiftest_util_book_ledger_kick_system).
-      !! A kick \( \Delta v_i \) to the heliocentric velocities changes the barycentric velocity of every body by 
+      !! A kick \( \Delta v_i \) to the heliocentric velocities changes the barycentric velocity of every body by
       !! \( \Delta v_i - \Delta w \), with \( \Delta w = \sum_j m_j \Delta v_j / M \), so the kinetic energy changes by
       !! \( \sum_i m_i (v_i + \Delta v_i / 2 - w_{mid}) \cdot \Delta v_i \), where \( w_{mid} \) is the mass-weighted mean heliocentric
       !! velocity halfway through the kick. The angular momentum changes by \( \sum_i m_i (r_i - c) \times \Delta v_i \) about the
@@ -2318,8 +2315,8 @@ contains
       !! author: David A. Minton
       !!
       !! Counter word that names the current statistical half step for the random number generator: twice the number of
-      !! N-body steps since time zero, plus one for the half step that closes a block. The closing half step of one block 
-      !! and the opening half step of the next happen at the same time but get different words. The word depends only on 
+      !! N-body steps since time zero, plus one for the half step that closes a block. The closing half step of one block
+      !! and the opening half step of the next happen at the same time but get different words. The word depends only on
       !! the time, so a restarted run draws the same deviates.
       implicit none
       ! Arguments
