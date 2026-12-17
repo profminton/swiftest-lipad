@@ -195,7 +195,7 @@ contains
    end function relax_factor
 
 
-   module subroutine lipad_gas_set_drag_regimes_system(self, param, t)
+   module subroutine lipad_gas_set_drag_regimes_system(self, nbody_system, param, t)
       !! author: David A. Minton
       !!
       !! Chooses how gas drag is integrated for each body over the next statistical step, from its stopping time t_s at
@@ -209,8 +209,10 @@ contains
       !! Bodies where there is no gas use LIPAD_DRAG_SPLIT, which then does nothing.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(in)    :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -225,7 +227,7 @@ contains
       type(lipad_parameters) :: gas
       class(lipad_pl), pointer :: pl
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       pl%drag_regime(1:npl) = LIPAD_DRAG_SPLIT
@@ -234,7 +236,7 @@ contains
       if (fac <= 0.0_DP) return
 
       gas = self%lipad_param
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       dt_stat = gas%nstat_ratio * param%dt
       !$omp parallel do default(shared) schedule(static) &
       !$omp private(i, rho_g, cs, mfp, vgas, lgas, s, rho_p, lsize, rate, ts, omega)
@@ -352,7 +354,7 @@ contains
    end subroutine lipad_gas_bin_flow
 
 
-   module subroutine lipad_gas_stopping_times_system(self, param, t)
+   module subroutine lipad_gas_stopping_times_system(self, nbody_system, param, t)
       !! author: David A. Minton
       !!
       !! Finds the stopping time of each tracer's planetesimals in the gas at the tracer's current position and velocity
@@ -363,8 +365,10 @@ contains
       !! is called at each build of the disk field.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(in)    :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -376,7 +380,7 @@ contains
       type(lipad_parameters) :: gas
       class(lipad_pl), pointer :: pl
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       pl%tstop(1:npl) = LIPAD_TSTOP_NONE
@@ -384,7 +388,7 @@ contains
       fac = self%lipad_param%gas_factor(t)
       if (fac <= 0.0_DP) return
       gas = self%lipad_param
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       !$omp parallel do default(shared) schedule(static) private(i, s, rho_p, lsize, vphi, vr)
       do i = 1, npl
          if (pl%status(i) == INACTIVE) cycle
@@ -399,7 +403,7 @@ contains
    end subroutine lipad_gas_stopping_times_system
 
 
-   module subroutine lipad_gas_drag_system(self, param, t, dt)
+   module subroutine lipad_gas_drag_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Applies aerodynamic gas drag over the interval dt to the bodies whose stopping time is long compared to the
@@ -419,8 +423,10 @@ contains
       !! takes up the momentum change of the bodies).
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -442,13 +448,13 @@ contains
       fac = self%lipad_param%gas_factor(t)
       if (fac <= 0.0_DP) return
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       allocate(dv(NDIM, npl), lkicked(npl))
 
       gas = self%lipad_param
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       !$omp parallel do default(shared) schedule(static) &
       !$omp private(i, rho_g, cs, mfp, vgas, lgas, s, rho_p, lsize, u, umag)
       do i = 1, npl
@@ -467,7 +473,7 @@ contains
       end do
       !$omp end parallel do
 
-      call self%apply_kicks(param, dv, lkicked, "gas_drag")
+      call self%apply_kicks(nbody_system, param, dv, lkicked, "gas_drag")
 
       return
    end subroutine lipad_gas_drag_system
@@ -502,7 +508,7 @@ contains
    end subroutine opens_gap
 
 
-   module subroutine lipad_gas_find_gaps_system(self, param)
+   module subroutine lipad_gas_find_gaps_system(self, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Finds the gaps that embryos and sub-embryos open in the gas disk (LIPAD_GAPS), with the criterion of
@@ -518,8 +524,10 @@ contains
       !! Adapted from LIPAD routines gaps_gen and gaps_test (swift_lipadBC.f).
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(in)    :: param
          !! Current run configuration parameters
       ! Internals
@@ -534,7 +542,7 @@ contains
          if (.not. self%lipad_param%lgaps) return
          if (self%lipad_param%gas_density0 <= 0.0_DP) return
 
-         call lipad_parts(self, pl=pl)
+         call lipad_parts(nbody_system, pl=pl)
          npl = pl%nbody
          allocate(rin(npl), rout(npl), rrepul(npl))
          n = 0
@@ -542,7 +550,7 @@ contains
             if (pl%status(i) == INACTIVE) cycle
             if (pl%Gmass(i) < param%GMTINY) cycle
             rcyl = sqrt(pl%rh(1, i)**2 + pl%rh(2, i)**2)
-            call opens_gap(self%lipad_param, self%cb%Gmass, pl%Gmass(i), rcyl, lopen, dgap, drepul)
+            call opens_gap(self%lipad_param, nbody_system%cb%Gmass, pl%Gmass(i), rcyl, lopen, dgap, drepul)
             if (.not. lopen) cycle
             n = n + 1
             rin(n) = rcyl - dgap
@@ -559,7 +567,7 @@ contains
    end subroutine lipad_gas_find_gaps_system
 
 
-   module subroutine lipad_gas_type1_system(self, param, t, dt)
+   module subroutine lipad_gas_type1_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Applies Type I migration and the damping of eccentricity and inclination by the gas disk over the interval dt, 
@@ -604,8 +612,10 @@ contains
       !!       II. ApJ 602, 388-395.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -630,13 +640,13 @@ contains
       fac = self%lipad_param%gas_factor(t)
       if (fac <= 0.0_DP) return
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       allocate(dv(NDIM, npl), lkicked(npl), lbig(npl))
 
       gas = self%lipad_param
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       spow = gas%gas_density_index - gas%gas_flare
       lbig(1:npl) = (pl%status(1:npl) /= INACTIVE) .and. (pl%Gmass(1:npl) >= param%GMTINY)
       !$omp parallel do default(shared) schedule(static) &
@@ -693,7 +703,7 @@ contains
          sigma = sqrt(PI) * zs * fac &
                * lipad_kernel_gas_density(gas%gas_density0, a, 0.0_DP, gas%gas_r_ref, gas%gas_density_index, zs)
          mu = Gm / GMcb
-         mud = sigma * a**2 / self%cb%mass
+         mud = sigma * a**2 / nbody_system%cb%mass
          omega = sqrt((GMcb + Gm) / a**3)
          if (ca > 0.0_DP) then
             ta = h**2 / (ca * (2.7_DP + 1.1_DP * spow) * mu * mud * omega)
@@ -720,7 +730,7 @@ contains
       end do
       !$omp end parallel do
 
-      call self%apply_kicks(param, dv, lkicked, "type1")
+      call self%apply_kicks(nbody_system, param, dv, lkicked, "type1")
 
       return
    end subroutine lipad_gas_type1_system
@@ -1148,23 +1158,24 @@ contains
       logical :: lturb
       logical,      dimension(:),   allocatable :: lcoupled
       type(lipad_parameters) :: gas
-      class(lipad_nbody_system), pointer :: sys
+      class(symba_nbody_system), pointer :: sys
+      class(lipad_addon),        pointer :: lp
 
       if (self%nbody == 0) return
       npl = self%nbody
 
-      call lipad_parts(nbody_system, sys=sys)
+      call lipad_parts(nbody_system, sys=sys, addon=lp)
       associate(nbody_system => sys)
          self%lmask(1:npl) = (self%status(1:npl) /= INACTIVE) .and. (self%levelg(1:npl) == nbody_system%irec)
          fac = 0.0_DP
-         if (nbody_system%lipad_param%lgas_drag) fac = nbody_system%lipad_param%gas_factor(nbody_system%t)
+         if (lp%lipad_param%lgas_drag) fac = lp%lipad_param%gas_factor(nbody_system%t)
          allocate(lcoupled(npl))
          lcoupled(1:npl) = self%lmask(1:npl) .and. (self%drag_regime(1:npl) /= LIPAD_DRAG_SPLIT) .and. (fac > 0.0_DP)
          self%lmask(1:npl) = self%lmask(1:npl) .and. .not. lcoupled(1:npl)
          call helio_drift_body(self, nbody_system, param, dt)
 
          if (any(lcoupled(1:npl))) then
-            gas = nbody_system%lipad_param
+            gas = lp%lipad_param
             GMcb = nbody_system%cb%Gmass
             ! Velocity of the central body in the democratic heliocentric frame, so that v_h = v_b - vbcb
             vbcb(:) = 0.0_DP
@@ -1190,7 +1201,7 @@ contains
                   if (.not. lcoupled(i)) cycle
                   if (self%lipad_class(i) /= LIPAD_CLASS_TRACER) cycle
                   if ((self%tstop(i) <= 0.0_DP) .or. (self%tstop(i) >= LIPAD_TSTOP_NONE)) cycle
-                  sq = turb_sqrt_diff(gas, nbody_system%disk, nbody_system%turb_sqrt_diff, GMcb, fac, self%rh(:, i))
+                  sq = turb_sqrt_diff(gas, lp%disk, lp%turb_sqrt_diff, GMcb, fac, self%rh(:, i))
                   if (sq <= 0.0_DP) cycle
                   if (self%drag_regime(i) == LIPAD_DRAG_TERMINAL) then
                      wturb(i) = sq * sqrt(dt)
@@ -1267,11 +1278,11 @@ contains
 
    end subroutine lipad_gas_drift_pl
 
-   module subroutine lipad_gas_pebble_lz_kick_system(self, param, dt)
+   module subroutine lipad_gas_pebble_lz_kick_system(self, nbody_system, param, dt)
       !! author: David A. Minton
       !!
       !! Gives embryos and sub-embryos part of the z angular momentum they are owed for the pebbles they accreted without
-      !! taking their momentum (lipad_util_generate_collision_system): over dt, the fraction LIPAD_LZ_RELEASE_RATE dt / P of
+      !! taking their momentum (lipad_addon_generate_collision): over dt, the fraction LIPAD_LZ_RELEASE_RATE dt / P of
       !! what is owed, with P the orbital period at the body's distance from the z axis, as a kick along the azimuth. What
       !! is owed thus decays over ten local orbits. The kicks are booked in the ledger entry "pebble_angmom".
       !!
@@ -1279,8 +1290,10 @@ contains
       !! half of the statistical step.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: dt
@@ -1293,7 +1306,7 @@ contains
       class(lipad_pl), pointer :: pl
 
       if (lipad_nlz_state == 0) return
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       if (pl%nbody == 0) return
       if (.not. any(pl%lz_pending(1:pl%nbody) /= 0.0_DP)) return
       allocate(dv(NDIM, pl%nbody), source=0.0_DP)
@@ -1302,7 +1315,7 @@ contains
          if ((pl%lz_pending(i) == 0.0_DP) .or. (pl%Gmass(i) < param%GMTINY) .or. (pl%mass(i) <= 0.0_DP)) cycle
          rcyl = norm2(pl%rh(1:2, i))
          if (rcyl <= 0.0_DP) cycle
-         period = TWOPI * sqrt(rcyl**3 / self%cb%Gmass)
+         period = TWOPI * sqrt(rcyl**3 / nbody_system%cb%Gmass)
          dlz = LIPAD_LZ_RELEASE_RATE * pl%lz_pending(i) * dt / period
          dvphi = dlz / (rcyl * pl%mass(i))
          dv(1, i) = -dvphi * pl%rh(2, i) / rcyl
@@ -1310,12 +1323,12 @@ contains
          pl%lz_pending(i) = pl%lz_pending(i) - dlz
          lkicked(i) = .true.
       end do
-      if (any(lkicked(:))) call self%apply_kicks(param, dv, lkicked, "pebble_angmom")
+      if (any(lkicked(:))) call self%apply_kicks(nbody_system, param, dv, lkicked, "pebble_angmom")
 
       return
    end subroutine lipad_gas_pebble_lz_kick_system
 
-   module subroutine lipad_gas_dust_sweep_system(self, param, t, dt)
+   module subroutine lipad_gas_dust_sweep_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Pebbles sweep up dust (LIPAD_DUST_ACCRETION). Each planetesimal of a tracer below LIPAD_RADIUS_COLLIDE_MIN gains
@@ -1340,8 +1353,10 @@ contains
       !! plus the dust is conserved.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -1362,12 +1377,12 @@ contains
       if (.not. allocated(self%dust_reservoir)) return
       fac = self%lipad_param%gas_factor(t)
       if (fac <= 0.0_DP) return
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       nr = self%disk%nbin_r
       gas = self%lipad_param
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       allocate(dm(npl), iann(npl), total(nr), frac(nr))
       dm(:) = 0.0_DP
       iann(:) = 0
@@ -1421,7 +1436,7 @@ contains
    end subroutine lipad_gas_dust_sweep_system
 
 
-   module subroutine lipad_gas_turbulence_field_system(self, param, t)
+   module subroutine lipad_gas_turbulence_field_system(self, nbody_system, param, t)
       !! author: David A. Minton
       !!
       !! Strength of the shear turbulence in each annulus of the disk field (LIPAD_TURB_SHEAR): the square root of the
@@ -1447,8 +1462,10 @@ contains
       !! reproduces LIPAD.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(in)    :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -1466,7 +1483,7 @@ contains
          allocate(self%turb_sqrt_diff(nr), source=-1.0_DP)
          fac = lp%gas_factor(t)
          if (fac <= 0.0_DP) return
-         GMcb = self%cb%Gmass
+         GMcb = nbody_system%cb%Gmass
          do ir = 1, nr
             rc = disk%r_center(ir)
             omega = sqrt(GMcb / rc**3)
@@ -1497,7 +1514,7 @@ contains
    end subroutine lipad_gas_turbulence_field_system
 
 
-   module subroutine lipad_gas_turbulence_kick_system(self, param, t, dt)
+   module subroutine lipad_gas_turbulence_kick_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Turbulent kicks over dt on the tracers whose drag acts in the statistical step (drag_regime = LIPAD_DRAG_SPLIT):
@@ -1510,8 +1527,10 @@ contains
       !! same rms size per half step diffuses their velocities in the same way.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -1530,13 +1549,13 @@ contains
 
       if (dt <= 0.0_DP) return
       if (.not. self%lipad_param%lturbulence) return
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       if (.not. allocated(pl%tstop)) return
       fac = self%lipad_param%gas_factor(t)
       if (fac <= 0.0_DP) return
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       key = self%lipad_param%rng_key
       step_word = self%rng_counter(param, t)
       allocate(dv(NDIM, npl), source=0.0_DP)
@@ -1553,7 +1572,7 @@ contains
                                            int(STREAM_TURB_STAT, I8B) * 65536_I8B, 0_I8B])
          lkicked(i) = .true.
       end do
-      if (any(lkicked)) call self%apply_kicks(param, dv, lkicked, "turbulence")
+      if (any(lkicked)) call self%apply_kicks(nbody_system, param, dv, lkicked, "turbulence")
 
       return
    end subroutine lipad_gas_turbulence_kick_system

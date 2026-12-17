@@ -10,7 +10,7 @@ You should have received a copy of the GNU General Public License along with Swi
 If not, see: https://www.gnu.org/licenses.
 """
 
-from . import core, extensions
+from . import core, extensions, lipad  # lipad registers the SyMBA-LIPAD integrator (swiftest.extensions)
 from ._version import version as __version__
 from .arrow_data import HAS_ARROW_STACK, SwiftestArrowStore, SwiftestEncounterLog, SwiftestLineage
 from .constants import *
@@ -32,5 +32,3 @@ from .migrate import (
 from .physical_properties import PhysicalProperties, get_physical_properties
 from .shgrav import clm_from_ellipsoid, clm_from_relief
 from .simulation import Simulation
-
-from . import lipad  # registers the SyMBA-LIPAD integrator (swiftest.extensions)  # noqa: E402, I001

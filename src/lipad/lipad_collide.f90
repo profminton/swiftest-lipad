@@ -127,7 +127,7 @@ submodule(lipad) s_lipad_collide
 
 contains
 
-   module subroutine lipad_collide_damping_system(self, param, t, dt)
+   module subroutine lipad_collide_damping_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Statistical collisions of tracers with smaller planetesimals over the interval dt, which damp their random
@@ -139,8 +139,10 @@ contains
       !! not depend on the order of the tracers or the number of threads.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -163,7 +165,7 @@ contains
       if (.not. (self%lipad_param%lcollisional_damping .or. self%lipad_param%lfragmentation)) return
       if (self%lipad_param%collision_kernel /= LIPAD_KERNEL_PHYSICAL) return
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       if (self%disk%nmember == 0) return
@@ -182,7 +184,7 @@ contains
 
       !$omp parallel do default(shared) schedule(dynamic) private(i)
       do i = 1, npl
-         call collide_one(self, pl, param, i, dt, fac, key, step_word, sini, dv(:, i), tcell(i), lkicked(i), mps(i), &
+         call collide_one(self, nbody_system, pl, param, i, dt, fac, key, step_word, sini, dv(:, i), tcell(i), lkicked(i), mps(i), &
                           mps_comp(i), lsize(i), frac(i), dmx(:, i), lmx_reset(i))
       end do
       !$omp end parallel do
@@ -223,13 +225,13 @@ contains
          dlz(tcell(i)) = dlz(tcell(i)) + pl%mass(i) * (pl%rh(1, i) * dv(2, i) - pl%rh(2, i) * dv(1, i))
       end do
       call lipad_collide_restore_lz(self%disk, pl, dlz, dv, lkicked)
-      call self%apply_kicks(param, dv, lkicked, "collisional_damping")
+      call self%apply_kicks(nbody_system, param, dv, lkicked, "collisional_damping")
 
       return
    end subroutine lipad_collide_damping_system
 
 
-   module subroutine lipad_collide_product_kernel_system(self, param, t, dt)
+   module subroutine lipad_collide_product_kernel_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Growth of the tracers' planetesimals by perfect merging under the test kernel of Wetherill (1990), in which a body
@@ -256,8 +258,10 @@ contains
       !! masses do not change, so neither does the energy.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -279,7 +283,7 @@ contains
       if (dt <= 0.0_DP) return
       if (self%lipad_param%collision_kernel /= LIPAD_KERNEL_PRODUCT) return
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       itr = pack([(i, i = 1, npl)], (pl%status(1:npl) /= INACTIVE) .and. (pl%lipad_class(1:npl) == LIPAD_CLASS_TRACER) &
@@ -473,7 +477,7 @@ contains
    end subroutine lipad_collide_product_kernel_system
 
 
-   subroutine collide_one(self, pl, param, i, dt, fac, key, step_word, sini, dv, tcell, lkicked, mps, mps_comp, lsize, &
+   subroutine collide_one(self, nbody_system, pl, param, i, dt, fac, key, step_word, sini, dv, tcell, lkicked, mps, mps_comp, lsize, &
                           frac, dmx, lmx_reset)
       !! author: David A. Minton
       !!
@@ -482,8 +486,10 @@ contains
       !! Reads the state of other tracers but writes nothing shared, so it can run in parallel over tracers.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(in)  :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(in) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(in) :: nbody_system
+         !! Swiftest nbody system object
       class(lipad_pl),            intent(in)  :: pl
          !! LIPAD massive body object
       class(swiftest_parameters), intent(in)  :: param
@@ -553,7 +559,7 @@ contains
          is_t = disk%bin_s(s_t)
          tcell = disk%cell(ir, is_t)
 
-         GMcb = self%cb%Gmass
+         GMcb = nbody_system%cb%Gmass
          cphi = r(1) / rcyl
          sphi = r(2) / rcyl
          z = r(3)
@@ -1314,7 +1320,7 @@ contains
    end subroutine lipad_collide_bondi_radius_tracer
 
 
-   module subroutine lipad_collide_mass_transfer_system(self, param, t)
+   module subroutine lipad_collide_mass_transfer_system(self, nbody_system, param, t)
       !! author: David A. Minton
       !!
       !! Mass transfer between size bins (LIPAD's mxfer). A tracer's mass never changes in a statistical collision, only
@@ -1358,8 +1364,10 @@ contains
       !! The disk field is rebuilt before its next use when any tracer is turned.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -1383,7 +1391,7 @@ contains
       class(lipad_pl), pointer :: pl
 
       if (.not. self%lipad_param%lmass_transfer) return
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       if (self%disk%nmember == 0) return
@@ -1396,7 +1404,7 @@ contains
          nc = nr * ns
          lmove = (lp%mass_transfer_sigma_a > 0.0_DP)
          tword = self%rng_counter(param, t)
-         mu = self%cb%Gmass
+         mu = nbody_system%cb%Gmass
          allocate(lchange(npl), wbin(ns), cumk(ns), kbin(ns))
          lchange(:) = .false.
          lany = .false.
@@ -1406,9 +1414,9 @@ contains
             dv(:,:) = 0.0_DP
             lkicked(:) = .false.
             if (param%lenergy) then
-               call self%get_energy_and_momentum(param)
-               E_before = self%te
-               L_before(:) = self%L_total(:)
+               call nbody_system%get_energy_and_momentum(param)
+               E_before = nbody_system%te
+               L_before(:) = nbody_system%L_total(:)
             end if
          end if
 
@@ -1533,15 +1541,15 @@ contains
          self%lfield_current = .false.
 
          if (lmove) then
-            call pl%rh2rb(self%cb)
-            call pl%vh2vb(self%cb)
+            call pl%rh2rb(nbody_system%cb)
+            call pl%vh2vb(nbody_system%cb)
             if (param%lenergy) then
-               call self%get_energy_and_momentum(param)
-               id = self%get_ledger_id("mass_transfer")
-               call self%book_ledger(id, dE=self%te - E_before, dL=self%L_total(:) - L_before(:))
+               call nbody_system%get_energy_and_momentum(param)
+               id = nbody_system%get_ledger_id("mass_transfer")
+               call nbody_system%book_ledger(id, dE=nbody_system%te - E_before, dL=nbody_system%L_total(:) - L_before(:))
             end if
             call lipad_collide_restore_lz(disk, pl, dlz, dv, lkicked)
-            if (any(lkicked)) call self%apply_kicks(param, dv, lkicked, "mass_transfer")
+            if (any(lkicked)) call self%apply_kicks(nbody_system, param, dv, lkicked, "mass_transfer")
          end if
       end associate
 

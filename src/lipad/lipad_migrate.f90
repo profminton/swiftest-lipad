@@ -95,15 +95,17 @@ submodule(lipad) s_lipad_migrate
 
 contains
 
-   module subroutine lipad_migrate_system(self, param, t, dt)
+   module subroutine lipad_migrate_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Evaluates the migration rates of sub-embryos when they are due (every LIPAD_MIGRATION_DT, and after a promotion),
       !! then applies the tangential acceleration of each sub-embryo over the interval dt.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -122,7 +124,7 @@ contains
       if (.not. self%lipad_param%lmigration) return
       if (self%lipad_param%GMEMBRYO <= param%GMTINY) return
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
 
@@ -138,7 +140,7 @@ contains
             tnext = tnext + dtm
          end if
          if (ldue) then
-            call migration_rates(self, pl, param, t)
+            call migration_rates(self, nbody_system, pl, param, t)
             call set_tnext_param(param, tnext)
          end if
       end associate
@@ -155,7 +157,7 @@ contains
          dv(:, i) = pl%vh(:, i) * (dt * pl%migr_accel(i) / vmag)
          lkicked(i) = .true.
       end do
-      call self%apply_kicks(param, dv, lkicked, "subembryo_migration")
+      call self%apply_kicks(nbody_system, param, dv, lkicked, "subembryo_migration")
 
       return
    end subroutine lipad_migrate_system
@@ -188,7 +190,7 @@ contains
    end subroutine set_tnext_param
 
 
-   subroutine migration_rates(self, pl, param, t)
+   subroutine migration_rates(self, nbody_system, pl, param, t)
       !! author: David A. Minton
       !!
       !! Tests each sub-embryo for migration (Minton & Levison 2014 criteria) and finds the migration rate of each that
@@ -198,8 +200,10 @@ contains
       !! Adapted from LIPAD routines smem_migr_getde and smem_migr_test.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(lipad_pl),            intent(inout) :: pl
          !! LIPAD massive body object
       class(swiftest_parameters), intent(inout) :: param
@@ -215,7 +219,7 @@ contains
       integer(I8B) :: step_word
 
       npl = pl%nbody
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       dtm = self%lipad_param%migration_dt
       navg = self%lipad_param%migration_navg
 
@@ -305,7 +309,7 @@ contains
          if (a0 <= 0.0_DP) then
             deltaa = 0.0_DP
          else
-            deltaa = semimajor_axis_change(self, pl, param, i, a0, itr, tstop, step_word)
+            deltaa = semimajor_axis_change(self, nbody_system, pl, param, i, a0, itr, tstop, step_word)
          end if
 
          ! Add the rate to the history and average it (LIPAD's ide, lde1st, and nde)
@@ -326,7 +330,7 @@ contains
    end subroutine migration_rates
 
 
-   function semimajor_axis_change(self, pl, param, i, a0, itr, tstop, step_word) result(deltaa)
+   function semimajor_axis_change(self, nbody_system, pl, param, i, a0, itr, tstop, step_word) result(deltaa)
       !! author: David A. Minton
       !!
       !! Change in the semimajor axis of sub-embryo i over one migration interval, from statistical encounters with the
@@ -337,8 +341,10 @@ contains
       !! Adapted from LIPAD routine smem_migr_getde2.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(in) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(in) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(in) :: nbody_system
+         !! Swiftest nbody system object
       class(lipad_pl),            intent(in) :: pl
          !! LIPAD massive body object
       class(swiftest_parameters), intent(in) :: param
@@ -368,7 +374,7 @@ contains
       logical :: lok
 
       deltaa = 0.0_DP
-      GMcb = self%cb%Gmass
+      GMcb = nbody_system%cb%Gmass
       mpl = pl%Gmass(i) / GMcb
       rpl = pl%radius(i)
       rmin = param%rmin

@@ -499,5 +499,5 @@ LIPAD_INTEGRATOR = register_integrator(
 )
 
 # The setter and getter are also methods of Simulation, as sim.set_lipad(...) and sim.get_lipad(...)
-Simulation.set_lipad = set_lipad
-Simulation.get_lipad = get_lipad
+Simulation.set_lipad = set_lipad  # type: ignore[attr-defined]
+Simulation.get_lipad = get_lipad  # type: ignore[attr-defined]

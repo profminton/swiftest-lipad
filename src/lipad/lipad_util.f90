@@ -17,21 +17,24 @@ submodule(lipad) s_lipad_util
    use swiftest
 contains
 
-   module subroutine lipad_parts(nbody_system, sys, cb, pl, tp, plpl_encounter, pltp_encounter)
+   module subroutine lipad_parts(nbody_system, sys, addon, cb, pl, tp, plpl_encounter, pltp_encounter)
       !! author: David A. Minton
       !!
-      !! Pointers to a LIPAD system and its parts, as their LIPAD types (the central body, test particles and encounter
-      !! lists are those of SyMBA). A system is passed around as its base class, and its parts are declared as the base
-      !! classes of the bodies, so a procedure that needs the LIPAD components would otherwise open a select type for
-      !! each (see symba_parts). Ask for only the parts needed. A system or part of another type is an error. The
+      !! Pointers to the parts of a LIPAD system, as their types: the system itself and its central body, test particles
+      !! and encounter lists are those of SyMBA, the massive bodies are LIPAD's, and the LIPAD state is in its add-on. A
+      !! system is passed around as its base class, and its parts are declared as the base classes of the bodies, so a
+      !! procedure that needs the LIPAD components would otherwise open a select type for each (see symba_parts). Ask for
+      !! only the parts needed. A system or part of another type, or a system without a LIPAD add-on, is an error. The
       !! pointers stay associated as long as the system does, so the actual argument must have the target attribute (as
       !! every dummy argument that holds a system does).
       implicit none
       ! Arguments
       class(base_nbody_system), target, intent(inout) :: nbody_system
          !! The system, of any type
-      class(lipad_nbody_system), pointer, optional, intent(out) :: sys
-         !! The system, as its own type
+      class(symba_nbody_system), pointer, optional, intent(out) :: sys
+         !! The system, as the SyMBA system it is
+      class(lipad_addon),        pointer, optional, intent(out) :: addon
+         !! The system's LIPAD add-on
       class(symba_cb),           pointer, optional, intent(out) :: cb
          !! The central body
       class(lipad_pl),           pointer, optional, intent(out) :: pl
@@ -43,9 +46,25 @@ contains
       class(symba_list_pltp),    pointer, optional, intent(out) :: pltp_encounter
          !! The pl-tp encounter list
 
+      ! Internals
+      integer(I4B) :: i
+
       select type(s => nbody_system)
-      class is (lipad_nbody_system)
+      class is (symba_nbody_system)
          if (present(sys)) sys => s
+         if (present(addon)) then
+            addon => null()
+            if (allocated(s%addons)) then
+               do i = 1, size(s%addons)
+                  select type(x => s%addons(i)%item)
+                  class is (lipad_addon)
+                     addon => x
+                     exit
+                  end select
+               end do
+            end if
+            if (.not. associated(addon)) call lipad_parts_error("LIPAD add-on")
+         end if
          if (present(cb)) then
             select type(x => s%cb)
             class is (symba_cb)
@@ -98,7 +117,7 @@ contains
          !! Stop the run: a part of the system is not of the expected type
          character(len=*), intent(in) :: what
             !! The part
-         write(*,*) "lipad_parts: the " // what // " is not of the LIPAD type"
+         write(*,*) "lipad_parts: the " // what // " is missing or not of the LIPAD type"
          call base_util_exit(FAILURE)
       end subroutine lipad_parts_error
 
@@ -272,7 +291,7 @@ contains
    end subroutine lipad_util_bondi_radius
 
 
-   module subroutine lipad_util_set_flow_system(self)
+   module subroutine lipad_util_set_flow_system(self, nbody_system)
       !! author: David A. Minton
       !!
       !! Copies the grids and the mean flow of the disk field, the central body's mass and barycentric velocity, to the
@@ -280,19 +299,21 @@ contains
       !! only the bodies. Called at the end of each statistical step.
       implicit none
       ! Arguments
-      class(lipad_nbody_system), target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(lipad_pl), pointer :: pl
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       associate(fl => pl%flow, disk => self%disk)
          fl%lbondi = .false.
          if (.not. self%lipad_param%lbondi) return
          if (.not. allocated(self%disk)) return
          if (.not. disk%lflow) return
          fl%lbondi = .true.
-         fl%GMcb = self%cb%Gmass
-         fl%vbcb(:) = self%cb%vb(:)
+         fl%GMcb = nbody_system%cb%Gmass
+         fl%vbcb(:) = nbody_system%cb%vb(:)
          fl%nbin_r = disk%nbin_r
          fl%nbin_s = disk%nbin_s
          fl%r_lo = disk%r_edge(0)
@@ -843,9 +864,10 @@ contains
    module subroutine lipad_util_construct_system(nbody_system, param)
       !! author: David A. Minton
       !!
-      !! Builds a SyMBA-LIPAD system: SyMBA's central body, test particles, and encounter and collision lists, with LIPAD
-      !! massive bodies. Called from swiftest_extension_construct_system in place of SyMBA's own constructor. The run then
-      !! takes the integrator name LIPAD_INTEGRATOR, which it writes to its output.
+      !! Builds a SyMBA-LIPAD system: a SyMBA system whose massive bodies are LIPAD's, with the LIPAD add-on, which reads
+      !! the LIPAD parameters here, before any body is set up or read (lipad_addon_setup). Called from
+      !! swiftest_extension_construct_system in place of SyMBA's own constructor. The run then takes the integrator name
+      !! LIPAD_INTEGRATOR, which it writes to its output.
       implicit none
       ! Arguments
       class(swiftest_nbody_system), allocatable, target, intent(inout) :: nbody_system
@@ -853,9 +875,9 @@ contains
       class(swiftest_parameters),                intent(inout) :: param
          !! Current run configuration parameters
 
-      allocate(lipad_nbody_system :: nbody_system)
+      allocate(symba_nbody_system :: nbody_system)
       select type(nbody_system)
-      class is (lipad_nbody_system)
+      class is (symba_nbody_system)
          allocate(symba_cb :: nbody_system%cb)
          allocate(lipad_pl :: nbody_system%pl)
          allocate(symba_tp :: nbody_system%tp)
@@ -863,6 +885,13 @@ contains
          allocate(symba_tp :: nbody_system%tp_discards)
          allocate(lipad_pl :: nbody_system%pl_adds)
          allocate(lipad_pl :: nbody_system%pl_discards)
+
+         allocate(nbody_system%addons(1))
+         allocate(lipad_addon :: nbody_system%addons(1)%item)
+         select type(addon => nbody_system%addons(1)%item)
+         class is (lipad_addon)
+            call addon%setup(param)
+         end select
 
          allocate(symba_list_pltp     :: nbody_system%pltp_encounter)
          allocate(symba_list_plpl     :: nbody_system%plpl_encounter)
@@ -875,11 +904,11 @@ contains
    end subroutine lipad_util_construct_system
 
 
-   module subroutine lipad_util_register_ledger_entries_system(self, param)
+   module subroutine lipad_util_register_ledger_entries_system(self, nbody_system, param)
       !! author: David A. Minton
       !!
-      !! Registers the ledger entries of a SyMBA run, plus one for each active LIPAD process that changes the energy or 
-      !! angular momentum of the system:
+      !! Registers a ledger entry for each active LIPAD process that changes the energy or angular momentum of the system,
+      !! after those of SyMBA:
       !!
       !! - "gas_drag": aerodynamic drag from the gas disk (lipad_gas_drag_system and lipad_gas_drift_pl)
       !! - "type1": Type I migration and eccentricity and inclination damping by the gas disk (lipad_gas_type1_system)
@@ -894,7 +923,7 @@ contains
       !! - "subembryo_migration": the energy and angular momentum that planetesimal-driven migration gives sub-embryos
       !!   (lipad_migrate_system)
       !! - "subembryo_accretion": the energy and angular momentum the tracers lose when a sub-embryo accretes them, because
-      !!   the sub-embryo keeps its own velocity (lipad_util_generate_collision_system)
+      !!   the sub-embryo keeps its own velocity (lipad_addon_generate_collision)
       !! - "embryo_fragmentation": the changes in energy, angular momentum, and mass when bounced pairs exchange mass,
       !!   tracers are generated from the ejecta, and disrupted bodies become tracers (lipad_emfrag_update_system and
       !!   lipad_emfrag_collide_system). The bounces themselves are collisions, booked with them
@@ -909,42 +938,43 @@ contains
       !! Nothing is registered unless energy is tracked (param%lenergy). The LIPAD parameters must already be read.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
-      class(swiftest_parameters), intent(in)    :: param
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
+      class(swiftest_parameters),           intent(in)    :: param
          !! Current run configuration parameters
       ! Internals
       integer(I4B) :: id
 
-      call symba_util_register_ledger_entries_system(self, param)
       if (.not. param%lenergy) return
-      if ((self%lipad_param%gas_density0 > 0.0_DP) .and. self%lipad_param%lgas_drag) id = self%register_ledger("gas_drag")
-      if ((self%lipad_param%gas_density0 > 0.0_DP) .and. self%lipad_param%ltype1) id = self%register_ledger("type1")
-      if (self%lipad_param%ldust_discard) id = self%register_ledger("dust_discard")
-      if (self%lipad_param%lcollisional_damping) id = self%register_ledger("collisional_damping")
-      if (self%lipad_param%lviscous_stirring) id = self%register_ledger("viscous_stirring")
-      if (self%lipad_param%ldynamical_friction) id = self%register_ledger("dynamical_friction")
-      if (self%lipad_param%lself_gravity) id = self%register_ledger("self_gravity")
+      if ((self%lipad_param%gas_density0 > 0.0_DP) .and. self%lipad_param%lgas_drag) id = nbody_system%register_ledger("gas_drag")
+      if ((self%lipad_param%gas_density0 > 0.0_DP) .and. self%lipad_param%ltype1) id = nbody_system%register_ledger("type1")
+      if (self%lipad_param%ldust_discard) id = nbody_system%register_ledger("dust_discard")
+      if (self%lipad_param%lcollisional_damping) id = nbody_system%register_ledger("collisional_damping")
+      if (self%lipad_param%lviscous_stirring) id = nbody_system%register_ledger("viscous_stirring")
+      if (self%lipad_param%ldynamical_friction) id = nbody_system%register_ledger("dynamical_friction")
+      if (self%lipad_param%lself_gravity) id = nbody_system%register_ledger("self_gravity")
       if (self%lipad_param%lfragmentation .or. (self%lipad_param%collision_kernel == LIPAD_KERNEL_PRODUCT)) &
-         id = self%register_ledger("promotion")
-      if (self%lipad_param%GMEMBRYO > param%GMTINY) id = self%register_ledger("subembryo_encounters")
+         id = nbody_system%register_ledger("promotion")
+      if (self%lipad_param%GMEMBRYO > param%GMTINY) id = nbody_system%register_ledger("subembryo_encounters")
       if (self%lipad_param%lmigration .and. (self%lipad_param%GMEMBRYO > param%GMTINY)) &
-         id = self%register_ledger("subembryo_migration")
-      if (self%lipad_param%GMEMBRYO > param%GMTINY) id = self%register_ledger("subembryo_accretion")
-      if (self%lipad_param%lemfrag) id = self%register_ledger("embryo_fragmentation")
-      if (self%lipad_param%lturbulence) id = self%register_ledger("turbulence")
-      if (len_trim(self%lipad_param%gen_file) > 0) id = self%register_ledger("tracer_generation")
-      if (self%lipad_param%ldust_accretion) id = self%register_ledger("dust_accretion")
+         id = nbody_system%register_ledger("subembryo_migration")
+      if (self%lipad_param%GMEMBRYO > param%GMTINY) id = nbody_system%register_ledger("subembryo_accretion")
+      if (self%lipad_param%lemfrag) id = nbody_system%register_ledger("embryo_fragmentation")
+      if (self%lipad_param%lturbulence) id = nbody_system%register_ledger("turbulence")
+      if (len_trim(self%lipad_param%gen_file) > 0) id = nbody_system%register_ledger("tracer_generation")
+      if (self%lipad_param%ldust_accretion) id = nbody_system%register_ledger("dust_accretion")
       if (self%lipad_param%lmass_transfer .and. (self%lipad_param%mass_transfer_sigma_a > 0.0_DP)) &
-         id = self%register_ledger("mass_transfer")
+         id = nbody_system%register_ledger("mass_transfer")
       if (self%lipad_param%lshort_tstop .and. (self%lipad_param%GMEMBRYO > param%GMTINY)) &
-         id = self%register_ledger("pebble_angmom")
+         id = nbody_system%register_ledger("pebble_angmom")
 
       return
    end subroutine lipad_util_register_ledger_entries_system
 
 
-   module subroutine lipad_util_discard_dust_system(self, param)
+   module subroutine lipad_util_discard_dust_system(self, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Removes every dust tracer (planetesimals smaller than the smallest fragment) from the system, as LIPAD's
@@ -955,8 +985,10 @@ contains
       !! default) dust is followed instead, using the terminal velocity approximation of lipad_gas_drift_pl.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       ! Internals
@@ -966,7 +998,7 @@ contains
       logical, dimension(:), allocatable :: ldust
       class(lipad_pl), pointer :: pl
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       call pl%classify(param, self%lipad_param)
@@ -975,9 +1007,9 @@ contains
       if (.not. any(ldust)) return
 
       if (param%lenergy) then
-         call self%get_energy_and_momentum(param)
-         E_before = self%te
-         L_before(:) = self%L_total(:)
+         call nbody_system%get_energy_and_momentum(param)
+         E_before = nbody_system%te
+         L_before(:) = nbody_system%L_total(:)
          GM_discard = sum(pl%Gmass(1:npl), ldust)
       end if
 
@@ -985,17 +1017,17 @@ contains
          if (.not. ldust(i)) cycle
          pl%ldiscard(i) = .true.
          pl%status(i) = INACTIVE
-         call pl%info(i)%set_value(status="DISCARDED_DUST", discard_time=self%t, discard_rh=pl%rh(:, i), &
+         call pl%info(i)%set_value(status="DISCARDED_DUST", discard_time=nbody_system%t, discard_rh=pl%rh(:, i), &
                                    discard_vh=pl%vh(:, i))
       end do
-      call pl%rearray(self, param)
+      call pl%rearray(nbody_system, param)
       ! The heliocentric velocities are the state between steps; the barycentric ones follow from them
-      call pl%vh2vb(self%cb)
+      call pl%vh2vb(nbody_system%cb)
 
       if (param%lenergy) then
-         call self%get_energy_and_momentum(param)
-         id = self%get_ledger_id("dust_discard")
-         call self%book_ledger(id, dE=self%te - E_before, dL=self%L_total(:) - L_before(:), dGM=-GM_discard)
+         call nbody_system%get_energy_and_momentum(param)
+         id = nbody_system%get_ledger_id("dust_discard")
+         call nbody_system%book_ledger(id, dE=nbody_system%te - E_before, dL=nbody_system%L_total(:) - L_before(:), dGM=-GM_discard)
       end if
 
       self%lfield_current = .false.
@@ -1004,7 +1036,7 @@ contains
    end subroutine lipad_util_discard_dust_system
 
 
-   module subroutine lipad_util_promote_system(self, param)
+   module subroutine lipad_util_promote_system(self, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Promotes to sub-embryos the tracers whose planetesimals have grown to the tracer's whole mass, so that each stands
@@ -1019,8 +1051,10 @@ contains
       !! include the new gravitational pairs, are booked in the "promotion" ledger entry.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       ! Internals
@@ -1035,7 +1069,7 @@ contains
       class(lipad_pl), pointer :: pl
 
       if (.not. (self%lipad_param%lfragmentation .or. (self%lipad_param%collision_kernel == LIPAD_KERNEL_PRODUCT))) return
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       allocate(lpromote(npl))
@@ -1054,9 +1088,9 @@ contains
       end if
 
       if (param%lenergy) then
-         call self%get_energy_and_momentum(param)
-         E_before = self%te
-         L_before(:) = self%L_total(:)
+         call nbody_system%get_energy_and_momentum(param)
+         E_before = nbody_system%te
+         L_before(:) = nbody_system%L_total(:)
       end if
       GM_before = sum(pl%Gmass(1:npl), lpromote)
 
@@ -1072,14 +1106,14 @@ contains
       end do
       call pl%classify(param, self%lipad_param)
       ! Re-sorts by mass and rebuilds the lists of interacting pairs, as after a collision
-      call pl%rearray(self, param)
-      call pl%vh2vb(self%cb)
+      call pl%rearray(nbody_system, param)
+      call pl%vh2vb(nbody_system%cb)
       self%lpromoted = .true.
 
       if (param%lenergy) then
-         call self%get_energy_and_momentum(param)
-         id = self%get_ledger_id("promotion")
-         call self%book_ledger(id, dE=self%te - E_before, dL=self%L_total(:) - L_before(:), &
+         call nbody_system%get_energy_and_momentum(param)
+         id = nbody_system%get_ledger_id("promotion")
+         call nbody_system%book_ledger(id, dE=nbody_system%te - E_before, dL=nbody_system%L_total(:) - L_before(:), &
                                dGM=count(lpromote) * GM_new - GM_before)
       end if
 
@@ -1605,14 +1639,14 @@ contains
       class(swiftest_parameters),   intent(inout) :: param
          !! Current run configuration parameters
       ! Internals
-      class(lipad_nbody_system), pointer :: sys
+      class(lipad_addon), pointer :: lp
 
       ! Called with self, not self%symba_pl: the spill and sort inside must dispatch to lipad_pl, or the LIPAD arrays 
       ! would not follow the bodies they belong to
       call swiftest_util_rearray_pl(self, nbody_system, param)
 
-      call lipad_parts(nbody_system, sys=sys)
-      sys%lfield_current = .false.
+      call lipad_parts(nbody_system, addon=lp)
+      lp%lfield_current = .false.
 
       return
    end subroutine lipad_util_rearray_pl
@@ -1874,14 +1908,14 @@ contains
    end subroutine lipad_util_set_extra_state_pl
 
 
-   module subroutine lipad_util_dealloc_system(self)
+   module subroutine lipad_addon_dealloc(self)
       !! author: David A. Minton
       !!
       !! Deallocates all allocatables and resets all values to defaults. Acts as a base for a finalizer
       implicit none
       ! Arguments
-      class(lipad_nbody_system), target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon), intent(inout) :: self
+         !! LIPAD add-on
 
       if (allocated(self%disk)) then
          call self%disk%dealloc()
@@ -1896,38 +1930,27 @@ contains
       self%istat_step = 0
       self%lfield_current = .false.
 
-      call self%symba_nbody_system%dealloc()
-
       return
-   end subroutine lipad_util_dealloc_system
+   end subroutine lipad_addon_dealloc
 
 
-   module subroutine lipad_util_setup_initialize_system(self, system_history, param)
+   module subroutine lipad_addon_setup(self, param)
       !! author: David A. Minton
       !!
-      !! Initialize a LIPAD nbody system: perform the SyMBA initialization, fill in LIPAD parameters, assign every body its
-      !! planetesimal properties and class, and build the initial disk field.
-      !!
-      !! Each tracer is given the default planetesimal density, and its own radius is reset to that of a single body of the
-      !! tracer's mass at that density. This matches LIPAD's option to force the density of tracer superparticles.
-      !!
-      !! A tracer's planetesimal size comes, in order of precedence, from the mass_ps or radius_ps column of the initial
-      !! conditions (or of the output, on a restart), from LIPAD_RADIUS_PS_INIT, or else the tracer represents a single
-      !! planetesimal.
+      !! Reads the LIPAD parameters (the LIPAD_* keys of the parameter file) and fills in their defaults. Called when the
+      !! system is built (lipad_util_construct_system), because the extra per-body state that LIPAD saves depends on them
+      !! and must be known before any body is set up or read in. A new run takes the key of the random number generator
+      !! from SEED here, and keeps it with the LIPAD_* keys so that it is written to restart files.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),               target, intent(inout) :: self
-         !! LIPAD nbody system object
-      class(swiftest_storage),    allocatable, intent(inout) :: system_history
-         !! Stores the system history between output dumps
-      class(swiftest_parameters),              intent(inout) :: param
-         !! Current run configuration parameters
+      class(lipad_addon),         intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_parameters), intent(inout) :: param
+         !! Current run configuration parameters (holds the LIPAD_* keys of the parameter file)
       ! Internals
-      integer(I4B) :: i, nunsized
       character(STRMAX) :: keyval
-      class(lipad_pl), pointer :: pl
 
-      ! The LIPAD parameters decide which ledger entries exist, and those are registered during the SyMBA initialization
+      ! The LIPAD parameters decide which ledger entries exist, and which extra state columns the bodies have
       call self%lipad_param%read_param(param)
       call self%lipad_param%set_defaults(param)
       ! The number of migration state values each body saves must be known before any body is set up or read
@@ -1964,9 +1987,41 @@ contains
          param%ext_param_name = [param%ext_param_name, [character(STRMAX) :: "LIPAD_RNG_KEY"]]
          param%ext_param_value = [param%ext_param_value, [character(STRMAX) :: keyval]]
       end if
-      call symba_util_setup_initialize_system(self, system_history, param)
 
-      call lipad_parts(self, pl=pl)
+      return
+   end subroutine lipad_addon_setup
+
+
+   module subroutine lipad_addon_initialize(self, nbody_system, system_history, param)
+      !! author: David A. Minton
+      !!
+      !! Sets up LIPAD once the SyMBA system has been read in: registers the ledger entries of the active LIPAD processes
+      !! (before a restart reads the ledger back and before the first output), assigns every body its planetesimal
+      !! properties and class, and builds the initial disk field.
+      !!
+      !! Each tracer is given the default planetesimal density, and its own radius is reset to that of a single body of the
+      !! tracer's mass at that density. This matches LIPAD's option to force the density of tracer superparticles.
+      !!
+      !! A tracer's planetesimal size comes, in order of precedence, from the mass_ps or radius_ps column of the initial
+      !! conditions (or of the output, on a restart), from LIPAD_RADIUS_PS_INIT, or else the tracer represents a single
+      !! planetesimal.
+      implicit none
+      ! Arguments
+      class(lipad_addon),                   target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system),         target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
+      class(swiftest_storage), allocatable,         intent(inout) :: system_history
+         !! Stores the system history between output dumps
+      class(swiftest_parameters),                   intent(inout) :: param
+         !! Current run configuration parameters
+      ! Internals
+      integer(I4B) :: i, nunsized
+      class(lipad_pl), pointer :: pl
+
+      call self%register_ledger_entries(nbody_system, param)
+
+      call lipad_parts(nbody_system, pl=pl)
       associate(npl => pl%nbody, lipad_param => self%lipad_param)
          nunsized = 0
          do i = 1, npl
@@ -1999,7 +2054,7 @@ contains
          ! and the collisional fragments alike. The one-way pull of a sub-embryo on a tracer in a close encounter is
          ! outside the Hamiltonian, and is booked to its own ledger entry
          pl%GMfull = lipad_param%GMEMBRYO
-         pl%id_ledger_encounter = self%get_ledger_id("subembryo_encounters")
+         pl%id_ledger_encounter = nbody_system%get_ledger_id("subembryo_encounters")
       end associate
 
       if (allocated(self%disk)) then
@@ -2009,26 +2064,28 @@ contains
       allocate(lipad_disk :: self%disk)
       call self%disk%setup(self%lipad_param)
 
-      call pl%xv2aei(self%cb)
+      call pl%xv2aei(nbody_system%cb)
       if (self%lipad_param%lshort_tstop) then
-         call self%stopping_times(param, self%t)
-         call self%disk%build(pl, self%cb%Gmass, self%lipad_param%taus_cut)
+         call self%stopping_times(nbody_system, param, nbody_system%t)
+         call self%disk%build(pl, nbody_system%cb%Gmass, self%lipad_param%taus_cut)
       else
          call self%disk%build(pl)
       end if
-      call self%turbulence_field(param, self%t)
+      call self%turbulence_field(nbody_system, param, nbody_system%t)
       self%lfield_current = .true.
 
-      if (len_trim(self%lipad_param%gen_file) > 0) call self%read_gen(param)
+      if (len_trim(self%lipad_param%gen_file) > 0) call self%read_gen(nbody_system, param)
       self%istat_step = 0
 
       return
-   end subroutine lipad_util_setup_initialize_system
+   end subroutine lipad_addon_initialize
 
-   module subroutine lipad_util_generate_collision_system(self, param, t)
+   module subroutine lipad_addon_generate_collision(self, nbody_system, param, t, lhandled)
       !! author: David A. Minton
       !!
-      !! Resolves one collision found by the N-body integrator. Without embryo fragmentation, a collision involving a tracer
+      !! Resolves one collision found by the N-body integrator, in place of the run's collision model, which it calls itself
+      !! where LIPAD leaves the collision to it (so it takes every collision). Without embryo fragmentation, a collision
+      !! involving a tracer
       !! is always a merger, whatever the collision model of the run: the tracer's planetesimals are absorbed by the larger
       !! body. Collisions between embryos and sub-embryos follow the collision model (merge, bounce, or Fraggle).
       !!
@@ -2056,12 +2113,16 @@ contains
       !! - the merged body is placed at the center of mass of the pair, not at the target's position.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
-      class(swiftest_parameters), intent(inout) :: param
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object, whose collider holds the impactors
+      class(swiftest_parameters),           intent(inout) :: param
          !! Current run configuration parameters
-      real(DP),                   intent(in)    :: t
+      real(DP),                             intent(in)    :: t
          !! Time of the collision
+      logical,                              intent(out)   :: lhandled
+         !! True if the add-on resolved the collision (always, for LIPAD)
       ! Internals
       integer(I4B) :: j, itr, isub, ibig, inew, id
       real(DP) :: E0, dlz, rcyl, rcap
@@ -2072,22 +2133,23 @@ contains
       logical :: ltracer, lmerge, lforce_merge, latm
       class(lipad_pl), pointer :: pl
 
-      call lipad_parts(self, pl=pl)
-      associate(impactors => self%collider%impactors, idx => self%collider%impactors%id)
+      lhandled = .true.
+      call lipad_parts(nbody_system, pl=pl)
+      associate(impactors => nbody_system%collider%impactors, idx => nbody_system%collider%impactors%id)
          lforce_merge = .false.
          dlz = 0.0_DP
          if (self%lipad_param%lemfrag .and. (impactors%ncoll == 2)) then
             latm = .false.
             if (pl%flow%lbondi) call pl%bondi_radius(idx(1), idx(2), rcap, latm)
             if (.not. latm) then
-               call self%emfrag_collide(param, t, lmerge)
+               call self%emfrag_collide(nbody_system, param, t, lmerge)
                if (.not. lmerge) return
             end if
             lforce_merge = .true.
          end if
          ltracer = any(pl%Gmass(idx(:)) < param%GMTINY)
          if (.not. (ltracer .or. lforce_merge)) then
-            call self%collider%generate(self, param, t)
+            call nbody_system%collider%generate(nbody_system, param, t)
          else
             ! A tracer and a sub-embryo, each without a collisional family: the tracer takes the sub-embryo's velocity
             if (ltracer .and. (impactors%ncoll == 2)) then
@@ -2101,7 +2163,7 @@ contains
                   ! The z angular momentum the sub-embryo is owed for a pebble, before the pebble takes its velocity
                   if (lipad_nlz_state > 0) then
                      rcyl = norm2(pl%rh(1:2, idx(itr)))
-                     if (pl%tstop(idx(itr)) * sqrt(self%cb%Gmass / rcyl**3) <= self%lipad_param%taus_cut) then
+                     if (pl%tstop(idx(itr)) * sqrt(nbody_system%cb%Gmass / rcyl**3) <= self%lipad_param%taus_cut) then
                         dlz = pl%mass(idx(itr)) &
                             * ((pl%rh(1, idx(itr)) * pl%vh(2, idx(itr)) - pl%rh(2, idx(itr)) * pl%vh(1, idx(itr))) &
                              - (pl%rh(1, idx(isub)) * pl%vh(2, idx(isub)) - pl%rh(2, idx(isub)) * pl%vh(1, idx(isub))))
@@ -2111,13 +2173,13 @@ contains
                   allocate(lkicked(pl%nbody), source=.false.)
                   dv(:, idx(itr)) = pl%vh(:, idx(isub)) - pl%vh(:, idx(itr))
                   lkicked(idx(itr)) = .true.
-                  id = self%get_ledger_id("subembryo_accretion")
+                  id = nbody_system%get_ledger_id("subembryo_accretion")
                   E0 = 0.0_DP
-                  if (id > 0) E0 = self%ledger(id)%E
-                  call self%apply_kicks(param, dv, lkicked, "subembryo_accretion")
+                  if (id > 0) E0 = nbody_system%ledger(id)%E
+                  call self%apply_kicks(nbody_system, param, dv, lkicked, "subembryo_accretion")
                   ! collision_resolve_plpl books the whole change in energy over the collisions to E_collisions; this 
                   ! part belongs to the ledger instead
-                  if (id > 0) self%E_collisions = self%E_collisions - (self%ledger(id)%E - E0)
+                  if (id > 0) nbody_system%E_collisions = nbody_system%E_collisions - (nbody_system%ledger(id)%E - E0)
 
                   ! The kick moved the barycenter, so refresh both velocities and the orbital angular momentum of the pair
                   do j = 1, 2
@@ -2137,12 +2199,12 @@ contains
                   impactors%vbcom(:) = vcom(:)
                end if
             end if
-            call self%collider%merge(self, param, t)
+            call nbody_system%collider%merge(nbody_system, param, t)
          end if
 
          ! The merged body keeps the migration history of the more massive impactor
-         if ((self%collider%status == MERGED) .and. (self%pl_adds%nbody > 0) .and. (lipad_nmigr_state > 0)) then
-            select type(adds => self%pl_adds)
+         if ((nbody_system%collider%status == MERGED) .and. (nbody_system%pl_adds%nbody > 0) .and. (lipad_nmigr_state > 0)) then
+            select type(adds => nbody_system%pl_adds)
             class is (lipad_pl)
                ibig = idx(maxloc(pl%Gmass(idx(:)), dim=1))
                inew = adds%nbody
@@ -2153,8 +2215,8 @@ contains
          end if
 
          ! A merged body starts a new mass transfer account (as LIPAD's merge routines reset fracm and delm)
-         if ((self%collider%status == MERGED) .and. (self%pl_adds%nbody > 0) .and. (lipad_nmxfer_state > 0)) then
-            select type(adds => self%pl_adds)
+         if ((nbody_system%collider%status == MERGED) .and. (nbody_system%pl_adds%nbody > 0) .and. (lipad_nmxfer_state > 0)) then
+            select type(adds => nbody_system%pl_adds)
             class is (lipad_pl)
                inew = adds%nbody
                adds%mxfer_frac(inew) = 1.0_DP
@@ -2163,8 +2225,8 @@ contains
          end if
 
          ! The merged body is owed what its impactors were owed, and what a pebble did not give it
-         if ((self%collider%status == MERGED) .and. (self%pl_adds%nbody > 0) .and. (lipad_nlz_state > 0)) then
-            select type(adds => self%pl_adds)
+         if ((nbody_system%collider%status == MERGED) .and. (nbody_system%pl_adds%nbody > 0) .and. (lipad_nlz_state > 0)) then
+            select type(adds => nbody_system%pl_adds)
             class is (lipad_pl)
                adds%lz_pending(adds%nbody) = sum(pl%lz_pending(idx(:))) + dlz
             end select
@@ -2172,10 +2234,10 @@ contains
       end associate
 
       return
-   end subroutine lipad_util_generate_collision_system
+   end subroutine lipad_addon_generate_collision
 
 
-   module subroutine lipad_util_apply_kicks_system(self, param, dv, lkicked, ledger_name)
+   module subroutine lipad_util_apply_kicks_system(self, nbody_system, param, dv, lkicked, ledger_name)
       !! author: David A. Minton
       !!
       !! Adds velocity changes to bodies and books the change in the energy and angular momentum of the system to a ledger 
@@ -2190,8 +2252,10 @@ contains
       !! center of mass c. The sums are done serially, so that they do not depend on the number of threads.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP), dimension(:,:),   intent(in)    :: dv
@@ -2206,13 +2270,13 @@ contains
       real(DP), dimension(NDIM) :: wmid, c, dL
       class(lipad_pl), pointer :: pl
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       npl = pl%nbody
       if (npl == 0) return
       if (.not. any(lkicked(1:npl))) return
 
       if (param%lenergy) then
-         GMtot = self%cb%Gmass
+         GMtot = nbody_system%cb%Gmass
          wmid(:) = 0.0_DP
          c(:) = 0.0_DP
          do i = 1, npl
@@ -2234,14 +2298,14 @@ contains
             dE = dE + pl%mass(i) * dot_product(pl%vh(:, i) + 0.5_DP * dv(:, i) - wmid(:), dv(:, i))
             dL(:) = dL(:) + pl%mass(i) * ((pl%rh(:, i) - c(:)) .cross. dv(:, i))
          end do
-         id = self%get_ledger_id(ledger_name)
-         call self%book_ledger(id, dE=dE, dL=dL)
+         id = nbody_system%get_ledger_id(ledger_name)
+         call nbody_system%book_ledger(id, dE=dE, dL=dL)
       end if
 
       do i = 1, npl
          if (lkicked(i)) pl%vh(:, i) = pl%vh(:, i) + dv(:, i)
       end do
-      call pl%vh2vb(self%cb)
+      call pl%vh2vb(nbody_system%cb)
 
       ! The tracer orbits have changed
       self%lfield_current = .false.
@@ -2259,8 +2323,8 @@ contains
       !! the time, so a restarted run draws the same deviates.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(in) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(in) :: self
+         !! LIPAD add-on
       class(swiftest_parameters), intent(in) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in) :: t

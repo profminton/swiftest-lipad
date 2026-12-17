@@ -14,15 +14,17 @@ submodule(lipad) s_lipad_step
    use swiftest
 contains
 
-   module subroutine lipad_step_orbits(self, param, t, dt)
+   module subroutine lipad_addon_before_orbits(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
-      !! Advance the orbits of the LIPAD nbody system by one N-body step. The spin and tide half-steps, the central body's
-      !! rotation phase and the time update bracket this whole step, statistical operator included (swiftest_step_system).
+      !! Acts on the system just before its SyMBA step. The spin and tide half-steps, the central body's rotation phase and
+      !! the time update bracket the whole step, statistical operator included (swiftest_step_system), and the add-on hooks
+      !! bracket the SyMBA step inside them.
       !!
       !! The statistical operator S acts on a longer step, dt_stat = nstat_ratio * dt, than the SyMBA map N. The two are
       !! combined by symmetric operator splitting over each block of nstat_ratio N-body steps:
-      !! \( S(dt_{stat}/2) \, N(dt)^{n} \, S(dt_{stat}/2) \). The statistical operator sits outside the symplectic map, so
+      !! \( S(dt_{stat}/2) \, N(dt)^{n} \, S(dt_{stat}/2) \). This hook applies the first half when a block opens, and
+      !! lipad_addon_after_orbits the second when it closes. The statistical operator sits outside the symplectic map, so
       !! dt_stat could later be made adaptive without affecting the SyMBA integration.
       !!
       !! With embryo fragmentation, each step opens by completing the exchanges of mass of the pairs that have bounced and
@@ -36,53 +38,80 @@ contains
       !! swift_lipadBC.f).
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
-      class(swiftest_parameters), intent(inout) :: param
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
+      class(swiftest_parameters),           intent(inout) :: param
          !! Current run configuration parameters
-      real(DP),                   intent(in)    :: t
-         !! Simulation time
-      real(DP),                   intent(in)    :: dt
-         !! Current N-body stepsize
+      real(DP),                             intent(in)    :: t
+         !! Time at the start of the step
+      real(DP),                             intent(in)    :: dt
+         !! Step size
       ! Internals
       real(DP) :: dt_stat
 
       dt_stat = self%lipad_param%nstat_ratio * dt
 
-      ! Pairs that bounced in the last step exchange mass once they have separated, as LIPAD does at the start of each 
+      ! Pairs that bounced in the last step exchange mass once they have separated, as LIPAD does at the start of each
       ! step (emfrac_update)
-      call self%emfrag_update(param, t)
+      call self%emfrag_update(nbody_system, param, t)
 
       if (self%istat_step == 0) then
          ! The block opens in phase 0 of the random number counters, as it does in a run restarted here
          self%stat_phase = 0
          ! Tracers scheduled in LIPAD_GEN_FILE join at the opening of a block, before the disk field is rebuilt (LIPAD's
          ! gen_part, called before its disk update)
-         call self%generate(param, t)
+         call self%generate(nbody_system, param, t)
          ! Tracers grown by dust are split (LIPAD's dust_acc_gen, after gen_part)
-         call self%dust_split(param, t)
+         call self%dust_split(nbody_system, param, t)
          ! The gaps and the drag regimes hold for the whole block, so that each body gets both half steps of the operator
          ! it is in
-         call self%find_gaps(param)
-         call self%set_drag_regimes(param, t)
-         call self%stat_step(param, t, 0.5_DP * dt_stat)
+         call self%find_gaps(nbody_system, param)
+         call self%set_drag_regimes(nbody_system, param, t)
+         call self%stat_step(nbody_system, param, t, 0.5_DP * dt_stat)
       end if
 
-      call symba_step_orbits(self, param, t, dt)
+      return
+   end subroutine lipad_addon_before_orbits
+
+
+   module subroutine lipad_addon_after_orbits(self, nbody_system, param, t, dt)
+      !! author: David A. Minton
+      !!
+      !! Acts on the system just after its SyMBA step: the disk field no longer matches the bodies, and when the step
+      !! closes a block of nstat_ratio N-body steps, the second half of the statistical operator is applied (see
+      !! lipad_addon_before_orbits).
+      implicit none
+      ! Arguments
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
+      class(swiftest_parameters),           intent(inout) :: param
+         !! Current run configuration parameters
+      real(DP),                             intent(in)    :: t
+         !! Time at the start of the step
+      real(DP),                             intent(in)    :: dt
+         !! Step size
+      ! Internals
+      real(DP) :: dt_stat
+
+      dt_stat = self%lipad_param%nstat_ratio * dt
       self%lfield_current = .false.
 
       self%istat_step = self%istat_step + 1
       if (self%istat_step >= self%lipad_param%nstat_ratio) then
          self%stat_phase = 1
-         call self%stat_step(param, t + dt, 0.5_DP * dt_stat)
+         call self%stat_step(nbody_system, param, t + dt, 0.5_DP * dt_stat)
          self%istat_step = 0
       end if
 
       return
-   end subroutine lipad_step_orbits
+   end subroutine lipad_addon_after_orbits
 
 
-   module subroutine lipad_step_statistical_system(self, param, t, dt)
+   module subroutine lipad_step_statistical_system(self, nbody_system, param, t, dt)
       !! author: David A. Minton
       !!
       !! Apply the statistical (sub-grid) operator over the interval dt.
@@ -127,8 +156,10 @@ contains
       !! remaining energy error measures integration error alone.
       implicit none
       ! Arguments
-      class(lipad_nbody_system),  target, intent(inout) :: self
-         !! LIPAD nbody system object
+      class(lipad_addon),           target, intent(inout) :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+         !! Swiftest nbody system object
       class(swiftest_parameters), intent(inout) :: param
          !! Current run configuration parameters
       real(DP),                   intent(in)    :: t
@@ -139,48 +170,48 @@ contains
 
       if (dt <= 0.0_DP) return
 
-      if (self%lipad_param%ldust_discard) call self%discard_dust(param)
+      if (self%lipad_param%ldust_discard) call self%discard_dust(nbody_system, param)
       self%lpromoted = .false.
-      call self%promote(param)
-      call self%gas_drag(param, t, dt)
-      if (self%lipad_param%lshort_tstop) call self%pebble_lz_kick(param, dt)
-      call self%type1(param, t, dt)
-      call self%self_gravity(param, t, dt)
+      call self%promote(nbody_system, param)
+      call self%gas_drag(nbody_system, param, t, dt)
+      if (self%lipad_param%lshort_tstop) call self%pebble_lz_kick(nbody_system, param, dt)
+      call self%type1(nbody_system, param, t, dt)
+      call self%self_gravity(nbody_system, param, t, dt)
 
       ! Pebbles sweep up dust, which changes their stopping times, before the disk field is rebuilt (LIPAD's dust_acc,
       ! called with the disk update)
-      call self%dust_sweep(param, t, dt)
+      call self%dust_sweep(nbody_system, param, t, dt)
 
-      call lipad_parts(self, pl=pl)
+      call lipad_parts(nbody_system, pl=pl)
       if (pl%nbody == 0) return
       if (.not. self%lfield_current) then
          call pl%classify(param, self%lipad_param)
-         call pl%xv2aei(self%cb)
+         call pl%xv2aei(nbody_system%cb)
          if (self%lipad_param%lshort_tstop) then
-            call self%stopping_times(param, t)
-            call self%disk%build(pl, self%cb%Gmass, self%lipad_param%taus_cut)
+            call self%stopping_times(nbody_system, param, t)
+            call self%disk%build(pl, nbody_system%cb%Gmass, self%lipad_param%taus_cut)
          else
             call self%disk%build(pl)
          end if
-         call self%disk%find_isolation(self%cb%Gmass, self%lipad_param%isolation_ch, self%lipad_param%isolation_nbin)
-         call self%turbulence_field(param, t)
+         call self%disk%find_isolation(nbody_system%cb%Gmass, self%lipad_param%isolation_ch, self%lipad_param%isolation_nbin)
+         call self%turbulence_field(nbody_system, param, t)
          self%lfield_current = .true.
       end if
 
-      call self%turbulence_kick(param, t, dt)
+      call self%turbulence_kick(nbody_system, param, t, dt)
 
-      call self%collisional_damping(param, t, dt)
-      call self%coagulate_product(param, t, dt)
-      call self%viscous_stirring(param, t, dt)
-      call self%dynamical_friction(param, t, dt)
-      call self%migrate(param, t, dt)
+      call self%collisional_damping(nbody_system, param, t, dt)
+      call self%coagulate_product(nbody_system, param, t, dt)
+      call self%viscous_stirring(nbody_system, param, t, dt)
+      call self%dynamical_friction(nbody_system, param, t, dt)
+      call self%migrate(nbody_system, param, t, dt)
 
       ! Tracers that have grown by sweeping up much smaller planetesimals take their mass from the tracers of those size
       ! bins (LIPAD's mxfer, which LIPAD calls just before it rebuilds the disk field)
-      call self%mass_transfer(param, t)
+      call self%mass_transfer(nbody_system, param, t)
 
       ! The N-body collision test sees the mean flow only through the bodies
-      if (self%lipad_param%lbondi) call self%set_flow()
+      if (self%lipad_param%lbondi) call self%set_flow(nbody_system)
 
       return
    end subroutine lipad_step_statistical_system

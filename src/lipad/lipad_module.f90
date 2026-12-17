@@ -27,6 +27,13 @@ module lipad
    !! This module holds the data layout and the operator layer. The physics itself is in the stateless module
    !! `lipad_kernels`.
    !!
+   !! A SyMBA-LIPAD run is a plain SyMBA system with LIPAD added on. Its massive bodies are `lipad_pl` (a thin subclass of
+   !! `symba_pl` with the per-tracer state), and its only add-on is a `lipad_addon` that holds the disk, the parameters and
+   !! the statistical-operator bookkeeping. The add-on hooks run the statistical operator around the SyMBA orbit step
+   !! (before_orbits, after_orbits) and resolve the collisions SyMBA finds (generate_collision). The system is built by
+   !! `lipad_util_construct_system`, which the extension hook `swiftest_extension_construct_system` calls when the
+   !! parameter file asks for the LIPAD integrator.
+   !!
    !! Adapted from LIPAD, the Lagrangian Integrator for Planetary Accretion and Dynamics, developed by Harold F. Levison,
    !! Martin J. Duncan, and Edward Thommes, and later extended by Kevin J. Walsh. This is a reimplementation of LIPAD's
    !! physical model on Swiftest's architecture, not a line-by-line port. Departures from LIPAD's algorithms are noted where
@@ -635,8 +642,12 @@ module lipad
    end type lipad_disk
 
 
-   !> SyMBA-LIPAD nbody system
-   type, extends(symba_nbody_system) :: lipad_nbody_system
+   !> The LIPAD add-on of a SyMBA system: the statistical model of the planetesimal disk and the state it keeps between
+   !> steps. The system itself is a plain SyMBA system with LIPAD massive bodies (lipad_pl), built by
+   !> lipad_util_construct_system. The add-on applies the statistical operator in half steps around the SyMBA step
+   !> (before_orbits and after_orbits), resolves the collisions the N-body integrator finds (generate_collision), and
+   !> registers the ledger entries of the LIPAD processes (initialize).
+   type, extends(swiftest_addon) :: lipad_addon
       type(lipad_parameters)         :: lipad_param
          !! LIPAD-specific run configuration
       class(lipad_disk), allocatable :: disk
@@ -673,12 +684,16 @@ module lipad
          !! .true. after a collision has turned embryos or sub-embryos into tracers in place, which the next
          !! lipad_emfrag_update_system reclassifies
    contains
-      procedure :: dealloc    => lipad_util_dealloc_system
+      procedure :: dealloc    => lipad_addon_dealloc
          !! Deallocates all allocatables
-      procedure :: initialize => lipad_util_setup_initialize_system
-         !! Performs LIPAD-specific initialization steps
-      procedure :: step_orbits => lipad_step_orbits
-         !! Advance the orbits of the LIPAD nbody system by one N-body step, applying the statistical operator as needed
+      procedure :: setup      => lipad_addon_setup
+         !! Reads the LIPAD parameters when the system is built, before any body is set up or read
+      procedure :: initialize => lipad_addon_initialize
+         !! Sets up the planetesimal disk once the system has been read in, and registers the LIPAD ledger entries
+      procedure :: before_orbits => lipad_addon_before_orbits
+         !! Opens a block of N-body steps with the first half of the statistical operator
+      procedure :: after_orbits => lipad_addon_after_orbits
+         !! Closes a block of N-body steps with the second half of the statistical operator
       procedure :: stat_step  => lipad_step_statistical_system
          !! Apply the statistical (sub-grid) operator over a time interval
       procedure :: gas_drag   => lipad_gas_drag_system
@@ -729,7 +744,7 @@ module lipad
          !! Radial self-gravity of the tracer disk on tracers and sub-embryos, by the particle-mesh method
       procedure :: apply_kicks => lipad_util_apply_kicks_system
          !! Adds velocity changes to bodies and books the change in energy and angular momentum to a ledger entry
-      procedure :: generate_collision => lipad_util_generate_collision_system
+      procedure :: generate_collision => lipad_addon_generate_collision
          !! Resolves a collision: tracers always merge, and a sub-embryo keeps its velocity when it accretes one
       procedure :: emfrag_collide => lipad_emfrag_collide_system
          !! Embryo fragmentation: decides whether a colliding pair merges, bounces, or is disrupted, and does the latter two
@@ -738,17 +753,19 @@ module lipad
       procedure :: rng_counter => lipad_util_rng_counter_system
          !! Counter word that names the current statistical half step for the random number generator
       procedure :: register_ledger_entries => lipad_util_register_ledger_entries_system
-         !! Registers the ledger entries of a SyMBA run plus those of the active LIPAD processes
-   end type lipad_nbody_system
+         !! Registers the ledger entries of the active LIPAD processes
+   end type lipad_addon
 
 
    interface
-      module subroutine lipad_parts(nbody_system, sys, cb, pl, tp, plpl_encounter, pltp_encounter)
+      module subroutine lipad_parts(nbody_system, sys, addon, cb, pl, tp, plpl_encounter, pltp_encounter)
          implicit none
          class(base_nbody_system), target, intent(inout) :: nbody_system
             !! The system, of any type
-         class(lipad_nbody_system), pointer, optional, intent(out) :: sys
-            !! The system, as its own type
+         class(symba_nbody_system), pointer, optional, intent(out) :: sys
+            !! The system, as the SyMBA system it is
+         class(lipad_addon),        pointer, optional, intent(out) :: addon
+            !! The system's LIPAD add-on
          class(symba_cb),           pointer, optional, intent(out) :: cb
             !! The central body
          class(lipad_pl),           pointer, optional, intent(out) :: pl
@@ -825,10 +842,12 @@ module lipad
             !! Capture radius, or the geometric collision radius when the pair is not an embryo and a tracer
       end subroutine lipad_util_bondi_radius
 
-      module subroutine lipad_util_set_flow_system(self)
+      module subroutine lipad_util_set_flow_system(self, nbody_system)
          implicit none
-         class(lipad_nbody_system), target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
       end subroutine lipad_util_set_flow_system
 
       module subroutine lipad_util_read_param(self, param)
@@ -857,38 +876,46 @@ module lipad
             !! Current run configuration parameters
       end subroutine lipad_util_construct_system
 
-      module subroutine lipad_util_register_ledger_entries_system(self, param)
+      module subroutine lipad_util_register_ledger_entries_system(self, nbody_system, param)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
-         class(swiftest_parameters), intent(in)    :: param
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),           intent(in)    :: param
             !! Current run configuration parameters
       end subroutine lipad_util_register_ledger_entries_system
 
-      module subroutine lipad_gas_set_drag_regimes_system(self, param, t)
+      module subroutine lipad_gas_set_drag_regimes_system(self, nbody_system, param, t)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(in)    :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
             !! Simulation time
       end subroutine lipad_gas_set_drag_regimes_system
 
-      module subroutine lipad_gas_stopping_times_system(self, param, t)
+      module subroutine lipad_gas_stopping_times_system(self, nbody_system, param, t)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(in)    :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
             !! Simulation time
       end subroutine lipad_gas_stopping_times_system
 
-      module subroutine lipad_gas_dust_sweep_system(self, param, t, dt)
+      module subroutine lipad_gas_dust_sweep_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -897,10 +924,12 @@ module lipad
             !! Step
       end subroutine lipad_gas_dust_sweep_system
 
-      module subroutine lipad_gen_dust_split_system(self, param, t)
+      module subroutine lipad_gen_dust_split_system(self, nbody_system, param, t)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -909,44 +938,52 @@ module lipad
 
       module subroutine lipad_gen_store_dust_system(self, param)
          implicit none
-         class(lipad_nbody_system),  target, intent(in)    :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(in) :: self
+            !! LIPAD add-on
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
       end subroutine lipad_gen_store_dust_system
 
-      module subroutine lipad_gen_read_system(self, param)
+      module subroutine lipad_gen_read_system(self, nbody_system, param)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
       end subroutine lipad_gen_read_system
 
-      module subroutine lipad_gen_tracers_system(self, param, t)
+      module subroutine lipad_gen_tracers_system(self, nbody_system, param, t)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
             !! Simulation time
       end subroutine lipad_gen_tracers_system
 
-      module subroutine lipad_gas_turbulence_field_system(self, param, t)
+      module subroutine lipad_gas_turbulence_field_system(self, nbody_system, param, t)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(in)    :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
             !! Simulation time
       end subroutine lipad_gas_turbulence_field_system
 
-      module subroutine lipad_gas_turbulence_kick_system(self, param, t, dt)
+      module subroutine lipad_gas_turbulence_kick_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -955,10 +992,12 @@ module lipad
             !! Time interval
       end subroutine lipad_gas_turbulence_kick_system
 
-      module subroutine lipad_gas_pebble_lz_kick_system(self, param, dt)
+      module subroutine lipad_gas_pebble_lz_kick_system(self, nbody_system, param, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: dt
@@ -1034,10 +1073,12 @@ module lipad
             !! .true. if the capture radius exceeds s_t (a gas-assisted capture: perfect sticking)
       end subroutine lipad_collide_bondi_radius_tracer
 
-      module subroutine lipad_collide_damping_system(self, param, t, dt)
+      module subroutine lipad_collide_damping_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1046,20 +1087,24 @@ module lipad
             !! Time interval covered by this application of the operator
       end subroutine lipad_collide_damping_system
 
-      module subroutine lipad_collide_mass_transfer_system(self, param, t)
+      module subroutine lipad_collide_mass_transfer_system(self, nbody_system, param, t)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
             !! Simulation time
       end subroutine lipad_collide_mass_transfer_system
 
-      module subroutine lipad_collide_product_kernel_system(self, param, t, dt)
+      module subroutine lipad_collide_product_kernel_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1187,10 +1232,12 @@ module lipad
             !! .true. for the bodies whose velocity changes
       end subroutine lipad_collide_restore_lz
 
-      module subroutine lipad_dynfric_system(self, param, t, dt)
+      module subroutine lipad_dynfric_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1199,10 +1246,12 @@ module lipad
             !! Time interval covered by this application of the operator
       end subroutine lipad_dynfric_system
 
-      module subroutine lipad_migrate_system(self, param, t, dt)
+      module subroutine lipad_migrate_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1211,10 +1260,12 @@ module lipad
             !! Time interval covered by this application of the operator
       end subroutine lipad_migrate_system
 
-      module subroutine lipad_stir_viscous_system(self, param, t, dt)
+      module subroutine lipad_stir_viscous_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1223,20 +1274,26 @@ module lipad
             !! Time interval covered by this application of the operator
       end subroutine lipad_stir_viscous_system
 
-      module subroutine lipad_util_generate_collision_system(self, param, t)
+      module subroutine lipad_addon_generate_collision(self, nbody_system, param, t, lhandled)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
-         class(swiftest_parameters), intent(inout) :: param
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object, whose collider holds the impactors
+         class(swiftest_parameters),           intent(inout) :: param
             !! Current run configuration parameters
-         real(DP),                   intent(in)    :: t
+         real(DP),                             intent(in)    :: t
             !! Time of the collision
-      end subroutine lipad_util_generate_collision_system
+         logical,                              intent(out)   :: lhandled
+            !! True if the add-on resolved the collision (always, for LIPAD)
+      end subroutine lipad_addon_generate_collision
 
-      module subroutine lipad_emfrag_collide_system(self, param, t, lmerge)
+      module subroutine lipad_emfrag_collide_system(self, nbody_system, param, t, lmerge)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1245,20 +1302,24 @@ module lipad
             !! .true. if the pair is to merge, which the caller then does
       end subroutine lipad_emfrag_collide_system
 
-      module subroutine lipad_emfrag_update_system(self, param, t)
+      module subroutine lipad_emfrag_update_system(self, nbody_system, param, t)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
             !! Simulation time
       end subroutine lipad_emfrag_update_system
 
-      module subroutine lipad_util_apply_kicks_system(self, param, dv, lkicked, ledger_name)
+      module subroutine lipad_util_apply_kicks_system(self, nbody_system, param, dv, lkicked, ledger_name)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP), dimension(:,:),   intent(in)    :: dv
@@ -1271,8 +1332,8 @@ module lipad
 
       pure module function lipad_util_rng_counter_system(self, param, t) result(word)
          implicit none
-         class(lipad_nbody_system),  target, intent(in) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(in) :: self
+            !! LIPAD add-on
          class(swiftest_parameters), intent(in) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in) :: t
@@ -1289,26 +1350,32 @@ module lipad
             !! Key of the random number generator, from the run's SEED
       end function lipad_util_rng_key
 
-      module subroutine lipad_util_promote_system(self, param)
+      module subroutine lipad_util_promote_system(self, nbody_system, param)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
       end subroutine lipad_util_promote_system
 
-      module subroutine lipad_util_discard_dust_system(self, param)
+      module subroutine lipad_util_discard_dust_system(self, nbody_system, param)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
       end subroutine lipad_util_discard_dust_system
 
-      module subroutine lipad_pm_kick_system(self, param, t, dt)
+      module subroutine lipad_pm_kick_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1327,18 +1394,22 @@ module lipad
             !! Radial acceleration (negative inward)
       end function lipad_pm_field_accel
 
-      module subroutine lipad_gas_find_gaps_system(self, param)
+      module subroutine lipad_gas_find_gaps_system(self, nbody_system, param)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(in)    :: param
             !! Current run configuration parameters
       end subroutine lipad_gas_find_gaps_system
 
-      module subroutine lipad_gas_type1_system(self, param, t, dt)
+      module subroutine lipad_gas_type1_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1347,10 +1418,12 @@ module lipad
             !! Time interval over which Type I acts
       end subroutine lipad_gas_type1_system
 
-      module subroutine lipad_gas_drag_system(self, param, t, dt)
+      module subroutine lipad_gas_drag_system(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
@@ -1545,21 +1618,31 @@ module lipad
             !! Logical flag indicating whether or not this operation should alter the keeps array or not
       end subroutine lipad_util_spill_pl
 
-      module subroutine lipad_util_dealloc_system(self)
+      module subroutine lipad_addon_dealloc(self)
          implicit none
-         class(lipad_nbody_system), target, intent(inout) :: self
-            !! LIPAD nbody system object
-      end subroutine lipad_util_dealloc_system
+         class(lipad_addon), intent(inout) :: self
+            !! LIPAD add-on
+      end subroutine lipad_addon_dealloc
 
-      module subroutine lipad_util_setup_initialize_system(self, system_history, param)
+      module subroutine lipad_addon_setup(self, param)
          implicit none
-         class(lipad_nbody_system),               target, intent(inout) :: self
-            !! LIPAD nbody system object
-         class(swiftest_storage),    allocatable, intent(inout) :: system_history
+         class(lipad_addon),         intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_parameters), intent(inout) :: param
+            !! Current run configuration parameters (holds the LIPAD_* keys of the parameter file)
+      end subroutine lipad_addon_setup
+
+      module subroutine lipad_addon_initialize(self, nbody_system, system_history, param)
+         implicit none
+         class(lipad_addon),                   target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system),         target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_storage), allocatable,         intent(inout) :: system_history
             !! Stores the system history between output dumps
-         class(swiftest_parameters),              intent(inout) :: param
+         class(swiftest_parameters),                   intent(inout) :: param
             !! Current run configuration parameters
-      end subroutine lipad_util_setup_initialize_system
+      end subroutine lipad_addon_initialize
    end interface
 
 
@@ -1651,22 +1734,40 @@ module lipad
 
 
    interface
-      module subroutine lipad_step_orbits(self, param, t, dt)
+      module subroutine lipad_addon_before_orbits(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
-         class(swiftest_parameters), intent(inout) :: param
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),           intent(inout) :: param
             !! Current run configuration parameters
-         real(DP),                   intent(in)    :: t
-            !! Simulation time
-         real(DP),                   intent(in)    :: dt
-            !! Current N-body stepsize
-      end subroutine lipad_step_orbits
+         real(DP),                             intent(in)    :: t
+            !! Time at the start of the step
+         real(DP),                             intent(in)    :: dt
+            !! Step size
+      end subroutine lipad_addon_before_orbits
 
-      module subroutine lipad_step_statistical_system(self, param, t, dt)
+      module subroutine lipad_addon_after_orbits(self, nbody_system, param, t, dt)
          implicit none
-         class(lipad_nbody_system),  target, intent(inout) :: self
-            !! LIPAD nbody system object
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),           intent(inout) :: param
+            !! Current run configuration parameters
+         real(DP),                             intent(in)    :: t
+            !! Time at the start of the step
+         real(DP),                             intent(in)    :: dt
+            !! Step size
+      end subroutine lipad_addon_after_orbits
+
+      module subroutine lipad_step_statistical_system(self, nbody_system, param, t, dt)
+         implicit none
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
          class(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters
          real(DP),                   intent(in)    :: t
