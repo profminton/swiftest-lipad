@@ -132,7 +132,7 @@ contains
       ! Internals
       real(DP), dimension(NDIM)       :: L_total_now,  L_orbit_now,  L_rot_now
       real(DP)                        :: ke_orbit_now,  ke_rot_now,  pe_now,  E_orbit_now, be_now, be_cb_now, te_now
-      real(DP)                        :: GMtot_now, GMbodies_now
+      real(DP)                        :: GMtot_now, GMbodies_now, L_scale
       real(DP)                        :: E_ledger, GM_ledger
       real(DP), dimension(NDIM)       :: L_ledger
       real(DP),         parameter     :: MASS_ERROR_TOLERANCE = 1e-8_DP
@@ -176,26 +176,46 @@ contains
          if (nbody_system%GMbodies_orig <= 0.0_DP) nbody_system%GMbodies_orig = GMbodies_now
 
          if (.not.param%lfirstenergy) then
-            nbody_system%ke_orbit_error = (ke_orbit_now - nbody_system%ke_orbit_orig) / abs(nbody_system%te_orig)
-            nbody_system%ke_rot_error = (ke_rot_now - nbody_system%ke_rot_orig) / abs(nbody_system%te_orig)
-            nbody_system%pe_error = (pe_now - nbody_system%pe_orig) / abs(nbody_system%te_orig)
-
-            nbody_system%be_error = (be_now - nbody_system%be_orig + nbody_system%dbe_cb) / abs(nbody_system%te_orig)
+            ! A run whose starting energy or angular momentum is zero (only test particles about the central body, say) has no
+            ! scale to measure the errors against, so they are reported as zero rather than divided by zero
+            if (abs(nbody_system%te_orig) < 10*tiny(1.0_DP)) then
+               nbody_system%ke_orbit_error = 0.0_DP
+               nbody_system%ke_rot_error = 0.0_DP
+               nbody_system%pe_error = 0.0_DP
+               nbody_system%be_error = 0.0_DP
+               nbody_system%Ecoll_error = 0.0_DP
+               nbody_system%E_untracked_error = 0.0_DP
+               nbody_system%te_error = 0.0_DP
+            else
+               nbody_system%ke_orbit_error = (ke_orbit_now - nbody_system%ke_orbit_orig) / abs(nbody_system%te_orig)
+               nbody_system%ke_rot_error = (ke_rot_now - nbody_system%ke_rot_orig) / abs(nbody_system%te_orig)
+               nbody_system%pe_error = (pe_now - nbody_system%pe_orig) / abs(nbody_system%te_orig)
+               nbody_system%be_error = (be_now - nbody_system%be_orig + nbody_system%dbe_cb) / abs(nbody_system%te_orig)
+               nbody_system%Ecoll_error = nbody_system%E_collisions / abs(nbody_system%te_orig)
+               nbody_system%E_untracked_error = nbody_system%E_untracked / abs(nbody_system%te_orig)
+               nbody_system%te_error = (nbody_system%te - nbody_system%te_orig - nbody_system%E_collisions &
+                                        - nbody_system%E_untracked - E_ledger) / abs(nbody_system%te_orig) &
+                                     + nbody_system%dbe_cb / abs(nbody_system%te_orig)
+            end if
 
             if (abs(nbody_system%E_orbit_orig) < 10*tiny(1.0_DP)) then
                nbody_system%E_orbit_error = 0.0_DP
             else
                nbody_system%E_orbit_error = (E_orbit_now - nbody_system%E_orbit_orig) / abs(nbody_system%E_orbit_orig)
             end if
-            nbody_system%Ecoll_error = nbody_system%E_collisions / abs(nbody_system%te_orig)
-            nbody_system%E_untracked_error = nbody_system%E_untracked / abs(nbody_system%te_orig)
-            nbody_system%te_error = (nbody_system%te - nbody_system%te_orig - nbody_system%E_collisions - nbody_system%E_untracked &
-                                     - E_ledger) / abs(nbody_system%te_orig) + nbody_system%dbe_cb / abs(nbody_system%te_orig)
 
-            nbody_system%L_orbit_error = norm2(L_orbit_now(:) - nbody_system%L_orbit_orig(:)) / norm2(nbody_system%L_total_orig(:))
-            nbody_system%L_rot_error = norm2(L_rot_now(:) - nbody_system%L_rot_orig(:)) / norm2(nbody_system%L_total_orig(:))
-            nbody_system%L_escape_error = norm2(nbody_system%L_escape(:)) / norm2(nbody_system%L_total_orig(:))
-            nbody_system%L_total_error = norm2(L_total_now(:) - nbody_system%L_total_orig(:)) / norm2(nbody_system%L_total_orig(:))
+            L_scale = norm2(nbody_system%L_total_orig(:))
+            if (L_scale < 10*tiny(1.0_DP)) then
+               nbody_system%L_orbit_error = 0.0_DP
+               nbody_system%L_rot_error = 0.0_DP
+               nbody_system%L_escape_error = 0.0_DP
+               nbody_system%L_total_error = 0.0_DP
+            else
+               nbody_system%L_orbit_error = norm2(L_orbit_now(:) - nbody_system%L_orbit_orig(:)) / L_scale
+               nbody_system%L_rot_error = norm2(L_rot_now(:) - nbody_system%L_rot_orig(:)) / L_scale
+               nbody_system%L_escape_error = norm2(nbody_system%L_escape(:)) / L_scale
+               nbody_system%L_total_error = norm2(L_total_now(:) - nbody_system%L_total_orig(:)) / L_scale
+            end if
 
             nbody_system%Mescape_error = nbody_system%GMescape / nbody_system%GMtot_orig
             ! Mass balance of everything but the central body's initial mass (see GMbodies)
@@ -702,6 +722,7 @@ contains
       integer(I4B)                   :: ilength, ifirst, ilast, i         !! Variables used to parse input file
       character(STRMAX)              :: line                              !! Line of the input file
       character(len=:), allocatable  :: line_trim, param_name, param_value !! Strings used to parse the param file
+      character(STRMAX)              :: ext_entry                         !! Key or value kept for an extension
       character(*), parameter         :: linefmt = '(A)'                   !! Format code for simple text string
       integer(I4B)                   :: nseeds, nseeds_from_file
       logical                        :: seed_set                !! Is the random seed set in the input file?
@@ -870,6 +891,8 @@ contains
                case("YARKOVSKY_MODEL")
                   call swiftest_io_toupper(param_value)
                   param%yarkovsky_model = trim(param_value)
+               case("RADIATION_SHADOW_MIN_RADIUS")
+                  read(param_value, *, err = 667, iomsg = iomsg) param%radiation_shadow_rmin
                case("YARKOVSKY_RHO_CP")
                   read(param_value, *, err = 667, iomsg = iomsg) param%yarkovsky_rho_cp
                case("YARKOVSKY_SCHACH")
@@ -1015,8 +1038,12 @@ contains
                   if (swiftest_extension_owns_param(param_name)) then
                      ! Kept for the extension that reads it (see ext_param_name), and written back out
                      if (.not. allocated(param%ext_param_name)) allocate(param%ext_param_name(0), param%ext_param_value(0))
-                     param%ext_param_name = [param%ext_param_name, [character(STRMAX) :: param_name]]
-                     param%ext_param_value = [param%ext_param_value, [character(STRMAX) :: param_value]]
+                     ! Padded through a fixed-length variable: gfortran's -fcheck=bounds wrongly rejects an array
+                     ! constructor with a type-spec whose items are shorter than it
+                     ext_entry = param_name
+                     param%ext_param_name = [param%ext_param_name, ext_entry]
+                     ext_entry = param_value
+                     param%ext_param_value = [param%ext_param_value, ext_entry]
                   else if (lyaml) then
                      ! A YAML file's core sections hold only the keys of the parameter schema
                      if (yaml_core(iyaml)) then
@@ -1188,6 +1215,12 @@ contains
             iostat = -1
             return
          end if
+         if (.not. (param%radiation_shadow_rmin >= 0.0_DP .and. param%radiation_shadow_rmin <= huge(1.0_DP))) then
+            write(iomsg, *) 'RADIATION_SHADOW_MIN_RADIUS must be finite and not negative'
+            iostat = -1
+            return
+         end if
+         param%lthermal_pl = param%lyarkovsky .or. param%lradiation
          if (param%lyorp .and. .not. param%lrotation) then
             iomsg = 'YORP requires ROTATION'
             iostat = -1
@@ -1341,9 +1374,8 @@ contains
             param%integrator = INT_RINGMOONS
          end if
 
-         ! Calculate Solar Luminosity, stefan-boltzmann constant, and inv_c2 in system units
+         ! The Stefan-Boltzmann constant and inv_c2 in system units (the luminosities are those of the bodies)
          if (param%lradiation .or. param%lyarkovsky) then
-            param%L_SUN_sys = real(L_SUN / param%MU2KG / param%DU2M**2 * param%TU2S**3, DP)
             param%sigma_sys = real(SIGMA / param%MU2KG * param%TU2S**3, DP) ! system units / K^4
             param%inv_c2 = real(einsteinC * param%TU2S / param%DU2M, DP)
             param%inv_c2 = (param%inv_c2)**(-2)
@@ -1351,9 +1383,8 @@ contains
             param%yark_rho_cp_sys = real(param%yarkovsky_rho_cp * param%DU2M * param%TU2S**2 / param%MU2KG, DP)
          end if
 
-         ! Calculate Solar Luminosity, stefan-boltzmann constant, and inv_c2 in system units
+         ! The Stefan-Boltzmann constant and inv_c2 in system units (the luminosities are those of the bodies)
          if (param%lradiation .or. param%lyarkovsky_schach) then
-            param%L_SUN_sys = real(L_SUN / param%MU2KG / param%DU2M**2 * param%TU2S**3, DP)
             param%sigma_sys = real(SIGMA / param%MU2KG * param%TU2S**3, DP) ! system units / K^4
             param%inv_c2 = real(einsteinC * param%TU2S / param%DU2M, DP)
             param%inv_c2 = (param%inv_c2)**(-2)
@@ -1598,6 +1629,7 @@ contains
          call io_param_writer_one("TIDES", param%ltides, unit)
          call io_param_writer_one("TIDE_MODEL", param%tide_model, unit)
          call io_param_writer_one("RADIATION", param%lradiation, unit)
+         call io_param_writer_one("RADIATION_SHADOW_MIN_RADIUS", param%radiation_shadow_rmin, unit)
          call io_param_writer_one("YORP", param%lyorp, unit)
          if (len_trim(param%yorp_file) > 0) call io_param_writer_one("YORP_FILE", param%yorp_file, unit)
          call io_param_writer_one("YARKOVSKY", param%lyarkovsky, unit)
@@ -1991,6 +2023,7 @@ contains
             tmp_param%lenergy = .false.
          end if
          ierr = swiftest_arrow_read_frame_system(self, param%nc_in, tmp_param)
+         param%ltp_physical = tmp_param%ltp_physical ! Found in the input: test particles carry physical properties
          deallocate(tmp_param)
          if (ierr /= 0) call base_util_exit(FAILURE, param%display_unit)
          if (param%lrestart) call swiftest_arrow_read_run_state(param%nc_in, param)

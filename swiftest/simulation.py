@@ -2282,6 +2282,7 @@ class Simulation:
         yarkovsky: bool | None = None,
         yarkovsky_schach: bool | None = None,
         radiation: bool | None = None,
+        radiation_shadow_min_radius: float | None = None,
         tides: bool | None = None,
         tide_model: Literal["CONSTANT_TIME_LAG", "CONSTANT_Q"] | None = None,
         interaction_loops: Literal["TRIANGULAR", "FLAT"] | None = None,
@@ -2403,7 +2404,8 @@ class Simulation:
             constant-Q model for the central body and its massive orbiters.
             Supply per-body ``tidal_time_lag`` or ``Q``, respectively, along with ``k2``.
         yarkovsky : bool, optional
-            Enable thermal recoil on rotating massive bodies (default False).
+            Enable thermal recoil on rotating massive bodies and on test particles that have a radius and density
+            (default False). The light comes from every body with a luminosity, at least one of which is required.
         yarkovsky_model : {"VOKROUHLICKY", "VERAS"}, optional
             Select the linear finite-sphere model (default) or the original Veras rotation model.
             This option alone does not enable the force. Only VERAS requires rot_k.
@@ -2413,7 +2415,13 @@ class Simulation:
         yarkovsky_schach : bool, optional
             Turns on Yarkovsky-Schach model
         radiation : bool, optional
-            Turns on radiation pressure + PR drag model (IN DEVELOPMENT - IGNORED)
+            Apply radiation pressure and Poynting-Robertson drag from every body with a luminosity, dimmed by the shadows
+            of the bodies in the way. It acts on the massive bodies and on test particles that have a radius and density.
+            At least one body must have a luminosity.
+        radiation_shadow_min_radius : float, optional
+            Smallest radius (in DU) of a massive body that casts a shadow for the radiation forces. The default, 0, lets
+            every massive body with a radius cast one; a larger value keeps the shadow search short in runs with many
+            small massive bodies. The central body always casts one.
         yorp : bool, optional
             Enable tabulated secular YORP torques for the bodies listed in yorp_file.
         yorp_file : str or PathLike, optional
@@ -2557,12 +2565,15 @@ class Simulation:
                 update_list.append("yarkovsky_schach")
 
             if radiation is not None:
-                if radiation:
-                    raise NotImplementedError(
-                        "Radiation forces are not available yet (see https://github.com/MintonGroup/swiftest/issues/218)"
-                    )
-                self.param["RADIATION"] = False
+                self.param["RADIATION"] = bool(radiation)
                 update_list.append("radiation")
+
+            if radiation_shadow_min_radius is not None:
+                rmin_shadow = float(radiation_shadow_min_radius)
+                if not np.isfinite(rmin_shadow) or rmin_shadow < 0:
+                    raise ValueError("radiation_shadow_min_radius must be finite and not negative")
+                self.param["RADIATION_SHADOW_MIN_RADIUS"] = rmin_shadow
+                update_list.append("radiation_shadow_min_radius")
 
             if rotation is not None:
                 if self._acts_as_symba or self.integrator == "ringmoons":
@@ -2680,6 +2691,7 @@ class Simulation:
             "yarkovsky_rho_cp",
             "yarkovsky_schach",
             "radiation",
+            "radiation_shadow_min_radius",
         ]
 
         valid_var = self._create_valid_var(valid_arg)
@@ -3896,6 +3908,7 @@ class Simulation:
         Q: float | list[float] | npt.NDArray[np.float64] | None = None,
         tidal_time_lag: float | list[float] | npt.NDArray[np.float64] | None = None,
         luminosity: float | list[float] | npt.NDArray[np.float64] | None = None,
+        density: float | list[float] | npt.NDArray[np.float64] | None = None,
         mass_ps: float | list[float] | npt.NDArray[np.float64] | None = None,
         radius_ps: float | list[float] | npt.NDArray[np.float64] | None = None,
         **kwargs: Any,
@@ -3932,7 +3945,12 @@ class Simulation:
         Gmass : float or array-like of float, optional
             G*mass values if these are massive bodies (only one of mass or Gmass can be passed)
         radius : float or array-like of float, optional
-            Radius values if these are massive bodies
+            Radius values. A test particle given a radius carries physical properties (radius, density, the thermal
+            properties and spin) for the non-gravitational forces; a radius of zero makes it a point. Its radius
+            never gives it mass, gravity or collisions.
+        density : float or array-like of float, optional
+            Bulk density in MU / DU**3. Test particles with a positive radius need one. A massive body's density is
+            otherwise the one its mass and radius imply.
         rhill : float or array-like of float, optional
             Hill's radius values if these are massive bodies
         rot : (3) or (n,3) array-like of float, optional
@@ -4069,6 +4087,7 @@ class Simulation:
         Gmass, nbodies = input_to_array(Gmass, "f", nbodies)
         rhill, nbodies = input_to_array(rhill, "f", nbodies)
         radius, nbodies = input_to_array(radius, "f", nbodies)
+        density, nbodies = input_to_array(density, "f", nbodies)
 
         rh, nbodies = input_to_array_3d(rh, nbodies)
         vh, nbodies = input_to_array_3d(vh, nbodies)
@@ -4124,6 +4143,7 @@ class Simulation:
         _check(mass, "mass must not be negative (0 or NaN makes a test particle)", lambda v: v >= 0.0)
         _check(Gmass, "Gmass must not be negative (0 or NaN makes a test particle)", lambda v: v >= 0.0)
         _check(radius, "radius must not be negative", lambda v: v >= 0.0)
+        _check(density, "density must be positive", lambda v: v > 0.0)
         _check(rhill, "rhill must not be negative", lambda v: v >= 0.0)
         if a is not None:
             if e is not None:
@@ -4148,6 +4168,7 @@ class Simulation:
             "mass": mass,
             "Gmass": Gmass,
             "radius": radius,
+            "density": density,
             "rhill": rhill,
             "rot": rot,
             "Ip": Ip,
@@ -4206,6 +4227,7 @@ class Simulation:
         obliquity: npt.ArrayLike | None = None,
         precession_angle: npt.ArrayLike | None = None,
         rotation_period: npt.ArrayLike | None = None,
+        density: float | list[float] | npt.NDArray[np.float64] | None = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -4242,7 +4264,12 @@ class Simulation:
         Gmass : float or array-like of float, optional
             G*mass values if these are massive bodies (only one of mass or Gmass can be passed)
         radius : float or array-like of float, optional
-            Radius values if these are massive bodies
+            Radius values. A test particle given a radius carries physical properties (radius, density, the thermal
+            properties and spin) for the non-gravitational forces; a radius of zero makes it a point. Its radius
+            never gives it mass, gravity or collisions.
+        density : float or array-like of float, optional
+            Bulk density in MU / DU**3. Test particles with a positive radius need one. A massive body's density is
+            otherwise the one its mass and radius imply.
         rhill : float or array-like of float, optional
             Hill's radius values if these are massive bodies
         rot : (3) or (n,3) array-like of float, optional
@@ -4331,6 +4358,7 @@ class Simulation:
         mass = arguments["mass"]
         Gmass = arguments["Gmass"]
         radius = arguments["radius"]
+        density = arguments["density"]
         rhill = arguments["rhill"]
         rot = arguments["rot"]
         Ip = arguments["Ip"]
@@ -4383,7 +4411,8 @@ class Simulation:
         if default_named:
             name = np.array([f"_unnamed_{i}" for i in range(nbodies)])
 
-        if self.param["YARKOVSKY"]:
+        # A test particle without a radius is a point, which the Yarkovsky force skips
+        if self.param["YARKOVSKY"] and not (Gmass is None and radius is None):
             if albedo is None:
                 raise ValueError("Yarkovsky effect modeling requires albedo values for all bodies")
             if emissivity is None:
@@ -4414,6 +4443,7 @@ class Simulation:
             Gmass=Gmass,
             mass=mass,
             radius=radius,
+            density=density,
             rhill=rhill,
             Ip=Ip,
             rh=rh,
@@ -4753,6 +4783,10 @@ class Simulation:
         (``swiftest.core.radiation_shadow_orbit_average``). Bins inside ``r = R / sin(obliquity)`` are shadowed for the
         whole orbit; bins outside it only near the equinoxes, so their average falls off as
         ``rho**2 / (2 sin(obliquity))`` far from the planet.
+
+        This is the shadow's geometry alone. The torque also carries the projection of the source direction onto the
+        ring plane, ``cos(beta)`` (``sin(theta_0)`` of Vokrouhlicky et al. 2007, Eq. 51), which the solver applies at
+        each step (``swiftest.core.radiation_eclipse_factor``).
         """
         radius = float(self._central_body_radius())
         r = np.asarray(r, dtype=np.float64)
@@ -4792,6 +4826,7 @@ class Simulation:
         Q: float | list[float] | npt.NDArray[np.float64] | None = None,
         tidal_time_lag: float | list[float] | npt.NDArray[np.float64] | None = None,
         luminosity: float | list[float] | npt.NDArray[np.float64] | None = None,
+        density: float | list[float] | npt.NDArray[np.float64] | None = None,
         mass_ps: float | list[float] | npt.NDArray[np.float64] | None = None,
         radius_ps: float | list[float] | npt.NDArray[np.float64] | None = None,
         **kwargs: Any,
@@ -4830,7 +4865,12 @@ class Simulation:
         mass : float or array-like of float, optional
             Mass values if these are massive bodies. If Gmass is passed, then mass is calculated from Gmass, regardless of whether mass is passed.
         radius : float or array-like of float, optional
-            Radius values if these are massive bodies
+            Radius values. A test particle given a radius carries physical properties (radius, density, the thermal
+            properties and spin) for the non-gravitational forces; a radius of zero makes it a point. Its radius
+            never gives it mass, gravity or collisions.
+        density : float or array-like of float, optional
+            Bulk density in MU / DU**3. Test particles with a positive radius need one. A massive body's density is
+            otherwise the one its mass and radius imply.
         rhill : float or array-like of float, optional
             Hill's radius values if these are massive bodies
         rot:  (n,3) array-like of float, optional
@@ -4903,6 +4943,7 @@ class Simulation:
             "mass",
             "Gmass",
             "radius",
+            "density",
             "rhill",
             "j2rp2",
             "j4rp4",
@@ -4934,6 +4975,7 @@ class Simulation:
             "mass",
             "Gmass",
             "radius",
+            "density",
             "rhill",
             "j2rp2",
             "j4rp4",
@@ -5296,6 +5338,7 @@ class Simulation:
         obliquity: npt.ArrayLike | None = None,
         precession_angle: npt.ArrayLike | None = None,
         rotation_period: npt.ArrayLike | None = None,
+        density: float | list[float] | npt.NDArray[np.float64] | None = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -5332,7 +5375,12 @@ class Simulation:
         Gmass : float or array-like of float, optional
             G*mass values if these are massive bodies (only one of mass or Gmass can be passed)
         radius : float or array-like of float, optional
-            Radius values if these are massive bodies
+            Radius values. A test particle given a radius carries physical properties (radius, density, the thermal
+            properties and spin) for the non-gravitational forces; a radius of zero makes it a point. Its radius
+            never gives it mass, gravity or collisions.
+        density : float or array-like of float, optional
+            Bulk density in MU / DU**3. Test particles with a positive radius need one. A massive body's density is
+            otherwise the one its mass and radius imply.
         rhill : float or array-like of float, optional
             Hill's radius values if these are massive bodies
         rot : (3) or (n,3) array-like of float, optional
@@ -5540,12 +5588,17 @@ class Simulation:
     def _check_yarkovsky_properties(self, ds: xr.Dataset) -> None:
         """
         Raise ``ValueError`` if a body other than the central body lacks a value the Yarkovsky model needs, after an
-        update has been merged with the values the bodies already had.
+        update has been merged with the values the bodies already had. Test particles need them only when they have a
+        radius: a test particle without one is a point, which the force skips.
         """
         required = {"albedo": "albedo", "emissivity": "emissivity", "gamma": "thermal inertia (gamma)"}
         if self.param.get("YARKOVSKY_MODEL") == "VERAS":
             required["rot_k"] = "rot_k"
         orbiting = ds["id"] != 0 if "id" in ds else xr.ones_like(ds["name"], dtype=bool)
+        if "Gmass" in ds:
+            massive = ds["Gmass"].fillna(0.0) > 0
+            sized = ds["radius"].fillna(0.0) > 0 if "radius" in ds else xr.zeros_like(massive)
+            orbiting = orbiting & (massive | sized)
         for var, label in required.items():
             values = ds.get(var)
             if values is None or bool(values.where(orbiting).isnull().where(orbiting, False).any()):

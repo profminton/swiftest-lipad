@@ -5,9 +5,29 @@ The Yarkovsky effect
 .. rubric:: by Kaustub Anand
 
 Thermal recoil changes the orbit of a rotating asteroid. Swiftest applies
-the force to active massive bodies with radii up to 25 km. WHM, RMVS,
-HELIO and SyMBA all use heliocentric positions and velocities. The central
-body supplies one solar luminosity. The force is off by default.
+the force to active massive bodies with radii up to 25 km, and to test
+particles of that size that have a radius and a density (see
+:doc:`radiation-forces`), which give them the mass the force acts on. The
+force is off by default.
+
+Light sources
+=============
+
+The light comes from every body with a luminosity: the central body,
+massive bodies such as a companion star, and the luminous bodies of an
+external perturber simulation. The Sun from ``add_solar_system_body``
+has the solar luminosity; give any other body one with ``luminosity`` in
+``add_body`` or ``modify_body``. A run with ``yarkovsky=True`` and no
+luminous body stops with an error. The force no longer assumes that the
+central body shines with one solar luminosity, so a central body built
+with ``add_body`` needs a ``luminosity`` to light the force.
+
+The diurnal term follows the body's direction from each source. The
+seasonal term follows the orbit along which that direction turns. For the
+central body this is the body's own orbit. For any other source it is the
+orbit of the central body about the source, as a planet's year sets the
+seasons of a moon lit by the Sun. Shadows are left out, because the
+thermal emission lags the light.
 
 Choose a model
 ==============
@@ -74,8 +94,10 @@ The thermal properties and pole direction are illustrative.
 For a Veras comparison, use a separate simulation directory, add
 ``yarkovsky_model="VERAS"`` to the constructor and ``rot_k=0.25`` to
 ``add_body``. The energy ledger records either model under ``yarkovsky``.
-These recoil models read the spin at each kick. See
-:doc:`spin-evolution` for gravitational precession and YORP.
+The force depends on the velocity through the orbit, so the symplectic
+integrators apply it apart from their kicks, for half a step at each end
+of the step by the implicit midpoint rule (see :doc:`radiation-forces`).
+See :doc:`spin-evolution` for gravitational precession and YORP.
 
 See `Vokrouhlický (1998) <https://astro.mff.cuni.cz/davok/papers/v98_aaI.pdf>`__
 and the `Brož RMVS3 implementation <https://github.com/miroslavbroz/swift_rmvs3_fp_ye_yorp>`__

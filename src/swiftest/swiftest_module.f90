@@ -268,8 +268,6 @@ module swiftest
          !! A constructor that sets the number of bodies and allocates all allocatable arrays
       procedure :: accel_user      => swiftest_user_kick_getacch_body
          !! Add user-supplied heliocentric accelerations to planets
-      ! procedure :: accel_radiation => radiation_getacch_pl
-      !    !! Compute the heliocentric accelerations of bodies due to radiation pressure and Poynting-Robertson drag
       procedure :: append          => swiftest_util_append_body
          !! Appends elements from one structure to another
       procedure :: dealloc         => swiftest_util_dealloc_body
@@ -461,10 +459,6 @@ module swiftest
          !! Compute direct cross (third) term heliocentric accelerations of massive bodies
       procedure :: accel_non_spherical_cb => swiftest_non_spherical_cb_acc_pl
          !! Compute the barycentric accelerations of bodies due to the oblateness of the central body
-      procedure :: accel_radiation => swiftest_radiation_getacch_pl
-         !! Compute the heliocentric accelerations of bodies due to radiation pressure and Poynting-Robertson drag
-      procedure :: accel_yarkovsky => swiftest_kick_yarkovsky_getacch_pl
-         !! Add the Yarkovsky acceleration, from the bodies' heliocentric positions and velocities
       procedure :: setup => swiftest_util_setup_pl
          !! A base constructor that sets the number of bodies and allocates and initializes all arrays
       procedure :: nextra_state => swiftest_util_nextra_state_pl
@@ -530,6 +524,23 @@ module swiftest
          !! Number of pl-tp comparisons in the flattened upper triangular matrix
       integer(I4B), dimension(:),   allocatable :: nplenc
          !! number of encounters with planets this time step
+      ! Physical properties, for the non-gravitational forces. Allocated only when param%ltp_physical is set; a test particle
+      ! with a radius of zero is a point. They never give a test particle mass or gravity, and do not change how it is
+      ! treated in close encounters, collisions or discards
+      real(DP),     dimension(:),   allocatable :: radius
+         !! Radius
+      real(DP),     dimension(:),   allocatable :: density
+         !! Bulk density, which sets the physical mass 4/3 pi density radius**3 that a force acts on
+      real(DP),     dimension(:),   allocatable :: albedo
+         !! Bond albedo
+      real(DP),     dimension(:),   allocatable :: emissivity
+         !! Thermal emissivity
+      real(DP),     dimension(:),   allocatable :: rot_k
+         !! Yarkovsky efficiency factor (as rot_k of swiftest_pl)
+      real(DP),     dimension(:),   allocatable :: gamma
+         !! Thermal inertia
+      real(DP),     dimension(:,:), allocatable :: rot
+         !! Spin vector (degrees / time unit)
 
       ! Note to developers: If you add components to this class, be sure to update methods and subroutines that traverse the
       ! component list, such as swiftest_util_setup_tp and util_spill_tp
@@ -813,6 +824,8 @@ module swiftest
          !! Cached ledger index of "yarkovsky" (0 until first looked up), so the step does not search names
       integer(I4B) :: ledger_id_user_force = 0
          !! Cached ledger index of "user_force"
+      integer(I4B) :: ledger_id_radiation = 0
+         !! Cached ledger index of "radiation"
       integer(I4B) :: ledger_id_yorp = 0
          !! Cached ledger index of "yorp"
       integer(I4B) :: ledger_id_tides = 0
@@ -1680,17 +1693,7 @@ module swiftest
             !! Include the forces that depend on the velocities (default .true.)
       end subroutine swiftest_kick_accel_total_system
 
-      module subroutine swiftest_kick_yarkovsky_getacch_pl(self, nbody_system, param)
-         implicit none
-         class(swiftest_pl),           intent(inout) :: self
-            !! Swiftest massive body object
-         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
-            !! Swiftest nbody system object
-         class(swiftest_parameters),   intent(in)    :: param
-            !! Current run configuration parameters
-      end subroutine swiftest_kick_yarkovsky_getacch_pl
-
-      module subroutine swiftest_kick_accel_yarkovsky_pl(pl, nbody_system, param)
+      module subroutine swiftest_kick_accel_yarkovsky_pl(pl, nbody_system, param, t)
          implicit none
          class(swiftest_pl),           intent(inout) :: pl
             !! Swiftest massive body object (nbody_system%pl)
@@ -1698,7 +1701,37 @@ module swiftest
             !! Swiftest nbody system object
          class(swiftest_parameters),   intent(inout) :: param
             !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Time of the positions
       end subroutine swiftest_kick_accel_yarkovsky_pl
+
+      module subroutine swiftest_kick_accel_yarkovsky_tp(tp, nbody_system, param, t)
+         implicit none
+         class(swiftest_tp),           intent(inout) :: tp
+            !! Swiftest test particle object (nbody_system%tp)
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(inout) :: param
+            !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Time of the positions
+      end subroutine swiftest_kick_accel_yarkovsky_tp
+
+      module subroutine swiftest_kick_accel_radiation_pl(pl, nbody_system, param, t, lbary, ldrag)
+         implicit none
+         class(swiftest_pl),           intent(inout) :: pl
+            !! Swiftest massive body object (nbody_system%pl)
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(inout) :: param
+            !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Current time
+         logical,                      intent(in)    :: lbary
+            !! The integrator carries barycentric velocities
+         logical,                      intent(in)    :: ldrag
+            !! Include the Poynting-Robertson drag
+      end subroutine swiftest_kick_accel_radiation_pl
 
       module subroutine swiftest_kick_accel_extra_pl(pl, nbody_system, param, t, lbary)
          implicit none
@@ -2168,6 +2201,16 @@ module swiftest
             !! Position of each perturber relative to the host at time t
       end subroutine swiftest_ext_pert_position
 
+      pure module subroutine swiftest_ext_pert_velocity(self, t, vpert)
+         implicit none
+         type(swiftest_ext_pert),  intent(in)  :: self
+            !! External perturbers
+         real(DP),                 intent(in)  :: t
+            !! Time
+         real(DP), dimension(:,:), intent(out) :: vpert
+            !! Velocity of each perturber relative to the host at time t
+      end subroutine swiftest_ext_pert_velocity
+
       pure module subroutine swiftest_ext_pert_positions_cb(self, t, GMcb, npl, Gmpl, rpl, rpert)
          implicit none
          type(swiftest_ext_pert),  intent(in)  :: self
@@ -2589,60 +2632,31 @@ module swiftest
             !! Current run configuration parameters
       end subroutine swiftest_spin_finish_pending
 
-      module subroutine swiftest_yarkovsky_getacch_pl_one(lag_angle_constants, mu, mass, radius, r_vec, v_vec, rot, &
-                                                          emissivity, gamma, albedo, rot_k, L_SUN_sys, inv_c2, a_yark)
-         !! author: Kaustub P. Anand and David A. Minton
-         !!
-         !! Calculate the Yarkovsky effect on one body
+      module subroutine swiftest_yarkovsky_accel(nbody_system, param, t, n, lmask, mass, radius, r, v, rot, emissivity, &
+                                                 gamma, albedo, rot_k, rpl, vpl, acc)
          implicit none
-         ! Arguments
-         real(DP),                  intent(in)  :: lag_angle_constants, L_SUN_sys, inv_c2
-            !! Constants and parameters needed for Yarkovsky calculations
-         real(DP),                  intent(in)  :: emissivity, gamma, albedo, rot_k
-            !! Particle characteristics for Yarkovsky calculations
-         real(DP),                  intent(in)  :: mass, radius, mu
-            !! Mass, radius, and mu of the particle
-         real(DP), dimension(:),    intent(in)  :: r_vec, v_vec
-            !! Position and velocity vectors of the particle
-         real(DP), dimension(:),    intent(in)  :: rot
-            !! Rotation vector of the particle
-         real(DP), dimension(NDIM), intent(out) :: a_yark
-            !! Yarkovsky acceleration vector
-      end subroutine swiftest_yarkovsky_getacch_pl_one
+         class(swiftest_nbody_system), intent(in)    :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in)    :: param
+            !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Time of the positions
+         integer(I4B),                 intent(in)    :: n
+            !! Number of bodies
+         logical,  dimension(:),       intent(in)    :: lmask
+            !! Bodies to include
+         real(DP), dimension(:),       intent(in)    :: mass, radius, emissivity, gamma, albedo, rot_k
+            !! Physical and thermal properties of each body
+         real(DP), dimension(:,:),     intent(in)    :: r, v, rot
+            !! Positions and velocities relative to the central body, and spin vectors (degrees per TU)
+         real(DP), dimension(:,:),     intent(in)    :: rpl, vpl
+            !! Positions and velocities of the massive bodies relative to the central body
+         real(DP), dimension(:,:),     intent(inout) :: acc
+            !! Accelerations, to which the Yarkovsky accelerations are added
+      end subroutine swiftest_yarkovsky_accel
 
-      module subroutine swiftest_yarkovsky_getacch_pl_all(nbody, lmask, mu, mass, radius, r_vec, v_vec, acc, rot, emissivity, &
-                                                          gamma, albedo, rot_k, L_SUN_sys, inv_c2, sigma_sys, &
-                                                          yark_radius_threshold_sys, model, rho_cp)
-         !! author: Kaustub P. Anand and David A. Minton
-         !!
-         !! Loop over all bodies to calculate the Yarkovsky effect
-         implicit none
-         ! Arguments
-         integer(I4B),                intent(in)    :: nbody
-            !! Number of bodies in the system
-         logical,  dimension(:),      intent(in)    :: lmask
-            !! Logical mask for active bodies in the system
-         real(DP),                    intent(in)    :: L_SUN_sys, inv_c2, sigma_sys
-            !! Constants and parameters needed for Yarkovsky calculations
-         real(DP),                    intent(in)    :: yark_radius_threshold_sys
-            !! Bodies with a larger radius feel no Yarkovsky force
-         integer(I4B),                intent(in)    :: model
-            !! Yarkovsky model code (YARKOVSKY_MODEL_VOKROUHLICKY or YARKOVSKY_MODEL_VERAS)
-         real(DP),                    intent(in)    :: rho_cp
-            !! Volumetric heat capacity of the surface
-         real(DP), dimension(:),      intent(in)    :: emissivity, gamma, albedo, rot_k
-            !! Particle characteristics for Yarkovsky calculations
-         real(DP), dimension(:),      intent(in)    :: mass, radius, mu
-            !! Mass, radius, and mu of the particle
-         real(DP), dimension(:, :),   intent(in)    :: r_vec, v_vec
-            !! Position and velocity vectors of the particle
-         real(DP), dimension(:, :),   intent(in)    :: rot
-            !! Rotation vector of the particle
-         real(DP), dimension(:, :),   intent(inout) :: acc
-            !! Acceleration vector for all bodies
-      end subroutine swiftest_yarkovsky_getacch_pl_all
-
-      module subroutine swiftest_radiation_sources(nbody_system, t, lexclude_cb, nsrc, rsrc, lum, radius)
+      module subroutine swiftest_radiation_sources(nbody_system, t, lexclude_cb, nsrc, rsrc, lum, radius, rpl, vpl, vsrc, &
+                                                   src_id, gm_src)
          !! author: David A. Minton
          !!
          !! The light sources of a system at time t: its luminous central body and massive bodies, and the luminous bodies of
@@ -2660,6 +2674,14 @@ module swiftest
             !! Position of each source relative to the central body
          real(DP), dimension(:),   allocatable, intent(out) :: lum, radius
             !! Luminosity and radius of each source
+         real(DP), dimension(:,:), optional,    intent(in)  :: rpl, vpl
+            !! Positions and velocities of the massive bodies relative to the central body at time t (default pl%rh, pl%vh)
+         real(DP), dimension(:,:), allocatable, optional, intent(out) :: vsrc
+            !! Velocity of each source relative to the central body
+         integer(I4B), dimension(:), allocatable, optional, intent(out) :: src_id
+            !! Which body each source is: 0 for the central body, i for massive body i, -k for external perturber k
+         real(DP), dimension(:), allocatable, optional, intent(out) :: gm_src
+            !! G*mass of each source
       end subroutine swiftest_radiation_sources
 
       module subroutine swiftest_radiation_check_eclipse_sources(nbody_system, param)
@@ -2707,7 +2729,7 @@ module swiftest
          !! author: David A. Minton
          !!
          !! The geometric factor of the Yarkovsky-Schach torque: the shadow coefficient times cos(beta), the projection of
-         !! the source direction onto the orbital plane (sin(theta_0) of Vokrouhlicky et al. 2007)
+         !! the source direction onto the orbital plane (c1 sin(theta_0) of Vokrouhlicky et al. 2007, Eq. 51)
          implicit none
          real(DP), intent(in) :: rho
             !! Occulter radius divided by orbital radius
@@ -2751,16 +2773,113 @@ module swiftest
             !! Lag angle (radians)
       end function swiftest_radiation_seasonal_lag
 
-      module subroutine swiftest_radiation_getacch_pl(self, nbody_system, param)
+      module subroutine swiftest_radiation_getacch_pl(pl, nbody_system, param, t, lbary, ldrag)
          implicit none
-         ! Arguments
-         class(swiftest_pl),           intent(inout) :: self
-            !! Swiftest body object
+         class(swiftest_pl),           intent(inout) :: pl
+            !! Swiftest massive body object (nbody_system%pl)
          class(swiftest_nbody_system), target, intent(inout) :: nbody_system
             !! Swiftest nbody system object
          class(swiftest_parameters),   intent(in)    :: param
             !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Current time
+         logical,                      intent(in)    :: lbary
+            !! The integrator carries barycentric velocities (pl%vb), not heliocentric ones
+         logical,                      intent(in)    :: ldrag
+            !! Include the Poynting-Robertson drag
       end subroutine swiftest_radiation_getacch_pl
+
+      module subroutine swiftest_radiation_getacch_tp(tp, nbody_system, param, t, lbary, ldrag)
+         implicit none
+         class(swiftest_tp),           intent(inout) :: tp
+            !! Swiftest test particle object (nbody_system%tp)
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in)    :: param
+            !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Current time
+         logical,                      intent(in)    :: lbary
+            !! The integrator carries barycentric velocities (tp%vb, pl%vb), not heliocentric ones
+         logical,                      intent(in)    :: ldrag
+            !! Include the Poynting-Robertson drag
+      end subroutine swiftest_radiation_getacch_tp
+
+      module subroutine swiftest_radiation_velocity_step_pl(pl, nbody_system, param, t, h, lbary)
+         implicit none
+         class(swiftest_pl),           intent(inout) :: pl
+            !! Swiftest massive body object (nbody_system%pl)
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in)    :: param
+            !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Time of the positions
+         real(DP),                     intent(in)    :: h
+            !! Length of the step
+         logical,                      intent(in)    :: lbary
+            !! The integrator carries barycentric velocities (pl%vb), not heliocentric ones (pl%vh)
+      end subroutine swiftest_radiation_velocity_step_pl
+
+      module subroutine swiftest_radiation_velocity_step_tp(tp, nbody_system, param, t, h, lbary, vbcb)
+         implicit none
+         class(swiftest_tp),           intent(inout) :: tp
+            !! Swiftest test particle object (nbody_system%tp)
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in)    :: param
+            !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Time of the positions
+         real(DP),                     intent(in)    :: h
+            !! Length of the step
+         logical,                      intent(in)    :: lbary
+            !! The integrator carries barycentric velocities (tp%vb), not heliocentric ones (tp%vh)
+         real(DP), dimension(:),       intent(in), optional :: vbcb
+            !! Barycentric velocity of the central body, with lbary
+      end subroutine swiftest_radiation_velocity_step_tp
+
+      module subroutine swiftest_radiation_check_sources(nbody_system, param)
+         !! author: David A. Minton
+         !!
+         !! Stops the run if radiation pressure or the Yarkovsky force has no light source, or a sized test particle has no
+         !! density
+         implicit none
+         class(swiftest_nbody_system), intent(in) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in) :: param
+            !! Current run configuration parameters
+      end subroutine swiftest_radiation_check_sources
+
+      pure module function swiftest_radiation_lit_fraction(rbody, rsrc, rad_src, nocc, rocc, rad_occ) result(f)
+         implicit none
+         real(DP), dimension(NDIM),   intent(in) :: rbody, rsrc
+            !! Positions of the lit body and of the source
+         real(DP),                    intent(in) :: rad_src
+            !! Radius of the source
+         integer(I4B),                intent(in) :: nocc
+            !! Number of bodies that may block the light
+         real(DP), dimension(:,:),    intent(in) :: rocc
+            !! Positions of those bodies
+         real(DP), dimension(:),      intent(in) :: rad_occ
+            !! Radii of those bodies
+         real(DP)                                :: f
+            !! Fraction of the source's light that reaches the body, between 0 and 1
+      end function swiftest_radiation_lit_fraction
+
+      pure module function swiftest_radiation_accel_one(lum, mass, radius, albedo, d, vrel, inv_c, ldrag) result(acc)
+         implicit none
+         real(DP),                  intent(in) :: lum, mass, radius, albedo
+            !! Luminosity of the source, and mass, radius and Bond albedo of the body
+         real(DP), dimension(NDIM), intent(in) :: d, vrel
+            !! Position and velocity of the body relative to the source
+         real(DP),                  intent(in) :: inv_c
+            !! 1/c in system units
+         logical,                   intent(in) :: ldrag
+            !! Include the Poynting-Robertson drag
+         real(DP), dimension(NDIM)             :: acc
+            !! Acceleration from radiation pressure and Poynting-Robertson drag, unshadowed
+      end function swiftest_radiation_accel_one
 
    end interface
 
