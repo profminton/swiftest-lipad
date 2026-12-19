@@ -38,7 +38,8 @@ contains
       character(len=STRMAX), dimension(:), allocatable :: names
          !! File names of the streams
 
-      names = [character(len=STRMAX) :: LIPAD_STATE_STREAM]
+      allocate(names(1))
+      names(1) = LIPAD_STATE_STREAM
 
       return
    end function lipad_io_output_streams

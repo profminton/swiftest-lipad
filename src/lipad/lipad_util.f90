@@ -2008,7 +2008,7 @@ contains
       class(swiftest_parameters),           intent(inout) :: param
          !! Current run configuration parameters (holds the LIPAD_* keys of the parameter file)
       ! Internals
-      character(STRMAX) :: keyval
+      character(STRMAX) :: keyval, padded
       character(STRMAX), allocatable :: keys(:), vals(:)
       integer :: i
       logical, allocatable :: keep(:)
@@ -2060,8 +2060,12 @@ contains
          self%lipad_param%rng_key(:) = lipad_util_rng_key(param)
          write(keyval, '(I0,",",I0)') self%lipad_param%rng_key(:)
          if (.not. allocated(param%ext_param_name)) allocate(param%ext_param_name(0), param%ext_param_value(0))
-         param%ext_param_name = [param%ext_param_name, [character(STRMAX) :: "LIPAD_RNG_KEY"]]
-         param%ext_param_value = [param%ext_param_value, [character(STRMAX) :: keyval]]
+         ! Padded through a fixed-length variable: gfortran's -fcheck=bounds wrongly rejects an array constructor with a type-spec
+         ! whose items are shorter than it
+         padded = "LIPAD_RNG_KEY"
+         param%ext_param_name = [param%ext_param_name, padded]
+         padded = keyval
+         param%ext_param_value = [param%ext_param_value, padded]
       end if
 
       return

@@ -613,6 +613,7 @@ contains
          !! Current run configuration parameters
       character(len=*),           intent(in)    :: name, val
          !! Name of the key and its value, replaced if the key is already present
+      character(STRMAX) :: padded
       integer(I4B) :: k
 
       if (.not. allocated(param%ext_param_name)) allocate(param%ext_param_name(0), param%ext_param_value(0))
@@ -622,8 +623,12 @@ contains
             return
          end if
       end do
-      param%ext_param_name = [param%ext_param_name, [character(STRMAX) :: name]]
-      param%ext_param_value = [param%ext_param_value, [character(STRMAX) :: adjustl(val)]]
+      ! Padded through a fixed-length variable: gfortran's -fcheck=bounds wrongly rejects an array constructor with a type-spec
+      ! whose items are shorter than it
+      padded = name
+      param%ext_param_name = [param%ext_param_name, padded]
+      padded = adjustl(val)
+      param%ext_param_value = [param%ext_param_value, padded]
 
       return
    end subroutine set_ext_param

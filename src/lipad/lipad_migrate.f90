@@ -172,7 +172,7 @@ contains
          !! Current run configuration parameters; `LIPAD_MIGRATION_TNEXT` is set in its extra parameter lists
       real(DP),                   intent(in)    :: tnext
          !! Time of the next migration evaluation
-      character(STRMAX) :: val
+      character(STRMAX) :: val, padded
       integer(I4B) :: k
 
       write(val, '(ES25.17E3)') tnext
@@ -183,8 +183,12 @@ contains
             return
          end if
       end do
-      param%ext_param_name = [param%ext_param_name, [character(STRMAX) :: "LIPAD_MIGRATION_TNEXT"]]
-      param%ext_param_value = [param%ext_param_value, [character(STRMAX) :: adjustl(val)]]
+      ! Padded through a fixed-length variable: gfortran's -fcheck=bounds wrongly rejects an array constructor with a type-spec
+      ! whose items are shorter than it
+      padded = "LIPAD_MIGRATION_TNEXT"
+      param%ext_param_name = [param%ext_param_name, padded]
+      padded = adjustl(val)
+      param%ext_param_value = [param%ext_param_value, padded]
 
       return
    end subroutine set_tnext_param
