@@ -148,8 +148,8 @@ contains
       if (allocated(self%m_p))     deallocate(self%m_p)
       if (allocated(self%rho_p))   deallocate(self%rho_p)
       if (allocated(self%vrel_p))  deallocate(self%vrel_p)
-      if (allocated(self%Y_21))    deallocate(self%Y_21)
-      if (allocated(self%delta))   deallocate(self%delta)
+      if (allocated(self%light_r)) deallocate(self%light_r, self%light_lum, self%light_radius)
+      self%nlight = 0
 
       return
    end subroutine ringmoons_util_dealloc_ring
@@ -406,8 +406,6 @@ contains
       allocate(self%m_p(0:n+1))
       allocate(self%rho_p(0:n+1))
       allocate(self%vrel_p(0:n+1))
-      allocate(self%Y_21(0:n+1))
-      allocate(self%delta(0:n+1))
 
       self%r(:) = 0.0_DP
       self%X(:) = 0.0_DP
@@ -429,8 +427,6 @@ contains
       self%m_p(:) = 0.0_DP
       self%rho_p(:) = 0.0_DP
       self%vrel_p(:) = 0.0_DP
-      self%Y_21(:) = 0.0_DP
-      self%delta(:) = 0.0_DP
 
       return
    end subroutine ringmoons_util_setup_ring
@@ -503,8 +499,8 @@ contains
    module subroutine ringmoons_addon_initialize(self, nbody_system, system_history, param)
       !! author: David A. Minton
       !!
-      !! Reads the ring and seeds at the system's time from the Arrow input, sets up the ring from them and the central
-      !! body, and on a new run starts the ring output. Registers the "ringmoons" ledger entry, and under ringmoons-symba
+      !! Reads the ring and seeds at the system's time from the Arrow input and sets up the ring from them and the central
+      !! body (a new run then starts the ring output: ringmoons_io_initialize_output). Registers the "ringmoons" ledger entry, and under ringmoons-symba
       !! the "ringmoons_conversions" entry, when energy is tracked.
       implicit none
       ! Arguments
@@ -524,13 +520,10 @@ contains
             write(*,*) trim(adjustl(param%in_type)), " is not supported for RINGMOONS (use ARROW)"
             call base_util_exit(FAILURE, param%display_unit)
          end if
-         call swiftest_arrow_read_ring_and_seed(ring, seed, nbody_system%t, param%nc_in, param, nbody_system%body_registry)
+         call ringmoons_io_read_ring_and_seed(ring, seed, nbody_system%t, param%nc_in, param, nbody_system%body_registry)
          call ring%reset(seed, cb, param)
          if (param%lrestart) call ring%update(cb, param)
-         if (.not. param%lrestart) then
-            call ringmoons_util_check_outer_edge(ring)
-            call swiftest_arrow_initialize_ring_output(ring, param)
-         end if
+         if (.not. param%lrestart) call ringmoons_util_check_outer_edge(ring)
       end associate
 
       ! Ledger entries for the energy Ringmoons changes. They are registered here, before a restart reads the ledger back

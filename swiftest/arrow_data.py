@@ -27,9 +27,10 @@ from typing import Any, Literal
 import numpy as np
 import xarray as xr
 
-from . import core, extensions
-from .constants import CB_TYPE_NAME, PL_TINY_TYPE_NAME, PL_TYPE_NAME, SEED_TYPE_NAME, TP_TYPE_NAME
-from .data import SwiftestDataset
+from . import _log, extensions
+from ._compiled import core
+from ._fsutil import replace_dir, staging_dir_for
+from .constants import CB_TYPE_NAME, GC, PL_TINY_TYPE_NAME, PL_TYPE_NAME, SEED_TYPE_NAME, TP_TYPE_NAME
 from .tool import _SPIN_ELEMENT_NAMES, _angular_momentum_direction, _spin_elements
 
 #: Oldest pyarrow that Swiftest's Arrow stack works with. Awkward >= 2.10 needs pyarrow >= 17 for its Arrow
@@ -661,7 +662,7 @@ class SwiftestArrowStore:
         self._bodies_cache: Any = None
         self._collision_tree_cache: Any = None
         self._encounter_log_cache: SwiftestEncounterLog | None = None
-        self._ring_cache: SwiftestDataset | None = None
+        self._ring_cache: xr.Dataset | None = None
         self._ring_loaded = False
         self._clm_cache: np.ndarray | None = None
         self._clm_loaded = False
@@ -711,6 +712,28 @@ class SwiftestArrowStore:
 
         self._tables[filename] = table
         return table
+
+    def addon_stream(self, filename: str) -> Any | None:
+        """
+        An add-on's output stream, as a ``pyarrow.Table``, or ``None`` if the dataset has none of that name.
+
+        Add-ons write streams of their own next to the core ones (the Fortran hooks ``swiftest_addon%output_streams``
+        and ``dump_output``). Those with a row per frame, or several, carry a ``frame_id`` column that matches
+        ``frames.arrows``; registered integrators list theirs in :func:`swiftest.extensions.register_integrator`
+        (``output_streams``).
+
+        Parameters
+        ----------
+        filename : str
+            The stream's file name in the dataset directory, as in ``"ring_states.arrows"``
+
+        Returns
+        -------
+        pyarrow.Table or None
+        """
+        if Path(filename).name != filename or not filename.endswith(".arrows"):
+            raise ValueError(f"filename must be the name of an .arrows file in the dataset directory, not {filename!r}")
+        return self._read_stream_table(filename)
 
     def _discover_shards(self, prefix: str) -> list[str]:
         """Discover sorted Coarray shard filenames matching ``<prefix>.part_XXXX.arrows``."""
@@ -870,6 +893,20 @@ class SwiftestArrowStore:
             for k in range(len(batch)):
                 yield batch[k]
 
+    def frame_time(self, frame: int) -> float:
+        """
+        The time of output frame ``frame`` (a negative index counts from the end), in double precision even for
+        ``ARROW_FLOAT`` output: it comes from ``run_state.arrows`` when the output has it.
+        """
+        nframes = self.nframes
+        if not -nframes <= frame < nframes:
+            raise IndexError(f"Frame {frame} is out of range: the output has {nframes} frames")
+        index = frame % nframes
+        run_state = self._read_stream_table("run_state.arrows")
+        if run_state is not None and run_state.num_rows == nframes:
+            return float(run_state.column("time")[index].as_py())
+        return float(self._frames_table().column("time")[index].as_py())
+
     def _frames_table(self) -> Any:
         frames_tbl = self._read_stream_table("frames.arrows")
         if frames_tbl is None:
@@ -877,9 +914,7 @@ class SwiftestArrowStore:
         return frames_tbl
 
     @staticmethod
-    def _ragged_rows(
-        state_tbl: Any, offsets: np.ndarray, counts: np.ndarray, rows: np.ndarray | None
-    ) -> tuple[Any, np.ndarray]:
+    def _ragged_rows(state_tbl: Any, offsets: np.ndarray, counts: np.ndarray, rows: np.ndarray | None) -> tuple[Any, np.ndarray]:
         """
         The rows of ``state_tbl`` that belong to frames ``rows`` (all frames if ``None``), and the list offsets of each
         selected frame into them. A contiguous run of frames is a zero-copy slice of the table; any other selection is
@@ -1233,9 +1268,9 @@ class SwiftestArrowStore:
         return self._encounter_log_cache
 
     @property
-    def ring(self) -> SwiftestDataset | None:
+    def ring(self) -> xr.Dataset | None:
         """
-        2D ``(time, ringbin)`` :class:`SwiftestDataset` for Ringmoons simulations (D9),
+        2D ``(time, ringbin)`` xarray Dataset for Ringmoons simulations (D9),
         or ``None`` if ``ring_states.arrows`` is not present.
         """
         if self._ring_loaded:
@@ -1268,7 +1303,7 @@ class SwiftestArrowStore:
             data_vars=data_vars,
             coords={"time": times, "ringbin": np.arange(nbins, dtype=np.int64)},
         )
-        self._ring_cache = SwiftestDataset(ds)
+        self._ring_cache = ds
         return self._ring_cache
 
     @property
@@ -1296,10 +1331,17 @@ class SwiftestArrowStore:
     # ------------------------------------------------------------------
 
     def resolve_body_id(self, body: int | str) -> int:
-        """Resolve an integer ID or string name to a body's canonical integer ``id``."""
-        if isinstance(body, (int, np.integer)):
-            return int(body)
+        """
+        Resolve an integer ID or string name to a body's canonical integer ``id``.
+
+        Raises
+        ------
+        KeyError
+            If no body has that id or name.
+        """
         bodies = self.bodies
+        if isinstance(body, (int, np.integer)):
+            return int(bodies.by_id(int(body))["id"])
         rec = bodies.by_name(str(body))
         if isinstance(rec, ak.Record):
             return int(rec["id"])
@@ -1721,9 +1763,10 @@ class SwiftestArrowStore:
         kind: Literal["data", "collisions", "encounters", "ring"] = "data",
         *,
         compute_elements: bool = True,
-    ) -> SwiftestDataset:
+        frames: slice | None = None,
+    ) -> xr.Dataset:
         """
-        Materialize a dense legacy :class:`SwiftestDataset` (Xarray) view from this Arrow dataset (D4/D5).
+        Materialize a dense xarray Dataset view from this Arrow dataset (D4/D5).
 
         Parameters
         ----------
@@ -1731,10 +1774,13 @@ class SwiftestArrowStore:
             Which dataset view to construct.
         compute_elements : bool, default True
             For ``kind="data"``, lazily compute missing orbital elements (``a, e, inc, ...``) via ``core.xv2el``.
+        frames : slice, optional
+            For ``kind="data"``, convert only these output frames (read with :meth:`read_frames`), for example
+            ``slice(-1, None)`` for the last one. The default converts the whole run.
         """
         if kind == "ring":
             ring_ds = self.ring
-            return ring_ds if ring_ds is not None else SwiftestDataset()
+            return ring_ds if ring_ds is not None else xr.Dataset()
 
         if kind == "collisions":
             return self._collisions_to_xarray()
@@ -1742,14 +1788,19 @@ class SwiftestArrowStore:
         if kind == "encounters":
             return self._encounters_to_xarray()
 
-        return self._frames_to_xarray(compute_elements=compute_elements)
+        if frames is not None and not isinstance(frames, slice):
+            raise TypeError(f"frames must be a slice, not {type(frames).__name__}")
+        return self._frames_to_xarray(compute_elements=compute_elements, frames=frames)
 
-    def _frames_to_xarray(self, *, compute_elements: bool = True) -> SwiftestDataset:
+    def _frames_to_xarray(self, *, compute_elements: bool = True, frames: slice | None = None) -> xr.Dataset:
         frames_tbl = self._read_stream_table("frames.arrows")
         if frames_tbl is None or frames_tbl.num_rows == 0:
-            return SwiftestDataset()
+            return xr.Dataset()
 
-        frames = self.frames
+        selection = frames
+        frames = self.frames if selection is None else self.read_frames(selection.start, selection.stop, selection.step)
+        if len(frames) == 0:
+            return xr.Dataset()
         bodies = self.bodies
         nt = len(frames)
         times = np.asarray(frames["time"], dtype=np.float64)
@@ -1779,7 +1830,7 @@ class SwiftestArrowStore:
         id_to_slot = {int(bid): slot for slot, bid in enumerate(all_ids)}
         space_coords = np.asarray(["x", "y", "z"], dtype=str)
 
-        # Allocate dense (name, time[, space]) arrays matching legacy SwiftestDataset conventions
+        # Allocate dense (name, time[, space]) arrays matching the legacy xarray conventions
         rh = np.full((nb, nt, 3), np.nan, dtype=np.float64)
         vh = np.full((nb, nt, 3), np.nan, dtype=np.float64)
         Gmass = np.full((nb, nt), np.nan, dtype=np.float64)
@@ -1791,6 +1842,8 @@ class SwiftestArrowStore:
         has_gr = "gr_pseudo_vh" in frames["pl"].fields or "gr_pseudo_vh" in frames["tp"].fields
         gr_pseudo_vh = np.full((nb, nt, 3), np.nan, dtype=np.float64) if has_gr else None
         has_rot = "rot" in frames["cb"].fields or "rot" in frames["pl"].fields
+        has_density = "density" in frames["cb"].fields or "density" in frames["pl"].fields
+        density = np.full((nb, nt), np.nan, dtype=np.float64) if has_density else None
         rot = np.full((nb, nt, 3), np.nan, dtype=np.float64) if has_rot else None
         Ip = np.full((nb, nt, 3), np.nan, dtype=np.float64) if has_rot else None
 
@@ -1801,6 +1854,8 @@ class SwiftestArrowStore:
         Gmass[cb_slot, :] = np.asarray(cb["Gmass"], dtype=np.float64)
         mass[cb_slot, :] = np.asarray(cb["mass"], dtype=np.float64)
         radius[cb_slot, :] = np.asarray(cb["radius"], dtype=np.float64)
+        if density is not None and "density" in cb.fields:
+            density[cb_slot, :] = np.asarray(cb["density"], dtype=np.float64)
         status[cb_slot, :] = 0.0
         if rot is not None and "rot" in cb.fields:
             rot[cb_slot, :, :] = _vector3d_to_numpy(cb["rot"])
@@ -1809,9 +1864,7 @@ class SwiftestArrowStore:
 
         # Extra per-body columns of registered integrators, read only where the file has them
         extra_pl = {
-            col: np.full((nb, nt), np.nan, dtype=np.float64)
-            for col in extensions.pl_state_columns()
-            if col in frames["pl"].fields
+            col: np.full((nb, nt), np.nan, dtype=np.float64) for col in extensions.pl_state_columns() if col in frames["pl"].fields
         }
 
         # Fill massive bodies (vectorized scatter over flat pl_states!)
@@ -1833,6 +1886,8 @@ class SwiftestArrowStore:
                 mass[pl_slots, pl_t_idx] = np.asarray(pl_flat["mass"], dtype=np.float64)
             if "radius" in pl_flat.fields:
                 radius[pl_slots, pl_t_idx] = np.asarray(pl_flat["radius"], dtype=np.float64)
+            if density is not None and "density" in pl_flat.fields:
+                density[pl_slots, pl_t_idx] = np.asarray(pl_flat["density"], dtype=np.float64)
             if "rhill" in pl_flat.fields:
                 rhill[pl_slots, pl_t_idx] = np.asarray(pl_flat["rhill"], dtype=np.float64)
             if "status" in pl_flat.fields:
@@ -1878,6 +1933,8 @@ class SwiftestArrowStore:
         }
         if gr_pseudo_vh is not None:
             data_vars["gr_pseudo_vh"] = (("name", "time", "space"), gr_pseudo_vh)
+        if density is not None:
+            data_vars["density"] = (("name", "time"), density)
         if rot is not None:
             data_vars["rot"] = (("name", "time", "space"), rot)
         if Ip is not None:
@@ -1934,6 +1991,7 @@ class SwiftestArrowStore:
                 "k2",
                 "tidal_time_lag",
                 "Q",
+                "luminosity",
             ):
                 if col in bodies_sorted.fields:
                     vals = bodies_sorted[col]
@@ -1956,7 +2014,7 @@ class SwiftestArrowStore:
 
         ds = xr.Dataset(data_vars=data_vars, coords=coords)
         ds = _restore_body_gravity(ds, self.dataset_dir / BODY_GRAVITY_FILENAME, cb_slot)
-        return SwiftestDataset(ds)
+        return ds
 
     def _bookkeeping_data_vars(self, frame_ids: np.ndarray) -> dict[str, Any]:
         """Conservation values and ledger entries as xarray data variables on the frames' time axis.
@@ -2012,10 +2070,10 @@ class SwiftestArrowStore:
                 data_vars[f"GM_{name}"] = ("time", gm_arr)
         return data_vars
 
-    def _collisions_to_xarray(self) -> SwiftestDataset:
+    def _collisions_to_xarray(self) -> xr.Dataset:
         ctree = self.collision_tree
         if len(ctree) == 0:
-            return SwiftestDataset()
+            return xr.Dataset()
 
         nev = len(ctree)
         cids = np.asarray(ctree["collision_id"], dtype=np.int64)
@@ -2099,14 +2157,14 @@ class SwiftestArrowStore:
                 "space": space,
             },
         )
-        return SwiftestDataset(ds)
+        return ds
 
-    def _encounters_to_xarray(self) -> SwiftestDataset:
+    def _encounters_to_xarray(self) -> xr.Dataset:
         enc = self.encounter_log
         traj = enc.trajectory
         if len(traj) == 0:
             if len(enc.closest) == 0:
-                return SwiftestDataset()
+                return xr.Dataset()
             c = enc.closest
             ds = xr.Dataset(
                 data_vars={
@@ -2122,7 +2180,7 @@ class SwiftestArrowStore:
                 },
                 coords={"encounter": np.arange(len(c), dtype=np.int64), "space": np.asarray(["x", "y", "z"], dtype=str)},
             )
-            return SwiftestDataset(ds)
+            return ds
 
         nt = len(traj)
         times = np.asarray(traj["time"], dtype=np.float64)
@@ -2165,7 +2223,7 @@ class SwiftestArrowStore:
             },
             coords={"name": names, "time": times, "space": np.asarray(["x", "y", "z"], dtype=str)},
         )
-        return SwiftestDataset(ds)
+        return ds
 
 
 # =============================================================================
@@ -2197,6 +2255,16 @@ def _extract_1d_body_var(ds: xr.Dataset, name: str, default: float = 0.0) -> np.
         val = val.isel(time=0)
     arr = np.asarray(val.values, dtype=np.float64)
     return np.where(np.isnan(arr), default, arr)
+
+
+def _central_rotphase(ds: xr.Dataset, cb_idx: int) -> float:
+    """The central body's rotation phase in degrees, 0 if unset. Initial conditions keep it without a body dimension."""
+    if "rotphase" not in ds:
+        return 0.0
+    if "name" in ds["rotphase"].dims:
+        return float(_extract_1d_body_var(ds, "rotphase", 0.0)[cb_idx])
+    value = float(np.asarray(ds["rotphase"].values, dtype=np.float64).reshape(-1)[0])
+    return 0.0 if np.isnan(value) else value
 
 
 def _extract_vec3_body_var(ds: xr.Dataset, name: str, default: float = 0.0) -> np.ndarray:
@@ -2291,30 +2359,57 @@ def _restore_body_gravity(ds: xr.Dataset, path: Path, central_slot: int) -> xr.D
 
 
 def write_arrow_init_cond(
-    ds: SwiftestDataset,
+    ds: xr.Dataset,
     param: dict[str, Any],
     outdir: os.PathLike | str,
     *,
     in_type: str = "ARROW",
-    ring_ds: SwiftestDataset | None = None,
+    ring_ds: xr.Dataset | None = None,
     verbose: bool = True,
 ) -> Path:
     """
     Write a Swiftest Arrow IPC initial-condition dataset directory (``init_cond.swiftest/``)
     readable directly by the Fortran engine (``IN_TYPE = ARROW | ARROW_DOUBLE | ARROW_FLOAT``).
+
+    The dataset is built in a hidden directory beside ``outdir`` and swapped into place only once it is complete, so
+    an error while writing leaves the previous initial conditions intact.
+
+    Raises
+    ------
+    FileExistsError
+        If ``outdir`` is a file, or a non-empty directory that is not a Swiftest Arrow dataset.
     """
     _require_arrow_stack()
     out_path = Path(outdir)
-    if out_path.exists():
-        if out_path.is_dir():
-            shutil.rmtree(out_path)
-        else:
-            out_path.unlink()
-    out_path.mkdir(parents=True, exist_ok=True)
+    if out_path.is_symlink() or (out_path.exists() and not out_path.is_dir()):
+        raise FileExistsError(f"Cannot write initial conditions to {out_path}: a file of that name exists")
+    if out_path.is_dir() and any(out_path.iterdir()) and not is_arrow_dataset_dir(out_path):
+        raise FileExistsError(
+            f"Refusing to replace {out_path}: it is not a Swiftest Arrow dataset. "
+            "Choose another init_cond_file_name, or move the directory's contents elsewhere."
+        )
 
-    if verbose:
-        print(f"Writing initial conditions to Arrow dataset {out_path}")
+    _log.info(f"Writing initial conditions to Arrow dataset {out_path}", verbose)
 
+    staging = staging_dir_for(out_path)
+    try:
+        _write_arrow_init_cond_into(staging, ds, param, in_type=in_type, ring_ds=ring_ds)
+        replace_dir(staging, out_path)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return out_path
+
+
+def _write_arrow_init_cond_into(
+    out_path: Path,
+    ds: xr.Dataset,
+    param: dict[str, Any],
+    *,
+    in_type: str,
+    ring_ds: xr.Dataset | None,
+) -> None:
+    """Write the initial-condition dataset files into the existing, empty directory ``out_path``."""
     is_float32 = str(in_type).strip().upper() == "ARROW_FLOAT"
     ftype = pa.float32() if is_float32 else pa.float64()
     np_ftype = np.float32 if is_float32 else np.float64
@@ -2328,7 +2423,11 @@ def write_arrow_init_cond(
     lyark = bool(param.get("YARKOVSKY", False))
     ltides = bool(param.get("TIDES", False))
     lyark_schach = bool(param.get("YARKOVSKY_SCHACH", False))
-    gu = float(param.get("GU", 1.0))
+    if "GU" in param:
+        gu = float(param["GU"])
+    else:
+        # The gravitational constant in the simulation's units, as Simulation.GU computes it
+        gu = GC * float(param.get("TU2S", 1.0)) ** 2 * float(param.get("MU2KG", 1.0)) / float(param.get("DU2M", 1.0)) ** 3
 
     # Handle single-frame selection
     frame = ds.isel(time=[0]) if "time" in ds.dims and ds.sizes["time"] > 1 else ds
@@ -2339,7 +2438,7 @@ def write_arrow_init_cond(
     # If caller passed a Ringmoons ring dataset directly into swiftest_xr2infile
     if "ringbin" in frame.dims:
         _write_ring_init_arrow(out_path, frame, ftype, np_ftype, lyark_schach, t0)
-        return out_path
+        return
 
     names = _extract_str_body_var(frame, "name", default="UNNAMED")
     ptypes = _extract_str_body_var(frame, "particle_type", default="")
@@ -2351,10 +2450,14 @@ def write_arrow_init_cond(
     )
     gm_raw = np.asarray(gm_raw, dtype=np.float64)
 
-    # Identify CB, PL, TP indices
-    cb_indices = [i for i, pt in enumerate(ptypes) if pt == CB_TYPE_NAME]
-    if not cb_indices:
-        cb_indices = [0]
+    # Identify CB, PL, TP indices. Without particle_type, the central body has id 0 and a test particle has a Gmass that
+    # is NaN or zero, as Simulation._set_particle_type classifies them.
+    if any(ptypes):
+        cb_indices = [i for i, pt in enumerate(ptypes) if pt == CB_TYPE_NAME]
+    else:
+        cb_indices = [int(i) for i in np.flatnonzero(ids == 0)]
+    if len(cb_indices) != 1:
+        raise ValueError(f"Initial conditions need exactly one central body, found {len(cb_indices)}")
     cb_idx = cb_indices[0]
 
     pl_indices = []
@@ -2363,7 +2466,7 @@ def write_arrow_init_cond(
         if i == cb_idx:
             continue
         pt = ptypes[i]
-        if pt == TP_TYPE_NAME or (pt == "" and np.isnan(gm_raw[i])):
+        if pt == TP_TYPE_NAME or (pt == "" and (np.isnan(gm_raw[i]) or gm_raw[i] == 0.0)):
             tp_indices.append(i)
         elif pt != SEED_TYPE_NAME:
             pl_indices.append(i)
@@ -2383,6 +2486,10 @@ def write_arrow_init_cond(
     if "mass" not in frame or np.all(mass_all == 0.0):
         mass_all = gmass_all / gu if gu > 0 else gmass_all
     rad_all = _extract_1d_body_var(frame, "radius", default=0.0)
+    # Densities are written only when the frame has them (an output frame used as initial conditions). Where one is
+    # missing (NaN) the solver takes the density the mass and radius imply
+    has_density = "density" in frame
+    dens_all = _extract_1d_body_var(frame, "density", default=np.nan) if has_density else None
     rhill_all = _extract_1d_body_var(frame, "rhill", default=0.0)
     rh_all = _extract_vec3_body_var(frame, "rh", default=0.0)
     vh_all = _extract_vec3_body_var(frame, "vh", default=0.0)
@@ -2456,6 +2563,7 @@ def write_arrow_init_cond(
             ("cb_Gmass", pa.array([np_ftype(gmass_all[cb_idx])], type=ftype)),
             ("cb_mass", pa.array([np_ftype(mass_all[cb_idx])], type=ftype)),
             ("cb_radius", pa.array([np_ftype(rad_all[cb_idx])], type=ftype)),
+            *([("cb_density", pa.array([np_ftype(dens_all[cb_idx])], type=ftype))] if dens_all is not None else []),
             ("cb_rb", _pa_fixed_list_array(np.zeros((1, 3), dtype=np.float64), ftype)),
             ("cb_vb", _pa_fixed_list_array(np.zeros((1, 3), dtype=np.float64), ftype)),
             ("cb_j2rp2", pa.array([np_ftype(j2)], type=ftype)),
@@ -2467,7 +2575,7 @@ def write_arrow_init_cond(
             [
                 ("cb_Ip", _pa_fixed_list_array(Ip_all[cb_idx : cb_idx + 1, :], ftype)),
                 ("cb_rot", _pa_fixed_list_array(rot_all[cb_idx : cb_idx + 1, :], ftype)),
-                ("cb_rotphase", pa.array([np_ftype(0.0)], type=ftype)),
+                ("cb_rotphase", pa.array([np_ftype(_central_rotphase(frame, cb_idx))], type=ftype)),
             ]
         )
     frames_tbl = pa.table(dict(f_cols))
@@ -2485,6 +2593,8 @@ def write_arrow_init_cond(
     ]
     if lclose:
         pl_cols.append(("radius", pa.array(rad_all[pl_idx_arr].astype(np_ftype), type=ftype)))
+        if dens_all is not None:
+            pl_cols.append(("density", pa.array(dens_all[pl_idx_arr].astype(np_ftype), type=ftype)))
     if lxv:
         pl_cols.append(("rh", _pa_fixed_list_array(rh_all[pl_idx_arr], ftype)))
         pl_cols.append(("vh", _pa_fixed_list_array(vh_all[pl_idx_arr], ftype)))
@@ -2573,6 +2683,7 @@ def write_arrow_init_cond(
         )
     if ltides or "tidal_time_lag" in frame:
         b_cols.append(("tidal_time_lag", pa.array(tidal_lags, type=ftype)))
+    b_cols.append(("luminosity", pa.array(_extract_1d_body_var(frame, "luminosity", 0.0).astype(np_ftype), type=ftype)))
     _write_arrow_stream(out_path / "bodies.arrows", pa.table(dict(b_cols)))
 
     # 6. Write optional c_lm.arrows
@@ -2601,7 +2712,7 @@ def write_arrow_init_cond(
     if is_ringmoons and ring_ds is not None:
         _write_ring_init_arrow(out_path, ring_ds, ftype, np_ftype, lyark_schach, t0)
 
-    return out_path
+    return
 
 
 def _write_ring_init_arrow(
@@ -2649,10 +2760,6 @@ def _write_ring_init_arrow(
                 ("emissivity", pa.array([np_ftype(_rscalar("emissivity"))], type=ftype)),
                 ("rot_k", pa.array([np_ftype(_rscalar("rot_k"))], type=ftype)),
                 ("gamma", pa.array([np_ftype(_rscalar("gamma"))], type=ftype)),
-                ("a_pl", pa.array([np_ftype(_rscalar("a_pl"))], type=ftype)),
-                ("obliquity", pa.array([np_ftype(_rscalar("obliquity"))], type=ftype)),
-                ("Y_21", _pa_fixed_list_array(_r1d("Y_21"), ftype)),
-                ("delta", _pa_fixed_list_array(_r1d("delta"), ftype)),
             ]
         )
     _write_arrow_stream(out_path / "ring_states.arrows", pa.table(dict(r_cols)))
@@ -2666,6 +2773,7 @@ def _write_ring_init_arrow(
             "Gmass": pa.array([], type=ftype),
             "radius": pa.array([], type=ftype),
             "rhill": pa.array([], type=ftype),
+            "density": pa.array([], type=ftype),
         }
     )
     _write_arrow_stream(out_path / "seed_states.arrows", seed_tbl)

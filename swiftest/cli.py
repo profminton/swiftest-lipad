@@ -41,18 +41,12 @@ def main(binary_name="swiftest"):
         The name of the binary to execute. Default is 'swiftest'.
     """
     binary_path = _resolve_binary_path(binary_name)
-    package_root = binary_path.parent
     args = [str(binary_path), *sys.argv[1:]]
 
     if os.name == "nt":
-        env = os.environ.copy()
-        # Ensure Windows' CreateProcess loader finds DLLs vendored by delvewheel into swiftest.libs/ as well as
-        # swiftest.dll next to swiftest.exe.
-        dll_dirs = [str(package_root)]
-        libs_dir = package_root.parent / "swiftest.libs"
-        if libs_dir.is_dir():
-            dll_dirs.insert(0, str(libs_dir))
-        env["PATH"] = os.pathsep.join([*dll_dirs, env.get("PATH", "")])
+        from ._solver import environment
+
+        env = environment(binary_path)
 
         if not sys.stdout.isatty():
             res = subprocess.run(args, env=env)
@@ -90,7 +84,10 @@ def main(binary_name="swiftest"):
 
         pid, fd = pty.fork()
         if pid == 0:
-            os.execv(str(binary_path), args)
+            try:
+                os.execv(str(binary_path), args)
+            finally:
+                os._exit(127)  # execv failed: never let the child run the parent's Python code
         else:
             try:
                 while True:
@@ -104,8 +101,14 @@ def main(binary_name="swiftest"):
             except OSError:
                 pass
             _, status = os.waitpid(pid, 0)
-            if os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
-                sys.exit(os.WEXITSTATUS(status))
+            sys.exit(_exit_code(status))
+
+
+def _exit_code(status: int) -> int:
+    """Exit code for a child's wait status: its own exit code, or 128 + the signal that killed it (shell convention)."""
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
 
 
 if __name__ == "__main__":

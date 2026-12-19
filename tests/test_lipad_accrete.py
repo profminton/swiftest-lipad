@@ -82,7 +82,7 @@ def _final(out: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _run_ok(simdir: Path) -> Path:
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     return simdir / "data.swiftest"
 
@@ -116,7 +116,7 @@ def test_subembryo_keeps_its_velocity(tmp_path):
 def test_embryo_conserves_momentum(tmp_path):
     """A full embryo that accretes a tracer takes the center-of-mass velocity of the pair, and nothing is booked."""
     sim = _pair(tmp_path / "emb")
-    _patch(sim / "param.in", {"LIPAD_GMEMBRYO": f"{4 * np.pi**2 * 9e-9:.16e}"})
+    _patch(sim / "param.yaml", {"LIPAD_GMEMBRYO": f"{4 * np.pi**2 * 9e-9:.16e}"})
     out = _run_ok(sim)
     alone = _run_ok(_pair(tmp_path / "alone", with_tracer=False))
     gm, _, vh = _final(out)

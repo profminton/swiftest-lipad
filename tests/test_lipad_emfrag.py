@@ -118,7 +118,7 @@ def test_bounce_exchanges_mass(tmp_path, generate):
     """
     m1, m2 = 1.2e-8, 1.0e-8
     simdir = _pair(tmp_path / "sim", m1, m2, dv=1.0, generate=generate, seed=1)
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     out = simdir / "data.swiftest"
 
@@ -131,7 +131,7 @@ def test_outcome_can_be_a_merger(tmp_path):
     """The outcome is drawn: with another seed the same collision merges the pair."""
     m1, m2 = 1.2e-8, 1.0e-8
     simdir = _pair(tmp_path / "sim", m1, m2, dv=1.0, generate=False, seed=2)
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     np.testing.assert_allclose(_masses(simdir / "data.swiftest", -1), [m1 + m2], rtol=1e-12)
     assert "embryo fragmentation" not in _log(simdir)
@@ -144,7 +144,7 @@ def test_disruption_makes_tracers(tmp_path, generate, ntracer):
     """
     m1, m2 = 1.2e-8, 1.0e-8
     simdir = _pair(tmp_path / "sim", m1, m2, dv=3.0, generate=generate)
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     out = simdir / "data.swiftest"
 
@@ -166,7 +166,7 @@ def test_tracer_erodes_an_embryo(tmp_path, generate, expected):
     of it without generated tracers, and one more tracer with them. Mass is conserved either way.
     """
     simdir = _pair(tmp_path / "sim", 2e-7, 6.9e-9, dv=5.0, generate=generate, mass_ps2=6.9e-12)
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     out = simdir / "data.swiftest"
 
@@ -182,14 +182,14 @@ def test_restart_keeps_the_pending_exchange(tmp_path):
     full = _pair(tmp_path / "full", 1.2e-8, 1.0e-8, dv=1.0, generate=True, seed=1, istep_out=1, tstop=10 * DT)
     part = tmp_path / "part"
     shutil.copytree(full, part)
-    assert _run(full, "param.in").returncode == 0
-    _patch(part / "param.in", {"TSTOP": f"{DT}"})
-    assert _run(part, "param.in").returncode == 0
+    assert _run(full, "param.yaml").returncode == 0
+    _patch(part / "param.yaml", {"TSTOP": f"{DT}"})
+    assert _run(part, "param.yaml").returncode == 0
     pending = _read(part / "data.swiftest" / "pl_states.arrows").to_pydict()["emfrag_mass"]
     assert pending[-1] > 0.0 or pending[-2] > 0.0
 
-    _patch(part / "param.restart.in", {"TSTOP": f"{10 * DT}"})
-    run = _run(part, "param.restart.in")
+    _patch(part / "param.yaml", {"TSTOP": f"{10 * DT}", "RESTART": "T"})
+    run = _run(part, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     assert _read(part / "data.swiftest" / "pl_states.arrows").equals(_read(full / "data.swiftest" / "pl_states.arrows"))
 
@@ -199,15 +199,15 @@ def test_threads_reproduce_the_run(tmp_path):
     one = _pair(tmp_path / "one", 2e-7, 6.9e-9, dv=5.0, generate=True, mass_ps2=6.9e-12)
     four = tmp_path / "four"
     shutil.copytree(one, four)
-    assert _run(one, "param.in", threads=1).returncode == 0
-    assert _run(four, "param.in", threads=4).returncode == 0
+    assert _run(one, "param.yaml", threads=1).returncode == 0
+    assert _run(four, "param.yaml", threads=4).returncode == 0
     assert _read(four / "data.swiftest" / "pl_states.arrows").equals(_read(one / "data.swiftest" / "pl_states.arrows"))
 
 
 def test_needs_the_merge_model(tmp_path):
     """Embryo fragmentation is a collision model of its own, so it cannot be combined with Fraggle."""
     simdir = _pair(tmp_path / "sim", 1.2e-8, 1.0e-8, dv=1.0, generate=False)
-    _patch(simdir / "param.in", {"COLLISION_MODEL": "FRAGGLE"})
-    run = _run(simdir, "param.in")
+    _patch(simdir / "param.yaml", {"COLLISION_MODEL": "FRAGGLE"})
+    run = _run(simdir, "param.yaml")
     assert run.returncode != 0
     assert "LIPAD_EMBRYO_FRAGMENTATION needs COLLISION_MODEL = MERGE" in " ".join((run.stdout + run.stderr).split())

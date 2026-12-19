@@ -3,8 +3,6 @@ cimport cython
 import os
 import numpy as np
 import threading
-import traceback
-import warnings
 
 # swiftest_driver mutates process-wide Fortran module state, OpenMP thread counts,
 # fixed Fortran I/O unit numbers and CWD-relative paths.
@@ -52,6 +50,15 @@ cdef extern from "core.h":
     ) nogil
     double bindings_laplace_coefficient(double alpha, double s, int j, int n) nogil
     void bindings_ext_pert_tidal(int n, double GM, const double *rpert, const double *rbody, double *acc) nogil
+    void bindings_radiation_occulted_fraction(int n, const double *alpha_occ, const double *alpha_src,
+                                              const double *theta, double *frac) nogil
+    void bindings_radiation_shadow_coefficient(int n, const double *rho, const double *sin_beta,
+                                               const double *sin_alpha_src, double *c1) nogil
+    void bindings_radiation_eclipse_factor(int n, const double *rho, const double *sin_beta,
+                                           const double *sin_alpha_src, double *f) nogil
+    void bindings_radiation_shadow_orbit_average(int n, const double *rho, const double *sin_eps, double *avg) nogil
+    void bindings_radiation_seasonal_lag(int n, double luminosity, double sigma, double emissivity, double gamma,
+                                         double albedo, const double *period, const double *distance, double *zeta) nogil
     void bindings_collision_regime(
         const double *mass, const double *radius, const double *Ip, const double *rb, const double *vb,
         const double *Lrot, double Mcb, double min_mfrag, double max_rot,
@@ -65,7 +72,7 @@ cdef extern from "core.h":
 
 def driver(integrator, param_file_name, display_style):
     b_integrator = bytes(integrator, "ascii") + b"\x00"
-    b_param_file_name = bytes(param_file_name, "ascii") + b"\x00"
+    b_param_file_name = os.fsencode(param_file_name) + b"\x00"
     b_display_style = bytes(display_style, "ascii") + b"\x00"
 
     cdef:
@@ -73,14 +80,9 @@ def driver(integrator, param_file_name, display_style):
         const char* c_param_file_name = b_param_file_name
         const char* c_display_style = b_display_style
 
-    try:
-        with _driver_lock:
-            with nogil:
-                bindings_c_driver(c_integrator, c_param_file_name, c_display_style)
-    except Exception as e:
-        traceback_details = traceback.format_exc()
-        warning_message = f"An unexpected error occurred in bindings_c_driver: {e}\n{traceback_details}"
-        warnings.warn(warning_message, RuntimeWarning)
+    with _driver_lock:
+        with nogil:
+            bindings_c_driver(c_integrator, c_param_file_name, c_display_style)
 
     return
 
@@ -559,7 +561,7 @@ def laplace_coefficient(double alpha, double s, int j, int n):
     Parameters
     ----------
     alpha : float
-        The ratio of the semi-major axes of the two bodies (a_inner/a_outer)
+        The ratio of the semi-major axes of the two bodies (a_inner/a_outer), in 0 <= alpha < 1
     s : float
         The order of the Laplace coefficient
     j : int
@@ -571,11 +573,194 @@ def laplace_coefficient(double alpha, double s, int j, int n):
     -------
     float
         The value of the Laplace coefficient or its derivative as specified by the input parameters
+
+    Raises
+    ------
+    ValueError
+        If alpha is outside 0 <= alpha < 1 (the series diverges at 1), or n is negative.
     """
     cdef double ans
+    if not 0.0 <= alpha < 1.0:
+        raise ValueError(f"alpha must be in 0 <= alpha < 1, not {alpha}")
+    if n < 0:
+        raise ValueError(f"n (the order of the derivative) must not be negative, not {n}")
     with nogil:
         ans = bindings_laplace_coefficient(alpha, s, j, n)
     return ans
+
+
+def _broadcast_doubles(*values):
+    """The arguments as contiguous float64 arrays of one common 1-D shape, and that shape."""
+    arrays = np.broadcast_arrays(*(np.asarray(v, dtype=np.float64) for v in values))
+    shape = arrays[0].shape
+    return [np.ascontiguousarray(a.reshape(-1)) for a in arrays], shape
+
+
+def radiation_occulted_fraction(alpha_occ, alpha_src, theta):
+    """
+    Fraction of a uniform source disk hidden by an occulting disk, on a flat sky.
+
+    Parameters
+    ----------
+    alpha_occ, alpha_src : float or array-like
+        Angular radii of the occulting body and of the source, in radians
+    theta : float or array-like
+        Angular separation of their centres, in radians
+
+    Returns
+    -------
+    ndarray
+        Fraction of the source hidden, between 0 and 1, broadcast over the arguments
+    """
+    (a, b, t), shape = _broadcast_doubles(alpha_occ, alpha_src, theta)
+    cdef int n = <int>a.size
+    out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return out.reshape(shape)
+    cdef const double[::1] a_v = a
+    cdef const double[::1] b_v = b
+    cdef const double[::1] t_v = t
+    cdef double[::1] o_v = out
+    with nogil:
+        bindings_radiation_occulted_fraction(n, &a_v[0], &b_v[0], &t_v[0], &o_v[0])
+    return out.reshape(shape)
+
+
+def radiation_shadow_coefficient(rho, sin_beta, sin_alpha_src=0.0):
+    """
+    First Fourier coefficient of the shadow seen from a circular orbit in an occulter's equatorial plane.
+
+    It is the factor of the Yarkovsky-Schach (eclipse) torque that the shadow sets: ``sin(delta/2) / pi`` for a point
+    source, with a penumbra for a source disk.
+
+    Parameters
+    ----------
+    rho : float or array-like
+        Occulter radius divided by orbital radius
+    sin_beta : float or array-like
+        Sine of the source's declination over the orbital plane
+    sin_alpha_src : float or array-like, default 0
+        Sine of the source's angular radius (0 for a point source)
+
+    Returns
+    -------
+    ndarray
+        The coefficient, broadcast over the arguments
+    """
+    (q, sb, sa), shape = _broadcast_doubles(rho, sin_beta, sin_alpha_src)
+    cdef int n = <int>q.size
+    out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return out.reshape(shape)
+    cdef const double[::1] q_v = q
+    cdef const double[::1] sb_v = sb
+    cdef const double[::1] sa_v = sa
+    cdef double[::1] o_v = out
+    with nogil:
+        bindings_radiation_shadow_coefficient(n, &q_v[0], &sb_v[0], &sa_v[0], &o_v[0])
+    return out.reshape(shape)
+
+
+def radiation_eclipse_factor(rho, sin_beta, sin_alpha_src=0.0):
+    """
+    The geometric factor of the Yarkovsky-Schach (eclipse) torque on a circular orbit in an occulter's equatorial plane.
+
+    It is the shadow coefficient (:func:`radiation_shadow_coefficient`) times ``cos(beta)``, the projection of the
+    direction to the source onto the orbital plane (``sin(theta_0)`` of Vokrouhlicky et al. 2007, Eq. 53). For a point
+    source it is ``sqrt(max(rho**2 - sin_beta**2, 0)) / pi``. The solver's torque uses it.
+
+    Parameters
+    ----------
+    rho : float or array-like
+        Occulter radius divided by orbital radius
+    sin_beta : float or array-like
+        Sine of the source's declination over the orbital plane
+    sin_alpha_src : float or array-like, default 0
+        Sine of the source's angular radius (0 for a point source)
+
+    Returns
+    -------
+    ndarray
+        The factor, broadcast over the arguments
+    """
+    (q, sb, sa), shape = _broadcast_doubles(rho, sin_beta, sin_alpha_src)
+    cdef int n = <int>q.size
+    out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return out.reshape(shape)
+    cdef const double[::1] q_v = q
+    cdef const double[::1] sb_v = sb
+    cdef const double[::1] sa_v = sa
+    cdef double[::1] o_v = out
+    with nogil:
+        bindings_radiation_eclipse_factor(n, &q_v[0], &sb_v[0], &sa_v[0], &o_v[0])
+    return out.reshape(shape)
+
+
+def radiation_shadow_orbit_average(rho, sin_eps):
+    """
+    Average of ``sin(delta/2)``, the shadow half-width seen from a circular orbit in an occulter's equatorial plane, over a
+    circular orbit of the occulter around a point source.
+
+    Parameters
+    ----------
+    rho : float or array-like
+        Occulter radius divided by orbital radius
+    sin_eps : float or array-like
+        Sine of the occulter's obliquity
+
+    Returns
+    -------
+    ndarray
+        The average, broadcast over the arguments
+    """
+    (q, se), shape = _broadcast_doubles(rho, sin_eps)
+    cdef int n = <int>q.size
+    out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return out.reshape(shape)
+    cdef const double[::1] q_v = q
+    cdef const double[::1] se_v = se
+    cdef double[::1] o_v = out
+    with nogil:
+        bindings_radiation_shadow_orbit_average(n, &q_v[0], &se_v[0], &o_v[0])
+    return out.reshape(shape)
+
+
+def radiation_seasonal_lag(double luminosity, double sigma, double emissivity, double gamma, double albedo, period,
+                           distance):
+    """
+    Thermal lag angle of a body heated with a period, at a distance from a source (Veras et al. 2015, Eqs. 19-20).
+
+    All quantities are in one system of units, ``sigma`` being the Stefan-Boltzmann constant in it.
+
+    Parameters
+    ----------
+    luminosity : float
+        Luminosity of the source
+    sigma : float
+        Stefan-Boltzmann constant
+    emissivity, gamma, albedo : float
+        Emissivity, thermal inertia, and Bond albedo of the body
+    period, distance : float or array-like
+        Period of the heating cycle, and distance from the source
+
+    Returns
+    -------
+    ndarray
+        Lag angle in radians, broadcast over ``period`` and ``distance``
+    """
+    (p, d), shape = _broadcast_doubles(period, distance)
+    cdef int n = <int>p.size
+    out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return out.reshape(shape)
+    cdef const double[::1] p_v = p
+    cdef const double[::1] d_v = d
+    cdef double[::1] o_v = out
+    with nogil:
+        bindings_radiation_seasonal_lag(n, luminosity, sigma, emissivity, gamma, albedo, &p_v[0], &d_v[0], &o_v[0])
+    return out.reshape(shape)
 
 
 def ext_pert_tidal(double GM, rpert, rbody):
@@ -619,14 +804,14 @@ def accel_total(integrator, param_file_name, int nmax):
     """
     Total acceleration of every body at the initial time of a run, as an integrator that integrates the equations of
     motion directly would compute it (the Fortran ``accel_total`` of the system). The run is set up from its parameter
-    file as the driver does, so call this from the simulation directory.
+    file as the driver does, in the parameter file's directory, so the files it names are found there.
 
     Parameters
     ----------
     integrator : str
         Integrator name
-    param_file_name : str
-        Parameter file
+    param_file_name : str or path-like
+        Parameter file, absolute or relative to the current working directory
     nmax : int
         Most bodies the run can hold (massive bodies and test particles)
 
@@ -639,8 +824,9 @@ def accel_total(integrator, param_file_name, int nmax):
     acb : (3,) array of floats
         Acceleration of the central body relative to the barycenter
     """
+    param_path = os.path.abspath(os.fspath(param_file_name))
     b_integrator = bytes(integrator, "ascii") + b"\x00"
-    b_param_file_name = bytes(param_file_name, "ascii") + b"\x00"
+    b_param_file_name = os.fsencode(os.path.basename(param_path)) + b"\x00"
     cdef const char* c_integrator = b_integrator
     cdef const char* c_param_file_name = b_param_file_name
     _id = np.zeros(nmax, dtype=np.intc)
@@ -651,8 +837,13 @@ def accel_total(integrator, param_file_name, int nmax):
     cdef double[::1] acb_v = _acb
     cdef int n = 0
     with _driver_lock:
-        with nogil:
-            bindings_accel_total(c_integrator, c_param_file_name, nmax, &id_v[0], &acc_v[0, 0], &acb_v[0], &n)
+        cwd = os.getcwd()
+        os.chdir(os.path.dirname(param_path))
+        try:
+            with nogil:
+                bindings_accel_total(c_integrator, c_param_file_name, nmax, &id_v[0], &acc_v[0, 0], &acb_v[0], &n)
+        finally:
+            os.chdir(cwd)
     if n < 0:
         raise ValueError("nmax is smaller than the number of bodies")
     return _id[:n], _acc[:n], _acb

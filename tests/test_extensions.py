@@ -66,6 +66,7 @@ def _register():
         getter=_get_dummy,
         extra_kwargs=("dummy_mass_ref",),
         pl_state_columns=("mass_ps",),
+        output_streams=("dummy_state.arrows", "dummy_state.arrows"),
     )
 
 
@@ -118,7 +119,7 @@ def test_kwargs_routing(dummy, tmp_path):
     assert changed["DUMMY_GMREF"] == pytest.approx(sim.GU * 1e-6)
     assert setter_calls[-1] == {"mass_ref": 1e-6}
 
-    with pytest.warns(UserWarning, match="Unrecognized argument"):
+    with pytest.warns(FutureWarning, match="unexpected keyword argument"):
         sim.set_parameter(dummy_bogus=1)
 
     assert sim.get_parameter(arg_list=["dummy_nbin"], verbose=False) == {"DUMMY_NBIN": 7}
@@ -130,9 +131,9 @@ def test_kwargs_routing(dummy, tmp_path):
 def test_param_round_trip(dummy, tmp_path):
     sim = _quiet_sim(tmp_path, integrator=NAME, dummy_gmref=2.5e-9, dummy_nbin=12)
     sim.write_param(verbose=False)
-    text = (tmp_path / "param.in").read_text()
-    assert "DUMMY_GMREF" in text
-    assert "DUMMY_NBIN" in text
+    text = (tmp_path / "param.yaml").read_text()
+    assert "dummy_gmref" in text
+    assert "dummy_nbin" in text
 
     setter_calls.clear()
     sim2 = _quiet_sim(tmp_path, integrator=NAME, read_param=True)
@@ -159,7 +160,7 @@ def test_symba_family(dummy, tmp_path):
     # Bodies below GMTINY are semi-interacting, as in SyMBA
     sim.set_parameter(gmtiny=4e-6 * sim.GU, verbose=False)
     _add_bodies(sim)
-    assert int(sim.data["nplm"].values[0]) == 1
+    assert int(sim.init_cond["nplm"].values[0]) == 1
 
     # A built-in integrator outside the family still warns
     with pytest.warns(UserWarning, match="only used by SyMBA"):
@@ -169,17 +170,17 @@ def test_symba_family(dummy, tmp_path):
 def test_pl_state_columns(dummy, tmp_path):
     sim = _quiet_sim(tmp_path, integrator=NAME)
     _add_bodies(sim)
-    mass_ps = xr.full_like(sim.data["Gmass"], np.nan)
+    mass_ps = xr.full_like(sim.init_cond["Gmass"], np.nan)
     mass_ps.loc[{"name": "P1"}] = 1.5e-12
-    sim.data["mass_ps"] = mass_ps
+    sim.init_cond["mass_ps"] = mass_ps
     sim.save(verbose=False)
 
     with pa.memory_map(str(tmp_path / "init_cond.swiftest" / "pl_states.arrows")) as src:
         tbl = pa_ipc.open_stream(src).read_all()
     assert tbl.schema.names[-1] == "mass_ps"
     by_id = dict(zip(tbl["id"].to_pylist(), tbl["mass_ps"].to_pylist(), strict=True))
-    p1 = int(sim.data["id"].sel(name="P1"))
-    p2 = int(sim.data["id"].sel(name="P2"))
+    p1 = int(sim.init_cond["id"].sel(name="P1"))
+    p2 = int(sim.init_cond["id"].sel(name="P2"))
     assert by_id[p1] == pytest.approx(1.5e-12)
     assert by_id[p2] == 0.0  # missing values are written as 0.0
 
@@ -209,7 +210,7 @@ def test_unregister(tmp_path):
     assert extensions.python_integrator_name(FORTRAN_NAME) is None
     with pytest.raises(ValueError):
         swiftest.Simulation(simdir=tmp_path, integrator=NAME, verbose=False)
-    with pytest.warns(UserWarning, match="Unrecognized argument"):
+    with pytest.warns(FutureWarning, match="unexpected keyword argument"):
         swiftest.Simulation(simdir=tmp_path, dummy_gmref=1.0, verbose=False)
 
 
@@ -226,4 +227,13 @@ def test_register_validation():
         extensions.register_integrator(NAME, "other", param_keys={"DUMMY_X": "dummy_x"})
     with pytest.raises(ValueError, match="family"):
         extensions.register_integrator(NAME, "other", family="helio")
+    with pytest.raises(ValueError, match="ending in .arrows"):
+        extensions.register_integrator(NAME, "other", output_streams=("dummy_state.nc",))
+    with pytest.raises(ValueError, match="ending in .arrows"):
+        extensions.register_integrator(NAME, "other", output_streams=("sub/dummy_state.arrows",))
     assert NAME not in extensions.integrator_names()
+
+
+def test_output_streams_are_listed_once(dummy):
+    assert dummy.output_streams == ("dummy_state.arrows",)
+    assert "dummy_state.arrows" in extensions.output_streams()

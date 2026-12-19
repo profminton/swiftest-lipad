@@ -37,6 +37,7 @@ SET(STRICT_MATH_FILES
             ${SRC}/lipad/lipad_pm.f90
             ${SRC}/lipad/lipad_emfrag.f90
             ${SRC}/lipad/lipad_gen.f90
+            ${SRC}/lipad/lipad_io.f90
             ${SRC}/lipad/lipad_collide.f90
             ${SRC}/lipad/lipad_disk.f90
             ${SRC}/lipad/lipad_dynfric.f90
@@ -48,6 +49,7 @@ SET(STRICT_MATH_FILES
             ${SRC}/lipad/lipad_util.f90 # Must stay strict: fast math can optimize away Kahan compensation
             ${SRC}/misc/lambda_function_module.f90
             ${SRC}/misc/solver_module.f90
+            ${SRC}/misc/param_yaml_module.f90
             ${SRC}/misc/laplace_coefficient_module.f90
             ${SRC}/operator/operator_module.f90
             ${SRC}/operator/operator_cross.f90
@@ -130,6 +132,7 @@ SET(FAST_MATH_FILES
             ${SRC}/ias15/ias15_util.f90
             ${SRC}/ias15/ias15_collision.f90
             ${SRC}/ringmoons/ringmoons_util.f90
+            ${SRC}/ringmoons/ringmoons_io.f90
 )
 
 SET(SIMD_MATH_FILES

@@ -20,12 +20,9 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import requests
 
-import swiftest
-
-from . import constants
-from .physical_properties import get_physical_properties
+from . import _log, _warn, constants
+from .physical_properties import get_catalogue_state, get_physical_properties
 
 if TYPE_CHECKING:
     from astroquery.jplhorizons import HorizonsClass
@@ -36,10 +33,26 @@ _HORIZONS_TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 _HORIZONS_MAX_ATTEMPTS = 6
 
 
+def _horizons_class() -> type:
+    """
+    Return astroquery's ``Horizons`` class, or raise ``ImportError`` saying how to install it.
+    """
+    try:
+        from astroquery.jplhorizons import Horizons
+    except ImportError as exc:
+        raise ImportError(
+            "Querying JPL Horizons needs astroquery, which is not installed. Install it with "
+            "`pip install swiftest[horizons]` (or `pip install astroquery`)."
+        ) from exc
+    return Horizons
+
+
 def _is_transient_horizons_error(err: Exception) -> bool:
     """
     Return True if an exception raised by a JPL/Horizons query is a temporary network or service condition.
     """
+    import requests  # part of the horizons extra, already imported by astroquery
+
     if isinstance(err, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
         return True
     if isinstance(err, requests.exceptions.HTTPError):
@@ -64,17 +77,15 @@ def _horizons_request(method: Callable[..., Any], *args: Any, **kwargs: Any) -> 
     return None  # unreachable
 
 
-def _horizons_vectors_text(jpl: HorizonsClass) -> str:
+def _horizons_vectors(jpl: HorizonsClass) -> Any:
     """
-    Return the raw text of a Horizons vectors query, which carries the body's physical parameters.
+    Return the table of a Horizons vectors query, reusing the object's last answer when that was a vectors query.
 
-    ``vectors_async`` returns and caches whatever the server sends, including error pages. Calling ``vectors`` first
-    raises on HTTP errors, discards any bad cached response, and caches a good one that ``vectors_async`` then reuses.
+    astroquery keeps the last table of a synchronous query in ``jpl.table`` and its response in ``jpl.last_response``.
     """
-    jpl.vectors()
-    response = jpl.vectors_async()
-    response.raise_for_status()
-    return response.text
+    if getattr(jpl, "query_type", None) == "vectors" and getattr(jpl, "table", None) is not None:
+        return jpl.table
+    return _horizons_request(jpl.vectors)
 
 
 def _is_sun_identifier(body_id: Any) -> bool:
@@ -87,228 +98,38 @@ def _is_sun_identifier(body_id: Any) -> bool:
     return False
 
 
+def _retired_fallback(horizons_physical_fallback: bool | None) -> None:
+    if horizons_physical_fallback is not None:
+        _warn.warn(
+            "horizons_physical_fallback is retired and ignored: physical properties come only from Swiftest's catalogue. "
+            "Set the mass, radius and spin of a body outside it yourself, for instance with modify_body.",
+            FutureWarning,
+        )
+
+
 def get_solar_system_body_mass_rotation(
     id: str | int | list[str | int],
     jpl: HorizonsClass | None = None,
     ephemerides_start_date: str = constants.MINTON_BCL,
     verbose: bool = False,
     *,
-    horizons_physical_fallback: bool = False,
+    horizons_physical_fallback: bool | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Return the catalog GM, mass, mean radius, and ecliptic spin in SI units.
-
-    Set ``horizons_physical_fallback=True`` to parse Horizons text for uncataloged bodies.
     """
+    Return the catalogue's GM, mass, mean radius, and ecliptic spin in SI units; None (and no spin) for a body outside
+    the catalogue.
+
+    ``jpl``, ``verbose``, ``horizons_physical_fallback`` and ``kwargs`` are ignored: the physical properties come only
+    from the catalogue.
+    """
+    _retired_fallback(horizons_physical_fallback)
     identifier = (id[0] if id else None) if isinstance(id, list) else id
     entry = get_physical_properties("Sun" if _is_sun_identifier(identifier) else identifier) if identifier is not None else None
     epoch = ephemerides_start_date or constants.MINTON_BCL
-    if entry is not None and (entry.gm is not None or not horizons_physical_fallback):
+    if entry is not None:
         return {"Gmass": entry.gm, "mass": entry.mass, "radius": entry.mean_radius, "rot": entry.rotation_vector(epoch)}
-    if horizons_physical_fallback and identifier is not None:
-        return _read_horizons_physical(id, jpl, epoch, verbose, **kwargs)
     return {"Gmass": None, "mass": None, "radius": None, "rot": np.zeros(3)}
-
-
-def _read_horizons_physical(
-    id: str | int | list[str | int],
-    jpl: HorizonsClass | None = None,
-    ephemerides_start_date: str = constants.MINTON_BCL,
-    verbose: bool = True,
-    **kwargs: Any,
-) -> dict:
-    """
-    Parses the raw output from JPL Horizons in order to extract physical properties of a body if they exist.
-
-    Parameters
-    ----------
-    id : string or list of strings
-        A string identifying which body is requested from JPL/Horizons (or a list of strings if multiple ids are possible, such as an altid list)
-    jpl : HorizonsClass
-        An astroquery.jplhorizons HorizonsClass object. If None, a new query will be made.
-    ephemerides_start_date : string
-        Date to use when obtaining the ephemerides in the format YYYY-MM-DD. Default is constants.MINTON_BCL
-    verbose : bool
-        Indicates whether to print messages about the query or not. Default is False
-    **kwargs: Any
-        Additional keyword arguments to pass to the query method (see https://astroquery.readthedocs.io/en/latest/jplhorizons/jplhorizons.html)
-
-    Returns
-    -------
-    A dictionary containing the following elements
-
-    Gmass : float
-        G*Mass of the body in m^3/s^2
-    radius : float
-        The radius of the body in m
-    rot : (3) float vector
-        The rotation rate vector oriented toward the north pole in deg/s
-    """
-
-    def get_Gmass(raw_response):
-        GM = [s for s in raw_response.split("\n") if "GM" in s and "Rel" not in s and "GMT" not in s and "ANGMOM" not in s]
-        if len(GM) == 0:
-            # Try an alternative name for the Mass found in some satellite queries
-            M = [s for s in raw_response.split("\n") if "Mass" in s]
-            if len(M) > 0:
-                M = M[0].split("Mass")[-1].strip()
-                if "kg" in M:
-                    try:
-                        unit_conv_str = M.split("kg")[0].strip()
-                        unit_conv_str = unit_conv_str.split("^")[1].strip()
-                        unit_conv = 10 ** int(unit_conv_str)
-                        M = M.split("=")[1].strip()
-                        if "^" in M:
-                            mult = M.split("^")[1].split(")")[0].strip()
-                            mult = 10 ** int(mult)
-                        else:
-                            mult = 1.0
-                        M = M.split()[0].strip()
-                        M = float(M) * mult * unit_conv
-                        return M * swiftest.GC * 1e-9  # Return units of km**3 / s**2 for consistency
-                    except Exception:
-                        return None
-            return None
-        GM = GM[0]
-        if len(GM) > 1:
-            GM = GM.split("GM")[1]
-            if len(GM) > 1:
-                GM = GM.split("=")
-                if len(GM) > 1:
-                    GM = GM[1].strip().split(" ")[0].split("+")[0]
-        try:
-            GM = float(GM)
-        except Exception:
-            GM = None
-        return GM
-
-    def get_radius(raw_response):
-        radius = [s for s in raw_response.split("\n") if "mean radius" in s.lower() or "RAD" in s or "Radius (km" in s]
-        if len(radius) == 0:
-            return None
-        radius = radius[0]
-        if "Radius (km" in radius or "RAD" in radius:
-            if "Radius (km" in radius:
-                radius = radius.split("Radius (km")[1].strip().strip("=").split("+")[0].strip()
-            elif "RAD" in radius:
-                radius = radius.split("RAD")[1].strip().strip("=").split("+")[0].strip().split()[0].strip()
-            if "=" in radius:
-                radius = radius.split("=")[1].strip()
-            if "x" in radius:  # Triaxial ellipsoid bodies like Haumea may have multiple dimensions which need to be averaged
-                radius = radius.split("x")
-                try:
-                    for i, v in enumerate(radius):
-                        radius[i] = float(v.split()[0].strip())
-                    radius = np.average(radius)
-                except Exception:
-                    radius = None
-            else:
-                radius = radius.split()[0].strip()
-        elif "R_eff" in radius:  # Some small bodies list an effective radius
-            radius = radius.split("R_eff")[1].strip(" =").split("+")[0].split()[0].strip()
-        else:  # Handles most major bodies
-            radius = radius.split("=")[1].strip().split("+")[0].split()[0].strip()
-        try:
-            radius = float(radius)
-        except Exception:
-            radius = None
-        return radius
-
-    def get_rotrate(raw_response):
-        if "rot. rat" in raw_response.lower():  # or 'ROTPER' in raw_response.upper() or 'Orbital period' in raw_response:
-            rotrate = [s for s in raw_response.split("\n") if "rot. rat" in s.lower()]
-            rotrate = rotrate[0].lower().split("rot. rat")[1].split("=")[1].strip().split("  ")[0].strip()
-            try:
-                rotrate = float(rotrate)
-            except Exception:
-                rotrate = None
-        elif "ROTPER" in raw_response.upper():
-            rotrate = [s for s in raw_response.split("\n") if "ROTPER" in s.upper()]  # Try the small body version
-            rotrate = rotrate[0].split("ROTPER=")[1].strip()
-            try:
-                rotrate = 2 * np.pi / (float(rotrate) * 3600)
-            except Exception:
-                rotrate = None
-        elif "Synchronous" in raw_response:  # Satellites have this:
-            rotrate = [s for s in raw_response.split("\n") if "Orbital period" in s][0]
-            rotrate = rotrate.split("Orbital period")[1].replace("~", " ").replace("d", " ").replace("=", " ").strip()
-            rotrate = 2 * np.pi / (float(rotrate) * swiftest.JD2S)
-        elif "Orbital period" in raw_response:
-            rotrate = [s for s in raw_response.split("\n") if "Orbital period" in s][0]
-            rotrate = rotrate.split("Orbital period")[1].split("=")[1].strip().split()[0].strip()
-            rotrate = 2 * np.pi / (float(rotrate) * swiftest.JD2S)
-        else:
-            rotrate = None
-        return rotrate
-
-    def get_rotpole(jpl):
-        import astropy.units as u
-        from astropy.coordinates import SkyCoord
-
-        ephemerides = _horizons_request(jpl.ephemerides)
-        RA = ephemerides["NPole_RA"][0]
-        DEC = ephemerides["NPole_DEC"][0]
-
-        if np.ma.is_masked(RA) or np.ma.is_masked(DEC):
-            return np.array([0.0, 0.0, 1.0])
-
-        rotpole = SkyCoord(ra=RA * u.degree, dec=DEC * u.degree, frame="icrs").transform_to("barycentricmeanecliptic").cartesian
-
-        return np.array([rotpole.x.value, rotpole.y.value, rotpole.z.value])
-
-    if ephemerides_start_date is None:
-        ephemerides_start_date = constants.MINTON_BCL
-
-    if jpl is None:
-        id_list = [id] if not isinstance(id, list) else id
-        jpl, altid, namelist = horizons_query(
-            id=id_list[0], ephemerides_start_date=ephemerides_start_date, verbose=verbose, **kwargs
-        )
-    else:
-        altid = [id] if not isinstance(id, list) else id
-        namelist = None
-
-    if altid is None or len(altid) == 0:
-        return {"Gmass": None, "mass": None, "radius": None, "rot": np.full(3, np.nan)}
-
-    raw_response = ""
-    Rpl = None
-    rotpole = np.array([0.0, 0.0, 1.0])
-    namelist = []
-    for i in altid:
-        if jpl is None:
-            jpl, _, namelist = horizons_query(id=i, ephemerides_start_date=ephemerides_start_date, verbose=verbose, **kwargs)
-        if jpl is None:
-            continue
-        namelist = [jpl.table["targetname"][0]]
-        raw_response = _horizons_request(_horizons_vectors_text, jpl)
-        Rpl = get_radius(raw_response)
-        if Rpl is not None:
-            Rpl *= 1e3
-            rotpole = get_rotpole(jpl)
-            break
-        else:
-            jpl = None
-    Gmass = get_Gmass(raw_response)
-    if Rpl is None or Gmass is None:
-        mass = None
-    else:
-        Gmass *= 1e9  # JPL returns GM in units of km**3 / s**2, so convert to SI
-        mass = Gmass / swiftest.GC
-    if Rpl is not None:
-        rotrate = get_rotrate(raw_response)
-        if rotrate is None:
-            rotrate = 0.0
-        else:
-            rotrate = np.rad2deg(rotrate)
-
-        rot = rotpole * rotrate
-    else:
-        rot = np.full(3, np.nan)
-    if verbose and (Gmass is not None or Rpl is not None) and namelist:
-        print(f"Physical properties found for {namelist[0]}")
-
-    return {"Gmass": Gmass, "mass": mass, "radius": Rpl, "rot": rot}
 
 
 def horizons_query(
@@ -322,7 +143,9 @@ def horizons_query(
     """
     Queries JPL/Horizons for a body matching the id.
 
-    If one is found, a HorizonsClass object is returned for the first object that matches the passed id string. If more than one match is found, a list of alternate ids is also returned. If no object is found then None is returned.
+    If one is found, a HorizonsClass object is returned for it. If the id matches more than one body, the first match
+    is used with a warning that lists the others. If Horizons knows no such body, None is returned. Other failures
+    (network errors, keyword typos, unexpected answers) raise.
 
     Parameters
     ----------
@@ -343,85 +166,85 @@ def horizons_query(
         A list of alternate ids if more than one object matches the list
     """
 
-    def get_altid(errstr, exclude_spacecraft=True):
+    def get_altid(errstr: str, exclude_spacecraft: bool = True) -> tuple[list[str], list[str]]:
         """
-        Parses the error message returned from a failed Horizons query.
-
-        If the query failed because of an ambiguous id, then it will return a list of id values that could possibly match the query.
+        Parse the candidates listed in Horizons' answer to an ambiguous name.
 
         Parameters
         ----------
         errstr : string
             The error message returned from the Horizons query
         exclude_spacecraft: bool (optional) - Default True
-            Indicate whether spacecraft ids should be exluded from the alternate id list
+            Leave out spacecraft, whose Horizons ids are negative
 
         Returns
         -------
-        altid: string list | None
-            A list of alternate ids if more than one object matches the list
-        altname: string list | None
-            A list of alternate names if more than one object matches the list
-
+        altid: list of str
+            The ids of the matching bodies, possibly empty
+        altname: list of str
+            Their names
         """
-        if "ID" in errstr:
-            altid = errstr.split("ID")[1]
-            altid = altid.split("\n")[2:-1]
-            altname = []
-            for n, v in enumerate(altid):
-                altid[n] = v.strip().split(" ")[0]
-                altname.append(" ".join(v.strip().split(" ")[1:]).strip().split("  ")[0])
-            if exclude_spacecraft:
-                altname = [altname[i] for i, n in enumerate(altid) if int(n) > 0]
-                altid = [n for n in altid if int(n) > 0]
-
+        altid: list[str] = []
+        altname: list[str] = []
+        if "ID" not in errstr:
             return altid, altname
-        else:
-            return None, None
+        for line in errstr.split("ID", 1)[1].split("\n")[2:]:
+            fields = line.strip().split(" ")
+            if not fields[0] or set(fields[0]) <= {"-"}:
+                continue
+            ident = fields[0]
+            try:
+                spacecraft = int(ident) < 0
+            except ValueError:
+                spacecraft = False  # a designation such as "2000 AB": not a spacecraft
+            if exclude_spacecraft and spacecraft:
+                continue
+            altid.append(ident)
+            altname.append(" ".join(fields[1:]).strip().split("  ")[0])
+        return altid, altname
 
     # Horizons date time internal variables
-    from astroquery.jplhorizons import Horizons
+    Horizons = _horizons_class()
 
     tstart = datetime.date.fromisoformat(ephemerides_start_date)
     tstep = datetime.timedelta(days=1)
     tend = tstart + tstep
     ephemerides_end_date = tend.isoformat()
     ephemerides_step = "1d"
+    epochs = {"start": ephemerides_start_date, "stop": ephemerides_end_date, "step": ephemerides_step}
 
+    # Construction errors (such as a misspelled keyword) and network or parse failures propagate. Only Horizons' own
+    # answers "unknown target" and "ambiguous target name" are handled here.
+    jpl = Horizons(id=id, location="@sun", epochs=epochs, **kwargs)
     try:
-        jpl = Horizons(
-            id=id,
-            location="@sun",
-            epochs={"start": ephemerides_start_date, "stop": ephemerides_end_date, "step": ephemerides_step},
-            **kwargs,
-        )
         _ = _horizons_request(jpl.vectors if vectors_only else jpl.ephemerides)
-        altid = [id]
+        altid = [str(id)]
         altname = [jpl.table["targetname"][0]]
-    except Exception as e:
-        if _is_transient_horizons_error(e):
-            raise
-        altid, altname = get_altid(str(e))
-        if altid is not None and len(altid) > 0:  # Return the first matching id
-            id = altid[0]
-            jpl = Horizons(
-                id=id,
-                location="@sun",
-                epochs={"start": ephemerides_start_date, "stop": ephemerides_end_date, "step": ephemerides_step},
-                **kwargs,
-            )
-            _ = _horizons_request(jpl.vectors if vectors_only else jpl.ephemerides)
-        else:
-            if verbose:
-                warnings.warn(f"Could not find {id} in the JPL/Horizons system", stacklevel=2)
+    except ValueError as e:
+        message = str(e)
+        if message.startswith("Unknown target"):
             return None, None, None
-    if verbose:
-        print(f"Found matching body: {altname[0]} ({altid[0]})")
-        if len(altid) > 1:
-            print("    Alternate matching bodies:")
-            for i, v in enumerate(altid):
-                if i > 0:
-                    print(f"    {altname[i]} ({v})")
+        if not message.startswith("Ambiguous target name"):
+            raise
+        altid, altname = get_altid(message, exclude_spacecraft=exclude_spacecraft)
+        if not altid:
+            return None, None, None
+        exact = [k for k, n in enumerate(altname) if n.strip().lower() == str(id).strip().lower()]
+        if len(exact) == 1:
+            # "Titan" also matches Titania: a candidate named exactly as asked is the one meant
+            k = exact[0]
+            altid = [altid[k]] + altid[:k] + altid[k + 1 :]
+            altname = [altname[k]] + altname[:k] + altname[k + 1 :]
+        else:
+            choices = ", ".join(f"{n} ({i})" for i, n in zip(altid, altname, strict=True))
+            warnings.warn(
+                f"{id!r} matches more than one body in JPL/Horizons: {choices}. Using {altname[0]} ({altid[0]}); pass "
+                "ephemeris_id to choose another.",
+                stacklevel=2,
+            )
+        jpl = Horizons(id=altid[0], location="@sun", epochs=epochs, **kwargs)
+        _ = _horizons_request(jpl.vectors if vectors_only else jpl.ephemerides)
+    _log.info(f"Found matching body: {altname[0]} ({altid[0]})", verbose)
 
     return jpl, altid, altname
 
@@ -434,12 +257,17 @@ def get_solar_system_body(
     verbose: bool = True,
     *,
     gravity_model: str = "j2j4",
-    horizons_physical_fallback: bool = False,
+    horizons_physical_fallback: bool | None = None,
     include_moons: bool | None = None,
     **kwargs: Any,
 ) -> dict | None:
     """
     Return one Solar System body's initial state and physical properties.
+
+    At the default epoch (MBCL), a body in Swiftest's catalogue, relative to a central body in the catalogue, gets its
+    state from the catalogue without querying JPL Horizons. Any other epoch or body is queried from Horizons, for its
+    state only. The physical properties come only from the catalogue: a body outside it has none, and is added as a test
+    particle unless they are set.
 
     Parameters
     ----------
@@ -459,8 +287,8 @@ def get_solar_system_body(
         Indicates whether to print messages about the query or not. Default is True
     gravity_model : {"j2j4", "shtools"}, default "j2j4"
         Representation for the catalog's zonal gravity coefficients.
-    horizons_physical_fallback : bool, default False
-        Allow physical properties to be read from Horizons text when the catalog lacks GM.
+    horizons_physical_fallback : bool, optional
+        Retired and ignored, with a warning.
     include_moons : bool or None, default None
         ``True`` selects a cataloged system barycenter, combined GM, and
         effective spin-precession moments where available. ``False`` selects
@@ -469,7 +297,8 @@ def get_solar_system_body(
         the system barycenter and combined GM with the primary's figure, and
         an explicit ``ephemeris_id`` selects that target.
     **kwargs: Any
-        Additional keyword arguments to pass to the query method (see https://astroquery.readthedocs.io/en/latest/jplhorizons/jplhorizons.html)
+        Additional keyword arguments to pass to the query method (see https://astroquery.readthedocs.io/en/latest/jplhorizons/jplhorizons.html).
+        Any keyword other than ``id_type`` makes the state come from Horizons even where the catalogue has it.
 
     Returns
     -------
@@ -510,6 +339,7 @@ def get_solar_system_body(
     """
     if gravity_model not in {"j2j4", "shtools"}:
         raise ValueError("gravity_model must be 'j2j4' or 'shtools'")
+    _retired_fallback(horizons_physical_fallback)
 
     def lookup(identifier, id_type=None):
         if id_type == "smallbody" and str(identifier).isdigit():
@@ -541,24 +371,38 @@ def get_solar_system_body(
     else:
         target = resolve(identifier, include_moons is not False, id_type=id_type)
     epoch = ephemerides_start_date or constants.MINTON_BCL
+    horizons_kwargs = {key: value for key, value in kwargs.items() if key != "id_type"}
+
+    def catalogue_heliocentric(body):
+        """The catalogue's heliocentric state of a body, or None to ask Horizons."""
+        if body is None or horizons_kwargs:
+            return None
+        state, sun = get_catalogue_state(body.id, epoch), get_catalogue_state("10", epoch)
+        if state is None or sun is None:
+            return None
+        return state.rb - sun.rb, state.vb - sun.vb
 
     entry = lookup(target, id_type)
     if include_moons is False and entry is not None and entry.gm_is_system and entry.primary_id is None:
         raise ValueError(f"The catalog has only a system GM and ephemeris for {entry.name}; its body center is unavailable.")
     rh = np.zeros(3)
     vh = np.zeros(3)
-    jpl = None
-    matched_ids = None
-    if entry is None or entry.id != "10":
+    catalogued = catalogue_heliocentric(entry) if entry is None or entry.id != "10" else None
+    if catalogued is not None:
+        rh, vh = catalogued
+        if name is None:
+            name = entry.name
+        _log.info(f"Found {entry.name} ({entry.id}) in the catalogue", verbose)
+    elif entry is None or entry.id != "10":
         jpl, matched_ids, matched_names = horizons_query(target, epoch, verbose=verbose, vectors_only=True, **kwargs)
         if jpl is None or not matched_ids or not matched_names:
             return None
         entry = entry or lookup(matched_ids[0], id_type)
         if name is None:
             name = entry.name if entry is not None else matched_names[0]
-        vectors = _horizons_request(jpl.vectors)
-        rh = np.array([vectors[k][0] for k in ("x", "y", "z")], dtype=float) * swiftest.AU2M
-        vh = np.array([vectors[k][0] for k in ("vx", "vy", "vz")], dtype=float) * swiftest.AU2M / swiftest.JD2S
+        vectors = _horizons_vectors(jpl)
+        rh = np.array([vectors[k][0] for k in ("x", "y", "z")], dtype=float) * constants.AU2M
+        vh = np.array([vectors[k][0] for k in ("vx", "vy", "vz")], dtype=float) * constants.AU2M / constants.JD2S
     elif name is None:
         name = "Sun"
 
@@ -569,30 +413,28 @@ def get_solar_system_body(
     central = get_physical_properties(central_target)
     central_gm = central.gm if central is not None else None
     if not _is_sun_identifier(central_target):
-        central_kwargs = {key: value for key, value in kwargs.items() if key != "id_type"}
-        central_jpl, central_ids, _ = horizons_query(central_target, epoch, verbose=verbose, vectors_only=True, **central_kwargs)
-        if central_jpl is None or not central_ids:
-            return None
-        vectors = _horizons_request(central_jpl.vectors)
-        rh -= np.array([vectors[k][0] for k in ("x", "y", "z")], dtype=float) * swiftest.AU2M
-        vh -= np.array([vectors[k][0] for k in ("vx", "vy", "vz")], dtype=float) * swiftest.AU2M / swiftest.JD2S
-        if central_gm is None and horizons_physical_fallback:
-            central_gm = _read_horizons_physical(central_ids, central_jpl, epoch, verbose, **kwargs)["Gmass"]
+        central_catalogued = catalogue_heliocentric(central)
+        if central_catalogued is not None:
+            central_rh, central_vh = central_catalogued
+        else:
+            central_jpl, central_ids, _ = horizons_query(
+                central_target, epoch, verbose=verbose, vectors_only=True, **horizons_kwargs
+            )
+            if central_jpl is None or not central_ids:
+                return None
+            vectors = _horizons_vectors(central_jpl)
+            central_rh = np.array([vectors[k][0] for k in ("x", "y", "z")], dtype=float) * constants.AU2M
+            central_vh = np.array([vectors[k][0] for k in ("vx", "vy", "vz")], dtype=float) * constants.AU2M / constants.JD2S
+        rh = rh - central_rh
+        vh = vh - central_vh
 
     gm = entry.gm if entry is not None else None
     radius = entry.mean_radius if entry is not None else None
     spin = entry.rotation_vector(epoch) if entry is not None else np.zeros(3)
-    if gm is None and horizons_physical_fallback and jpl is not None and matched_ids is not None:
-        headers = _read_horizons_physical(matched_ids, jpl, epoch, verbose, **kwargs)
-        gm = headers["Gmass"]
-        if radius is None:
-            radius = headers["radius"]
-        if not np.any(spin):
-            spin = headers["rot"]
     if gm is None:
         warnings.warn(
-            f"No physical GM is available for {name}. Swiftest will add it as a test particle. "
-            "Set its mass explicitly or enable horizons_physical_fallback.",
+            f"Swiftest's catalogue has no mass for {name}, so it is added as a test particle. To make it a massive body, "
+            "set its mass (and radius) yourself, for instance with modify_body.",
             stacklevel=2,
         )
 
@@ -620,12 +462,14 @@ def get_solar_system_body(
         "rh": rh,
         "vh": vh,
         "Gmass": gm,
-        "mass": gm / swiftest.GC if gm is not None else None,
+        "mass": gm / constants.GC if gm is not None else None,
         "radius": radius,
         "rhill": hill,
         "Ip": ip,
         "rot": spin,
         "j2rp2": j2,
         "j4rp4": j4,
+        # The Sun shines: radiation forces (such as the Yarkovsky-Schach torque on a planet's ring) take it as a source
+        "luminosity": constants.L_SUN if entry is not None and entry.id == "10" else None,
         **({"c_lm": clm} if clm is not None else {}),
     }

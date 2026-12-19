@@ -121,9 +121,9 @@ def runs(tmp_path_factory) -> tuple[Path, Path, float]:
     simdir, gu = _disk(base / "on")
     off = base / "off"
     shutil.copytree(simdir, off)
-    _patch(off / "param.in", {"LIPAD_SELF_GRAVITY": "F"})
+    _patch(off / "param.yaml", {"LIPAD_SELF_GRAVITY": "F"})
     for d in (simdir, off):
-        res = _run(d, "param.in")
+        res = _run(d, "param.yaml")
         assert res.returncode == 0, res.stdout + res.stderr
     return simdir, off, gu
 
@@ -156,9 +156,9 @@ def eccentric(tmp_path_factory) -> tuple[Path, Path]:
     on, _ = _disk(base / "on", ecc=0.1, nblock=50)
     off = base / "off"
     shutil.copytree(on, off)
-    _patch(off / "param.in", {"LIPAD_SELF_GRAVITY": "F"})
+    _patch(off / "param.yaml", {"LIPAD_SELF_GRAVITY": "F"})
     for d in (on, off):
-        res = _run(d, "param.in")
+        res = _run(d, "param.yaml")
         assert res.returncode == 0, res.stdout + res.stderr
     return on, off
 
@@ -190,12 +190,12 @@ def test_threads_reproduce_the_run(eccentric, tmp_path):
     one = tmp_path / "one"
     shutil.copytree(on, one)
     shutil.rmtree(one / "data.swiftest")
-    res = _run(one, "param.in", threads=1)
+    res = _run(one, "param.yaml", threads=1)
     assert res.returncode == 0, res.stdout + res.stderr
     four = tmp_path / "four"
     shutil.copytree(one, four)
     shutil.rmtree(four / "data.swiftest")
-    res = _run(four, "param.in", threads=4)
+    res = _run(four, "param.yaml", threads=4)
     assert res.returncode == 0, res.stdout + res.stderr
     _, _, v1 = _final_state(one / "data.swiftest")
     _, _, v4 = _final_state(four / "data.swiftest")

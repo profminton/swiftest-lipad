@@ -1922,6 +1922,8 @@ contains
       if (allocated(self%gen_rv)) deallocate(self%gen_rv)
       if (allocated(self%dust_reservoir)) deallocate(self%dust_reservoir)
       if (allocated(self%gen_cancel)) deallocate(self%gen_cancel)
+      if (allocated(self%restart_keys)) deallocate(self%restart_keys)
+      if (allocated(self%restart_values)) deallocate(self%restart_values)
       self%istat_step = 0
       self%lfield_current = .false.
 
@@ -1929,13 +1931,38 @@ contains
    end subroutine lipad_addon_dealloc
 
 
+   logical function lipad_restart_key(name)
+      !! Save only evolving state. User settings still come from the input file on restart.
+      character(*), intent(in) :: name
+      select case (name)
+      case ("LIPAD_RNG_KEY", "LIPAD_GEN_NEXT", "LIPAD_GEN_MASS", "LIPAD_MIGRATION_TNEXT", "LIPAD_DUST_SEEDED")
+         lipad_restart_key = .true.
+      case default
+         lipad_restart_key = index(name, "LIPAD_DUST_RESERVOIR_") == 1 .or. index(name, "LIPAD_GEN_CANCEL_") == 1
+      end select
+   end function lipad_restart_key
+
+   module subroutine lipad_addon_prepare_snapshot(self, nbody_system, param)
+      !! Capture state at the frame time, since a dump can contain several statistical blocks.
+      class(lipad_addon), target, intent(inout) :: self
+      class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+      class(swiftest_parameters), intent(inout) :: param
+      logical, allocatable :: keep(:)
+      integer :: i
+
+      if (.not. allocated(param%ext_param_name)) return
+      keep = [(lipad_restart_key(param%ext_param_name(i)), i=1,size(param%ext_param_name))]
+      self%restart_keys = pack(param%ext_param_name, keep)
+      self%restart_values = pack(param%ext_param_value, keep)
+   end subroutine lipad_addon_prepare_snapshot
+
    module subroutine lipad_addon_setup(self, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Reads the LIPAD parameters (the LIPAD_* keys of the parameter file) and fills in their defaults. Called as soon as
       !! the system is built (the add-on setup hook, from swiftest_util_setup_construct_system), because the extra per-body state that LIPAD saves depends on them
       !! and must be known before any body is set up or read in. A new run takes the key of the random number generator
-      !! from SEED here, and keeps it with the LIPAD_* keys so that it is written to restart files.
+      !! from SEED here, and keeps it with the LIPAD_* keys for the frame snapshot.
       implicit none
       ! Arguments
       class(lipad_addon),           target, intent(inout) :: self
@@ -1946,6 +1973,22 @@ contains
          !! Current run configuration parameters (holds the LIPAD_* keys of the parameter file)
       ! Internals
       character(STRMAX) :: keyval
+      character(STRMAX), allocatable :: keys(:), vals(:)
+      integer :: i
+      logical, allocatable :: keep(:)
+
+      if (param%lrestart) then
+         call lipad_io_read_state(param, keys, vals)
+         if (allocated(keys)) then
+            if (.not. allocated(param%ext_param_name)) allocate(param%ext_param_name(0), param%ext_param_value(0))
+            keep = [(.not. lipad_restart_key(param%ext_param_name(i)), i=1,size(param%ext_param_name))]
+            param%ext_param_name = pack(param%ext_param_name, keep)
+            param%ext_param_value = pack(param%ext_param_value, keep)
+            keep = [(lipad_restart_key(keys(i)), i=1,size(keys))]
+            param%ext_param_name = [param%ext_param_name, pack(keys, keep)]
+            param%ext_param_value = [param%ext_param_value, pack(vals, keep)]
+         end if
+      end if
 
       ! The LIPAD parameters decide which ledger entries exist, and which extra state columns the bodies have
       call self%lipad_param%read_param(param)

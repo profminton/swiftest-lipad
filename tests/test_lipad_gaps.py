@@ -111,8 +111,8 @@ def _track(out: Path, body_id: int, col: str) -> np.ndarray:
 
 def _variant(src: Path, dst: Path, updates: dict[str, str]) -> Path:
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("data.swiftest"))
-    _patch(dst / "param.in", updates)
-    run = _run(dst, "param.in")
+    _patch(dst / "param.yaml", updates)
+    run = _run(dst, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     return dst / "data.swiftest"
 
@@ -135,7 +135,7 @@ def test_no_drag_in_a_gap(tmp_path):
     """A grain inside the gap feels no gas drag: it moves exactly as with drag off, while without gaps drag acts on it."""
     simdir = _jupiter(tmp_path / "gap", tstop=10.0, grain_a=6.0)
     assert _gap(M_JUP, A_JUP)[1] < 6.0 < _gap(M_JUP, A_JUP)[2]
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     out = simdir / "data.swiftest"
     nodrag = _variant(simdir, tmp_path / "nodrag", {"LIPAD_GAS_DRAG": "F"})
@@ -157,15 +157,15 @@ def test_repulsive_outer_edge(tmp_path):
     """
     a0 = 7.0
     simdir = _jupiter(tmp_path / "rep", tstop=10.0, grain_a=a0)
-    _patch(simdir / "param.in", {"LIPAD_GAPS_REPULSIVE": "T"})
-    run = _run(simdir, "param.in")
+    _patch(simdir / "param.yaml", {"LIPAD_GAPS_REPULSIVE": "T"})
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     rep = simdir / "data.swiftest"
     norep = _variant(simdir, tmp_path / "norep", {"LIPAD_GAPS_REPULSIVE": "F"})
     nodrag = _variant(simdir, tmp_path / "nodrag", {"LIPAD_GAS_DRAG": "F"})
 
     alone = _jupiter(tmp_path / "alone", tstop=10.0, grain_a=a0, embryo=False)
-    run = _run(alone, "param.in")
+    run = _run(alone, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     def semimajor_axis(out, body_id=2):
@@ -186,10 +186,10 @@ def test_repulsive_outer_edge(tmp_path):
     # Gaps are found anew at the start of each statistical step, so a restart continues the run bit for bit
     split = tmp_path / "split"
     shutil.copytree(simdir, split, ignore=shutil.ignore_patterns("data.swiftest"))
-    _patch(split / "param.in", {"TSTOP": "5.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "10.0"})
-    run = _run(split, "param.restart.in")
+    _patch(split / "param.yaml", {"TSTOP": "5.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "10.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     for name in ("pl_states.arrows", "ledger.arrows"):
         assert _read(split / "data.swiftest" / name).equals(_read(rep / name))
@@ -216,8 +216,8 @@ def test_type1_in_a_gap(tmp_path):
     """
     tstop = 60.0
     simdir = _jupiter(tmp_path / "edamp", tstop=tstop, e=0.05, inc=1.0)
-    _patch(simdir / "param.in", {"LIPAD_TYPE1": "T"})
-    run = _run(simdir, "param.in")
+    _patch(simdir / "param.yaml", {"LIPAD_TYPE1": "T"})
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     out = simdir / "data.swiftest"
     rh, vh = _track(out, 1, "rh"), _track(out, 1, "vh")
@@ -255,7 +255,7 @@ def test_small_embryo_opens_no_gap(tmp_path):
     from test_lipad_type1 import _embryo
 
     simdir, _ = _embryo(tmp_path / "earth")
-    _patch(simdir / "param.in", {"TSTOP": "200.0"})
+    _patch(simdir / "param.yaml", {"TSTOP": "200.0"})
     nogap = _variant(simdir, tmp_path / "nogap", {})
     gap = _variant(simdir, tmp_path / "gap", {"LIPAD_GAPS": "T", "LIPAD_GAPS_ALPHA": repr(VISC)})
     for name in ("pl_states.arrows", "ledger.arrows"):
@@ -273,7 +273,7 @@ def test_small_embryo_opens_no_gap(tmp_path):
 )
 def test_bad_gap_keys_stop_the_run(tmp_path, updates, message):
     simdir = _jupiter(tmp_path / "bad", tstop=1.0)
-    _patch(simdir / "param.in", updates)
-    run = _run(simdir, "param.in")
+    _patch(simdir / "param.yaml", updates)
+    run = _run(simdir, "param.yaml")
     assert run.returncode != 0
     assert message in " ".join((run.stdout + run.stderr).split())

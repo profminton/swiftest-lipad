@@ -99,7 +99,7 @@ def pebble_swarm(tmp_path: Path) -> Path:
     _add_tracers(sim, rng, 300, 1e-9, S_PEB, 1e-3, "P")
     sim.save()
     _patch(
-        sim.simdir / "param.in",
+        sim.simdir / "param.yaml",
         {
             **GAS_KEYS,
             "LIPAD_COLLISIONAL_DAMPING": "F",
@@ -126,7 +126,7 @@ def _mixed_disk(simdir: Path) -> Path:
     _add_tracers(sim, rng, 200, 1e-9, 1e4 * 1e2 / AU_CM, 3e-3, "T")
     sim.save()
     _patch(
-        sim.simdir / "param.in",
+        sim.simdir / "param.yaml",
         {
             **GAS_KEYS,
             "LIPAD_SHORT_TSTOP": "T",
@@ -153,9 +153,9 @@ def test_coupled_pebbles_exert_no_friction(pebble_swarm, tmp_path):
     """
     coupled = tmp_path / "coupled"
     shutil.copytree(pebble_swarm, coupled)
-    _patch(coupled / "param.in", {"LIPAD_SHORT_TSTOP": "T"})
+    _patch(coupled / "param.yaml", {"LIPAD_SHORT_TSTOP": "T"})
     for simdir in (pebble_swarm, coupled):
-        run = _run(simdir, "param.in")
+        run = _run(simdir, "param.yaml")
         assert run.returncode == 0, run.stdout + run.stderr
     e_free, _ = _ledger(pebble_swarm / "data.swiftest", "dynamical_friction")
     assert e_free[-1] < 0
@@ -183,13 +183,13 @@ def test_mixed_disk_budget_threads_and_restart(mixed_disk, tmp_path):
     split = tmp_path / "split"
     shutil.copytree(mixed_disk, four)
     shutil.copytree(mixed_disk, split)
-    run = _run(mixed_disk, "param.in", threads=1)
+    run = _run(mixed_disk, "param.yaml", threads=1)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "3.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "6.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "3.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "6.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     out = mixed_disk / "data.swiftest"
@@ -223,7 +223,7 @@ def _pebble_strip(simdir: Path) -> Path:
     )
     sim.save()
     _patch(
-        sim.simdir / "param.in",
+        sim.simdir / "param.yaml",
         {
             **GAS_KEYS,
             "LIPAD_SHORT_TSTOP": "T",
@@ -258,17 +258,17 @@ def test_bondi_capture_and_deferred_angular_momentum(pebble_strip, tmp_path):
     four = tmp_path / "four"
     split = tmp_path / "split"
     shutil.copytree(pebble_strip, bondi)
-    _patch(bondi / "param.in", {"LIPAD_BONDI": "T"})
+    _patch(bondi / "param.yaml", {"LIPAD_BONDI": "T"})
     shutil.copytree(bondi, four)
     shutil.copytree(bondi, split)
     for simdir in (pebble_strip, bondi):
-        run = _run(simdir, "param.in", threads=1)
+        run = _run(simdir, "param.yaml", threads=1)
         assert run.returncode == 0, run.stdout + run.stderr
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "1.5"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "3.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "1.5"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "3.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     npl = {}
@@ -318,18 +318,18 @@ def test_small_planetesimals_only_sweep_up(pebble_swarm, tmp_path):
         "LIPAD_SHORT_TSTOP": "T",
         "TSTOP": "6.0",
     }
-    _patch(pebble_swarm / "param.in", keys)
+    _patch(pebble_swarm / "param.yaml", keys)
     # The sub-embryo would accrete pebbles and feel their friction in both runs; only the tracers are compared here
     sweep = tmp_path / "sweep"
     four = tmp_path / "four"
     shutil.copytree(pebble_swarm, sweep)
     # Far above any size the pebbles reach by sweeping up
-    _patch(sweep / "param.in", {"LIPAD_RADIUS_COLLIDE_MIN": "1e-6"})
+    _patch(sweep / "param.yaml", {"LIPAD_RADIUS_COLLIDE_MIN": "1e-6"})
     shutil.copytree(sweep, four)
     for simdir in (pebble_swarm, sweep):
-        run = _run(simdir, "param.in", threads=1)
+        run = _run(simdir, "param.yaml", threads=1)
         assert run.returncode == 0, run.stdout + run.stderr
-    assert _run(four, "param.in", threads=4).returncode == 0
+    assert _run(four, "param.yaml", threads=4).returncode == 0
 
     ref = pebble_swarm / "data.swiftest"
     out = sweep / "data.swiftest"
@@ -366,7 +366,7 @@ def _planetesimals_in_pebbles(simdir: Path) -> Path:
     _add_tracers(sim, rng, 100, 1e-9, 1e5 * 1e2 / AU_CM, 1e-3, "T")
     sim.save()
     _patch(
-        sim.simdir / "param.in",
+        sim.simdir / "param.yaml",
         {
             **GAS_KEYS,
             "LIPAD_RADIUS_FRAG_MIN": "1e-16",
@@ -395,17 +395,17 @@ def test_tracers_capture_pebbles_at_the_bondi_radius(tmp_path):
     four = tmp_path / "four"
     split = tmp_path / "split"
     shutil.copytree(geo, bondi)
-    _patch(bondi / "param.in", {"LIPAD_BONDI": "T", "LIPAD_BONDI_RADIUS_MIN": "1e-9"})
+    _patch(bondi / "param.yaml", {"LIPAD_BONDI": "T", "LIPAD_BONDI_RADIUS_MIN": "1e-9"})
     shutil.copytree(bondi, four)
     shutil.copytree(bondi, split)
     for simdir in (geo, bondi):
-        run = _run(simdir, "param.in", threads=1)
+        run = _run(simdir, "param.yaml", threads=1)
         assert run.returncode == 0, run.stdout + run.stderr
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "1.5"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "3.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "1.5"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "3.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     growth = {}
@@ -445,7 +445,7 @@ def _pebble_layer(simdir: Path, tstop: float = 10.0) -> Path:
     _add_tracers(sim, rng, 50, 1e-9, 10 * S_PEB, 4e-3, "C")
     sim.save()
     _patch(
-        sim.simdir / "param.in",
+        sim.simdir / "param.yaml",
         {
             **GAS_KEYS,
             "LIPAD_RADIUS_FRAG_MIN": "1e-16",
@@ -497,19 +497,19 @@ def test_turbulence_holds_up_the_pebble_layer(tmp_path):
     for name, keys in runs.items():
         dirs[name] = tmp_path / name
         shutil.copytree(lam, dirs[name])
-        _patch(dirs[name] / "param.in", keys)
+        _patch(dirs[name] / "param.yaml", keys)
     four = tmp_path / "four"
     split = tmp_path / "split"
     shutil.copytree(dirs["alpha"], four)
     shutil.copytree(dirs["alpha"], split)
     for simdir in dirs.values():
-        run = _run(simdir, "param.in", threads=1)
+        run = _run(simdir, "param.yaml", threads=1)
         assert run.returncode == 0, run.stdout + run.stderr
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "4.5"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "10.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "4.5"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "10.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     out = {name: simdir / "data.swiftest" for name, simdir in dirs.items()}
@@ -565,20 +565,20 @@ def test_scheduled_tracers_join_the_run(tmp_path):
     rng = np.random.default_rng(13)
     simdir = _pebble_layer(tmp_path / "gen")
     sched = _gen_schedule(simdir, rng)
-    _patch(simdir / "param.in", {"LIPAD_GEN_FILE": "gen.in", "ISTEP_OUT": "30"})
+    _patch(simdir / "param.yaml", {"LIPAD_GEN_FILE": "gen.in", "ISTEP_OUT": "30"})
     four = tmp_path / "four"
     split = tmp_path / "split"
     shutil.copytree(simdir, four)
     shutil.copytree(simdir, split)
-    run = _run(simdir, "param.in", threads=1)
+    run = _run(simdir, "param.yaml", threads=1)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "4.5"})
-    assert _run(split, "param.in").returncode == 0
-    restart = (split / "param.restart.in").read_text()
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "4.5"})
+    assert _run(split, "param.yaml").returncode == 0
+    restart = _last_state(split)
     assert "LIPAD_GEN_NEXT" in restart and "LIPAD_GEN_MASS" in restart
-    _patch(split / "param.restart.in", {"TSTOP": "10.0"})
-    run = _run(split, "param.restart.in")
+    _patch(split / "param.yaml", {"TSTOP": "10.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     out = simdir / "data.swiftest"
@@ -628,7 +628,7 @@ def _dust_disk(simdir: Path) -> Path:
             xv = [a[k] * np.cos(th[k]), a[k] * np.sin(th[k]), 0.0, -v[k] * np.sin(th[k]), v[k] * np.cos(th[k]), 0.0]
             f.write(" ".join(repr(float(x)) for x in [100.0, S_PEB / 100, *xv]) + "\n")
     _patch(
-        simdir / "param.in",
+        simdir / "param.yaml",
         {
             **GAS_KEYS,
             "LIPAD_RADIUS_FRAG_MIN": "1e-16",
@@ -651,17 +651,21 @@ def _dust_disk(simdir: Path) -> Path:
     return simdir
 
 
-def _dust_reservoir(param_file: Path) -> tuple[float, int]:
-    """Total dust in the reservoir and total cancelled entries written to a restart file (only blocks that hold something
-    are written).
-    """
+def _last_state(simdir: Path) -> dict[str, str]:
+    """Read the evolving LIPAD keys saved with the last output frame."""
+    state = _read(simdir / "data.swiftest" / "lipad_state.arrows")
+    last = state.filter(pa.compute.equal(state["time"], state["time"][-1]))
+    return dict(zip(last["key"].to_pylist(), last["value"].to_pylist(), strict=True))
+
+
+def _dust_reservoir(simdir: Path) -> tuple[float, int]:
+    """Total dust and cancelled entries across the nonempty blocks of the final frame."""
     res, can = 0.0, 0
-    for line in param_file.read_text().splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].startswith("LIPAD_DUST_RESERVOIR_"):
-            res += sum(float(x) for x in parts[1].split(","))
-        elif len(parts) == 2 and parts[0].startswith("LIPAD_GEN_CANCEL_"):
-            can += sum(int(x) for x in parts[1].split(","))
+    for key, value in _last_state(simdir).items():
+        if key.startswith("LIPAD_DUST_RESERVOIR_"):
+            res += sum(float(x) for x in value.split(","))
+        elif key.startswith("LIPAD_GEN_CANCEL_"):
+            can += sum(int(x) for x in value.split(","))
     return res, can
 
 
@@ -677,13 +681,13 @@ def test_pebbles_sweep_up_dust_and_split(tmp_path):
     split = tmp_path / "split"
     shutil.copytree(simdir, four)
     shutil.copytree(simdir, split)
-    run = _run(simdir, "param.in", threads=1)
+    run = _run(simdir, "param.yaml", threads=1)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "4.5"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "10.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "4.5"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "10.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     out = simdir / "data.swiftest"
@@ -698,7 +702,7 @@ def test_pebbles_sweep_up_dust_and_split(tmp_path):
     assert ncopy > 0
     assert radius_ps[last].max() > 1.2 * radius_ps[first].max()
 
-    reservoir, cancel = _dust_reservoir(simdir / "param.restart.in")
+    reservoir, cancel = _dust_reservoir(simdir)
     gm_tr = mass[first][0]
     assert cancel == ncopy
     swarm0 = mass[first].sum() + 2000 * gm_tr

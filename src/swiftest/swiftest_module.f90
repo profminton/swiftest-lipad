@@ -59,14 +59,15 @@ module swiftest
          !! Cumulative number of active massive-body rows written to pl_states.arrows
       integer(I8B) :: arrow_tp_offset = 0_I8B
          !! Cumulative number of active test-particle rows written to tp_states.arrows
-      integer(I8B) :: arrow_seed_offset = 0_I8B
-         !! Cumulative number of active seed rows written to seed_states.arrows
       logical      :: larrow_restart_prepared = .false.
          !! Tracks whether trailing frames >= tstart have been truncated before the initial restart dump
       logical      :: larrow_frames_energy = .false.
          !! Whether the conservation values go in frames.arrows rather than conservation.arrows and ledger.arrows. Only
          !! output written before those files existed (format version 2) has them in frames.arrows, and a run restarted
          !! from it keeps writing them there so the stream keeps one schema
+      logical      :: larrow_density = .true.
+         !! Whether frames.arrows, pl_states.arrows and seed_states.arrows carry the bodies' densities. Output written before
+         !! they did lacks them, and a run restarted from it keeps writing without them so each stream keeps one schema
    contains
       procedure :: dump             => swiftest_io_dump_storage
          !! Dumps storage object contents to file
@@ -177,6 +178,7 @@ module swiftest
       real(DP),                     dimension(:),   allocatable :: k2
       real(DP),                     dimension(:),   allocatable :: Q
       real(DP),                     dimension(:),   allocatable :: tlag
+      real(DP),                     dimension(:),   allocatable :: luminosity
    contains
       procedure :: dealloc => swiftest_util_dealloc_body_registry
       procedure :: upsert  => swiftest_util_upsert_body_registry
@@ -348,6 +350,8 @@ module swiftest
          !! Tidal quality factor
       real(DP)                                    :: tlag     = 0.0_DP
          !! Tidal time lag in simulation time units
+      real(DP)                                    :: luminosity = 0.0_DP
+         !! Luminosity (units MU DU**2 / TU**3); a body with a positive luminosity is a light source for the radiation forces
       real(DP), dimension(NDIM)                   :: L0       = 0.0_DP
          !! Initial angular momentum of the central body
       real(DP), dimension(NDIM)                   :: dL       = 0.0_DP
@@ -398,6 +402,8 @@ module swiftest
          !! Constant based on rotation rate for yarkovsky calculations
       real(DP),                dimension(:),   allocatable :: gamma
          !! Thermal inertia for Yarkovsky calculations
+      real(DP),                dimension(:),   allocatable :: luminosity
+         !! Luminosity (units MU DU**2 / TU**3); a body with a positive luminosity is a light source for the radiation forces
       real(DP),                dimension(:,:), allocatable :: rbeg
          !! Position at beginning of step
       real(DP),                dimension(:,:), allocatable :: rend
@@ -618,6 +624,10 @@ module swiftest
          !! Id of each perturber in the child simulation
       real(DP), dimension(:),   allocatable :: Gmass
          !! G*mass of each perturber
+      real(DP), dimension(:),   allocatable :: radius
+         !! Radius of each perturber
+      real(DP), dimension(:),   allocatable :: luminosity
+         !! Luminosity of each perturber (0 for one that does not shine)
       real(DP), dimension(:,:), allocatable :: rbeg, vbeg
          !! Position and velocity of each perturber relative to the host at the start of the child's step
       real(DP), dimension(:,:), allocatable :: rend, vend
@@ -627,8 +637,15 @@ module swiftest
 
    !> An add-on: physics that is not part of the orbital integration, such as a ring, and that can run alongside any
    !> integrator. The system holds a list of them and calls each one's hooks at fixed points of the run: after the system
-   !> is initialized, before and after the orbital step, when the energy and momentum are computed, and when a snapshot
-   !> is taken. Every hook does nothing by default, so an add-on overrides only those it needs.
+   !> is initialized, before and after the orbital step, when the energy and momentum are computed, when a snapshot
+   !> is taken, and when the output is started, written and cut back for a restart. Every hook does nothing by default,
+   !> so an add-on overrides only those it needs.
+   !>
+   !> Output: an add-on writes its own Arrow streams in the run's output directory (output_streams, initialize_output,
+   !> dump_output), and may add integer columns to frames.arrows (frame_columns), for example the count and offset of its
+   !> rows in a stream that holds several rows per frame. Each stream named by output_streams has a frame_id column, by
+   !> which the default prepare_restart_output cuts it back to the frames a restart keeps; an add-on whose streams index
+   !> their rows otherwise overrides it. An add-on reads its state back on a restart in its own setup or initialize hook.
    type :: swiftest_addon
    contains
       procedure :: setup            => swiftest_addon_setup
@@ -645,6 +662,16 @@ module swiftest
          !! Brings the add-on's state on the live system up to date before a snapshot of it is taken
       procedure :: generate_collision => swiftest_addon_generate_collision
          !! Resolves a collision in place of the run's collision model, if the add-on takes it
+      procedure :: output_streams   => swiftest_addon_output_streams
+         !! Names the add-on's output streams that have a frame_id column
+      procedure :: frame_columns    => swiftest_addon_frame_columns
+         !! Names the integer columns the add-on adds to frames.arrows, and their widths
+      procedure :: initialize_output => swiftest_addon_initialize_output
+         !! Starts the add-on's output streams on a new run
+      procedure :: dump_output      => swiftest_addon_dump_output
+         !! Writes the add-on's rows for the buffered frames, and its values of its frames.arrows columns
+      procedure :: prepare_restart_output => swiftest_addon_prepare_restart_output
+         !! Cuts the add-on's output streams back to the frames a restart keeps
       procedure :: dealloc          => swiftest_addon_dealloc
          !! Deallocates all allocatables
    end type swiftest_addon
@@ -746,6 +773,13 @@ module swiftest
          !! Initial orbital energy
       real(DP)                        :: GMtot_orig = 0.0_DP
          !! Initial nbody_system mass
+      integer(I4B), dimension(:), allocatable :: rng_state
+         !! The state of the random number generator when a snapshot was taken (snapshots only), so that a run restarted
+         !! from that frame draws the same numbers
+      logical                         :: lfirstkick_state = .true.
+         !! param%lfirstkick when a snapshot was taken (snapshots only)
+      logical                         :: lfirstenergy_state = .true.
+         !! param%lfirstenergy when a snapshot was taken (snapshots only)
       real(DP)                        :: GMbodies = 0.0_DP
          !! Mass of everything in the nbody_system except the central body's initial mass: massive bodies, ring and seeds
          !! (ringmoons), and the mass the central body has gained since the start (cb%dGM). The central body is usually
@@ -2372,6 +2406,64 @@ module swiftest
             !! Add-on
       end subroutine swiftest_addon_dealloc
 
+      module function swiftest_addon_output_streams(self) result(names)
+         implicit none
+         class(swiftest_addon), intent(in) :: self
+            !! Add-on
+         character(len=STRMAX), dimension(:), allocatable :: names
+            !! File names, in the output directory, of the add-on's streams that have a frame_id column
+      end function swiftest_addon_output_streams
+
+      module subroutine swiftest_addon_frame_columns(self, names, nbits)
+         implicit none
+         class(swiftest_addon),                             intent(in)  :: self
+            !! Add-on
+         character(len=NAMELEN), dimension(:), allocatable, intent(out) :: names
+            !! Names of the integer columns the add-on adds to frames.arrows
+         integer(I4B),           dimension(:), allocatable, intent(out) :: nbits
+            !! Width of each, 32 or 64 bits
+      end subroutine swiftest_addon_frame_columns
+
+      module subroutine swiftest_addon_initialize_output(self, nbody_system, param)
+         implicit none
+         class(swiftest_addon),        target, intent(inout) :: self
+            !! Add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),           intent(inout) :: param
+            !! Current run configuration parameters
+      end subroutine swiftest_addon_initialize_output
+
+      module subroutine swiftest_addon_dump_output(self, system_history, islot, nframes, frame_id0, frame_values, param)
+         implicit none
+         class(swiftest_addon),                  intent(inout) :: self
+            !! Add-on on the live system (or, without one, on the first buffered frame), which keeps any running counts
+         class(swiftest_storage),        target, intent(inout) :: system_history
+            !! The buffered frames: each is a snapshot of the system, holding a copy of the add-on in slot islot
+         integer(I4B),                           intent(in)    :: islot
+            !! The add-on's slot in each snapshot's list of add-ons
+         integer(I4B),                           intent(in)    :: nframes
+            !! Number of buffered frames to write
+         integer(I8B),                           intent(in)    :: frame_id0
+            !! frame_id of the first of them; the others follow in order
+         integer(I8B), dimension(:,:),           intent(out)   :: frame_values
+            !! The add-on's values of its frames.arrows columns, one row per frame and one column per frame_columns entry
+         class(swiftest_parameters),             intent(inout) :: param
+            !! Current run configuration parameters
+      end subroutine swiftest_addon_dump_output
+
+      module subroutine swiftest_addon_prepare_restart_output(self, nbody_system, keep_frames, param)
+         implicit none
+         class(swiftest_addon),        target, intent(inout) :: self
+            !! Add-on on the live system
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         integer(I8B),                         intent(in)    :: keep_frames
+            !! Number of frames the restart keeps: those with frame_id below it
+         class(swiftest_parameters),           intent(inout) :: param
+            !! Current run configuration parameters
+      end subroutine swiftest_addon_prepare_restart_output
+
       module subroutine swiftest_addon_initialize_system(self, system_history, param)
          implicit none
          class(swiftest_nbody_system),         target, intent(inout) :: self
@@ -2549,6 +2641,115 @@ module swiftest
          real(DP), dimension(:, :),   intent(inout) :: acc
             !! Acceleration vector for all bodies
       end subroutine swiftest_yarkovsky_getacch_pl_all
+
+      module subroutine swiftest_radiation_sources(nbody_system, t, lexclude_cb, nsrc, rsrc, lum, radius)
+         !! author: David A. Minton
+         !!
+         !! The light sources of a system at time t: its luminous central body and massive bodies, and the luminous bodies of
+         !! its external perturber simulation
+         implicit none
+         class(swiftest_nbody_system),          intent(in)  :: nbody_system
+            !! Swiftest nbody system object
+         real(DP),                              intent(in)  :: t
+            !! Time
+         logical,                               intent(in)  :: lexclude_cb
+            !! Leave out the central body
+         integer(I4B),                          intent(out) :: nsrc
+            !! Number of light sources
+         real(DP), dimension(:,:), allocatable, intent(out) :: rsrc
+            !! Position of each source relative to the central body
+         real(DP), dimension(:),   allocatable, intent(out) :: lum, radius
+            !! Luminosity and radius of each source
+      end subroutine swiftest_radiation_sources
+
+      module subroutine swiftest_radiation_check_eclipse_sources(nbody_system, param)
+         !! author: David A. Minton
+         !!
+         !! Stops the run if the Yarkovsky-Schach (eclipse) torque has no light source to be eclipsed
+         implicit none
+         class(swiftest_nbody_system), intent(in) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in) :: param
+            !! Current run configuration parameters
+      end subroutine swiftest_radiation_check_eclipse_sources
+
+      pure elemental module function swiftest_radiation_occulted_fraction(alpha_occ, alpha_src, theta) result(frac)
+         !! author: David A. Minton
+         !!
+         !! Fraction of a uniform source disk hidden by an occulting disk, on a flat sky
+         implicit none
+         real(DP), intent(in) :: alpha_occ
+            !! Angular radius of the occulting body (radians)
+         real(DP), intent(in) :: alpha_src
+            !! Angular radius of the source (radians)
+         real(DP), intent(in) :: theta
+            !! Angular separation of their centres (radians)
+         real(DP)             :: frac
+            !! Fraction of the source hidden, between 0 and 1
+      end function swiftest_radiation_occulted_fraction
+
+      pure elemental module function swiftest_radiation_shadow_coefficient(rho, sin_beta, sin_alpha_src) result(c1)
+         !! author: David A. Minton
+         !!
+         !! First Fourier coefficient of the shadow on a circular orbit in the occulter's equatorial plane
+         implicit none
+         real(DP), intent(in) :: rho
+            !! Occulter radius divided by orbital radius
+         real(DP), intent(in) :: sin_beta
+            !! Sine of the source's declination over the orbital plane
+         real(DP), intent(in) :: sin_alpha_src
+            !! Sine of the source's angular radius (0 for a point source)
+         real(DP)             :: c1
+            !! The coefficient; sin(delta/2) / pi for a point source
+      end function swiftest_radiation_shadow_coefficient
+
+      pure elemental module function swiftest_radiation_eclipse_factor(rho, sin_beta, sin_alpha_src) result(f)
+         !! author: David A. Minton
+         !!
+         !! The geometric factor of the Yarkovsky-Schach torque: the shadow coefficient times cos(beta), the projection of
+         !! the source direction onto the orbital plane (sin(theta_0) of Vokrouhlicky et al. 2007)
+         implicit none
+         real(DP), intent(in) :: rho
+            !! Occulter radius divided by orbital radius
+         real(DP), intent(in) :: sin_beta
+            !! Sine of the source's declination over the orbital plane
+         real(DP), intent(in) :: sin_alpha_src
+            !! Sine of the source's angular radius (0 for a point source)
+         real(DP)             :: f
+            !! The factor; sqrt(rho**2 - sin(beta)**2) / pi for a point source
+      end function swiftest_radiation_eclipse_factor
+
+      pure elemental module function swiftest_radiation_shadow_orbit_average(rho, sin_eps) result(avg)
+         !! author: David A. Minton
+         !!
+         !! Average over a circular orbit of the occulter around a point source of sin(delta/2), the shadow half-width seen
+         !! from a circular orbit in the occulter's equatorial plane
+         implicit none
+         real(DP), intent(in) :: rho
+            !! Occulter radius divided by orbital radius
+         real(DP), intent(in) :: sin_eps
+            !! Sine of the occulter's obliquity
+         real(DP)             :: avg
+            !! The average
+      end function swiftest_radiation_shadow_orbit_average
+
+      pure elemental module function swiftest_radiation_seasonal_lag(lag_angle_constants, emissivity, gamma, albedo, period, &
+                                                                    distance) result(zeta)
+         !! author: Kaustub P. Anand and David A. Minton
+         !!
+         !! Thermal lag angle of a body heated with a period, at a distance from a source (Veras et al. 2015, Eqs. 19-20)
+         implicit none
+         real(DP), intent(in) :: lag_angle_constants
+            !! 0.5 (sigma / pi**5)**(1/4) L**(3/4), for the source's luminosity L
+         real(DP), intent(in) :: emissivity, gamma, albedo
+            !! Emissivity, thermal inertia, and Bond albedo of the body
+         real(DP), intent(in) :: period
+            !! Period of the heating cycle
+         real(DP), intent(in) :: distance
+            !! Distance from the source
+         real(DP)             :: zeta
+            !! Lag angle (radians)
+      end function swiftest_radiation_seasonal_lag
 
       module subroutine swiftest_radiation_getacch_pl(self, nbody_system, param)
          implicit none
@@ -3408,7 +3609,8 @@ module swiftest
             !! Body registry object
       end subroutine swiftest_util_dealloc_body_registry
 
-      module subroutine swiftest_util_upsert_body_registry(self, id, info, albedo, emissivity, rot_k, gamma, k2, Q, tlag)
+      module subroutine swiftest_util_upsert_body_registry(self, id, info, albedo, emissivity, rot_k, gamma, k2, Q, tlag, &
+                                                           luminosity)
          implicit none
          class(swiftest_body_registry), intent(inout) :: self
             !! Body registry object
@@ -3430,6 +3632,8 @@ module swiftest
             !! Tidal quality factor of the body (left unchanged if absent)
          real(DP), optional,            intent(in)    :: tlag
             !! Tidal time lag of the body in simulation time units (left unchanged if absent)
+         real(DP), optional,            intent(in)    :: luminosity
+            !! Luminosity of the body
       end subroutine swiftest_util_upsert_body_registry
 
       module subroutine swiftest_util_record_cb_system(self, param)
