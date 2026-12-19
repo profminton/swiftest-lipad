@@ -21,6 +21,7 @@ pa = pytest.importorskip("pyarrow")
 pa_ipc = pytest.importorskip("pyarrow.ipc")
 
 import swiftest  # noqa: E402
+import swiftest.io as sw_io  # noqa: E402
 
 GMTINY = 1e-9 * 4 * np.pi**2  # G * 1e-9 solar masses, in AU^3 / y^2
 NTRACER = 6
@@ -37,7 +38,16 @@ def _write(path: Path, table) -> None:
 
 
 def _patch(param: Path, updates: dict[str, str]) -> None:
-    """Replace or add keys of a parameter file; an empty value removes the key."""
+    """Replace or add keys of a parameter file, param.yaml or a classic one; an empty value removes the key."""
+    if param.suffix == ".yaml":
+        values = sw_io.read_yaml_param(param, {}, verbose=False)
+        for key, val in updates.items():
+            if val == "":
+                values.pop(key.upper(), None)
+            else:
+                values[key.upper()] = val
+        sw_io.write_yaml_param(values, param)
+        return
     keep = [ln for ln in param.read_text().splitlines() if not (ln.split()[:1] and ln.split()[0].upper() in updates)]
     keep += [f"{key:<32} {val}" for key, val in updates.items() if val != ""]
     param.write_text("\n".join(keep) + "\n")
@@ -109,7 +119,7 @@ def lipad_sim(tmp_path: Path) -> tuple[Path, dict[str, float]]:
         states.append_column("mass_ps", pa.array(mass_ps)).append_column("radius_ps", pa.array(radius_ps)),
     )
     _patch(
-        simdir / "param.in",
+        simdir / "param.yaml",
         {"LIPAD_RADIUS_PS_INIT": "3e-10", "LIPAD_GMEMBRYO": "4e-7", "LIPAD_NSTAT_RATIO": "4", "LIPAD_FRAGMENTATION": "F"},
     )
     return simdir, given
@@ -118,7 +128,7 @@ def lipad_sim(tmp_path: Path) -> tuple[Path, dict[str, float]]:
 def test_planetesimal_sizes_and_keys(lipad_sim):
     """Sizes from the initial conditions are kept, missing ones use LIPAD_RADIUS_PS_INIT, and restarts keep the keys."""
     simdir, given = lipad_sim
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     out = simdir / "data.swiftest"
@@ -147,7 +157,7 @@ def test_planetesimal_sizes_and_keys(lipad_sim):
         if name in ("E1", "E2"):
             assert rows[name][0] == gmass[pid]
 
-    restart = (simdir / "param.restart.in").read_text().split()
+    restart = (simdir / "data.swiftest" / "param.resolved.in").read_text().split()
     for key in ("LIPAD_RADIUS_PS_INIT", "LIPAD_GMEMBRYO", "LIPAD_NSTAT_RATIO", "LIPAD_FRAGMENTATION"):
         assert key in restart
 
@@ -157,11 +167,11 @@ def test_restart_is_bitwise(lipad_sim, tmp_path):
     full, _ = lipad_sim
     part = tmp_path / "part"
     shutil.copytree(full, part)
-    assert _run(full, "param.in").returncode == 0
-    _patch(part / "param.in", {"TSTOP": "1.0"})
-    assert _run(part, "param.in").returncode == 0
-    _patch(part / "param.restart.in", {"TSTOP": "2.0"})
-    run = _run(part, "param.restart.in")
+    assert _run(full, "param.yaml").returncode == 0
+    _patch(part / "param.yaml", {"TSTOP": "1.0"})
+    assert _run(part, "param.yaml").returncode == 0
+    _patch(part / "param.yaml", {"TSTOP": "2.0", "RESTART": "T"})
+    run = _run(part, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     assert _read(part / "data.swiftest" / "pl_states.arrows").equals(_read(full / "data.swiftest" / "pl_states.arrows"))
@@ -181,7 +191,7 @@ def test_restart_is_bitwise(lipad_sim, tmp_path):
 def test_bad_keys_stop_the_run(lipad_sim, updates, message):
     """A misspelled key or an invalid value stops the run instead of being silently ignored."""
     simdir, _ = lipad_sim
-    _patch(simdir / "param.in", updates)
-    run = _run(simdir, "param.in")
+    _patch(simdir / "param.yaml", updates)
+    run = _run(simdir, "param.yaml")
     assert run.returncode != 0
     assert message in " ".join((run.stdout + run.stderr).split())

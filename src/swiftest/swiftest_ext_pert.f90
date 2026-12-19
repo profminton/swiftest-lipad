@@ -26,6 +26,7 @@ submodule(swiftest) s_swiftest_ext_pert
    !! the orbiting bodies are torqued in swiftest_spin_step_system, and RMVS test particles in close encounters take the
    !! tidal acceleration about the planet they encounter (rmvs_kick_getacch_tp).
    use shgrav
+   use swiftest_arrow_store, only: swiftest_arrow_last_frame_time
    implicit none
 
    character(*), parameter :: EXT_PERT_RESTART_FILE = "ext_pert.restart.bin"
@@ -663,10 +664,13 @@ contains
             ext_pert%npert = npl
             if (allocated(ext_pert%id)) deallocate(ext_pert%id, ext_pert%Gmass, ext_pert%rbeg, ext_pert%vbeg, &
                                                    ext_pert%rend, ext_pert%vend)
+            if (allocated(ext_pert%radius)) deallocate(ext_pert%radius, ext_pert%luminosity)
             allocate(ext_pert%id(npl), ext_pert%Gmass(npl), ext_pert%rbeg(NDIM, npl), ext_pert%vbeg(NDIM, npl), &
-                     ext_pert%rend(NDIM, npl), ext_pert%vend(NDIM, npl))
+                     ext_pert%rend(NDIM, npl), ext_pert%vend(NDIM, npl), ext_pert%radius(npl), ext_pert%luminosity(npl))
             ext_pert%id(1) = cb%id
             ext_pert%Gmass(1) = cb%Gmass
+            ext_pert%radius(1) = cb%radius
+            ext_pert%luminosity(1) = cb%luminosity
             ext_pert%rbeg(:, 1) = -rhost(:)
             ext_pert%vbeg(:, 1) = -vhost(:)
             k = 1
@@ -675,6 +679,9 @@ contains
                k = k + 1
                ext_pert%id(k) = pl%id(i)
                ext_pert%Gmass(k) = pl%Gmass(i)
+               ext_pert%radius(k) = pl%radius(i)
+               ext_pert%luminosity(k) = 0.0_DP
+               if (allocated(pl%luminosity)) ext_pert%luminosity(k) = pl%luminosity(i)
                ext_pert%rbeg(:, k) = pl%rh(:, i) - rhost(:)
                ext_pert%vbeg(:, k) = pl%vh(:, i) - vhost(:)
             end do
@@ -689,6 +696,7 @@ contains
                   ext_pert%vend(:, k) = pl%vh(:, i) - vhost(:)
                else
                   ext_pert%Gmass(k) = 0.0_DP
+                  ext_pert%luminosity(k) = 0.0_DP
                   ext_pert%rend(:, k) = ext_pert%rbeg(:, k)
                   ext_pert%vend(:, k) = ext_pert%vbeg(:, k)
                end if
@@ -747,8 +755,10 @@ contains
          !! Run configuration parameters of the system it perturbs
       ! Internals
       character(len=:), allocatable :: integrator, param_file_name, display_style
-      real(DP) :: dtc, tol, GMsys
+      real(DP) :: dtc, tol, GMsys, tlast
+      logical :: lfound
       integer(I4B) :: i, ihost, unit
+      logical :: lyaml
 
       unit = param%display_unit
       child%dir = trim(adjustl(param%ext_pert_dir))
@@ -756,8 +766,11 @@ contains
 
       call ext_pert_chdir(child%dir, unit)
       integrator = trim(adjustl(param%ext_pert_integrator))
-      if (param%lrestart) then
-         param_file_name = PARAM_RESTART_FILE
+      ! The child's parameter file is param.yaml, or the classic param.in of a child written by an older version. A
+      ! restarted run restarts the child from its last frame, which its last dump wrote along with this run's
+      inquire(file="param.yaml", exist=lyaml)
+      if (lyaml) then
+         param_file_name = "param.yaml"
       else
          param_file_name = "param.in"
       end if
@@ -765,6 +778,7 @@ contains
       call swiftest_io_get_args(integrator, param_file_name, display_style, from_cli=.false.)
       call child%param%set_integrator(integrator)
       child%param%display_style = display_style
+      child%param%lforce_restart = param%lrestart
       call child%param%read_in(param_file_name)
 
       associate(cp => child%param)
@@ -842,6 +856,13 @@ contains
       nbody_system%ext_pert%nsub = param%ext_pert_nsub
 
       if (param%lrestart) then
+         ! The perturbers' states are kept for the last dump only
+         call swiftest_arrow_last_frame_time(param%outfile, tlast, lfound)
+         if (lfound .and. abs(tlast - param%tstart) > 1e-6_DP * param%dt) then
+            write(unit, *) "External perturbers: a run with external perturbers restarts only from its last frame, at ", &
+                           tlast
+            call base_util_exit(FAILURE, unit)
+         end if
          call ext_pert_read_restart(nbody_system%ext_pert, param, child)
       else
          if (abs(child%nbody_system%t - nbody_system%t) > 1e-6_DP * param%dt) then
@@ -951,7 +972,7 @@ contains
       type(swiftest_ext_pert_child), intent(inout) :: child
          !! External perturber simulation
       ! Internals
-      integer(I4B) :: iu, ierr, n
+      integer(I4B) :: iu, ierr, n, i, k
       character(len=STRMAX) :: errmsg
 
       open(newunit=iu, file=EXT_PERT_RESTART_FILE, status="old", access="stream", form="unformatted", iostat=ierr, &
@@ -967,6 +988,23 @@ contains
       if (n > 0) read(iu) ext_pert%id(:), ext_pert%Gmass(:), ext_pert%rbeg(:,:), ext_pert%vbeg(:,:), ext_pert%rend(:,:), &
                           ext_pert%vend(:,:)
       close(iu)
+
+      ! Radii and luminosities are not in the restart file: they are the perturbers' own, read with the child's state
+      allocate(ext_pert%radius(n), ext_pert%luminosity(n))
+      ext_pert%radius(:) = 0.0_DP
+      ext_pert%luminosity(:) = 0.0_DP
+      associate(sys => child%nbody_system)
+         do k = 1, n
+            i = ext_pert_find(sys, ext_pert%id(k))
+            if (i == 0) then
+               ext_pert%radius(k) = sys%cb%radius
+               ext_pert%luminosity(k) = sys%cb%luminosity
+            else if (i > 0) then
+               ext_pert%radius(k) = sys%pl%radius(i)
+               if (allocated(sys%pl%luminosity)) ext_pert%luminosity(k) = sys%pl%luminosity(i)
+            end if
+         end do
+      end associate
 
       if (abs(child%nbody_system%t - (ext_pert%tbeg + ext_pert%dt)) > 1e-6_DP * param%dt) then
          write(param%display_unit, *) "External perturbers: the external perturber simulation restarts at ", &

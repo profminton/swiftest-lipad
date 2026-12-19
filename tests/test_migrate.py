@@ -85,11 +85,28 @@ def _convert_run_to_legacy_nc_fixture(sim: swiftest.Simulation, *, has_ring: boo
 
     sim.close()
 
+    # The NetCDF4 era also left a param.restart.in to continue from the last dump: the solver's echo of the run, set to
+    # restart from the output at TSTOP
+    resolved = simdir / "data.swiftest" / "param.resolved.in"
+    if resolved.is_file():
+        param = sw_io.read_swiftest_param(resolved, {}, verbose=False)
+        patch = {"RESTART": "YES", "TSTART": repr(float(param["TSTOP"])), "NC_IN": "data.swiftest", "OUT_STAT": "APPEND"}
+        lines = []
+        for line in resolved.read_text(encoding="utf-8").splitlines():
+            key = line.split()[0].upper() if line.strip() and not line.lstrip().startswith("!") else None
+            lines.append(f"{key:<32} {patch.pop(key)}" if key in patch else line)
+        lines += [f"{key:<32} {val}" for key, val in patch.items()]
+        (simdir / "param.restart.in").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
     for dname in ("data.swiftest", "init_cond.swiftest"):
         dpath = simdir / dname
         if dpath.exists():
             shutil.rmtree(dpath)
 
+    # The NetCDF4 era wrote only classic parameter files
+    if (simdir / "param.yaml").is_file():
+        sw_io.write_labeled_param(sw_io.read_yaml_param(simdir / "param.yaml", {}, verbose=False), simdir / "param.in")
+        (simdir / "param.yaml").unlink()
     for pfile in simdir.glob("param*.in"):
         _rewrite_param_to_legacy_nc(pfile, ring=has_ring)
 
@@ -283,6 +300,9 @@ def test_migrate_symba_gr_and_fortran_restart(tmp_path: Path):
     restart_txt = (part_dir / "param.restart.in").read_text(encoding="utf-8")
     assert "ARROW" in restart_txt
     assert "data.swiftest" in restart_txt
+    # The rewritten parameter files keep their originals beside them
+    restart_bak = (part_dir / "param.restart.in.bak").read_text(encoding="utf-8")
+    assert "NETCDF" in restart_bak
     sim_part.close()
 
     # Continue the migrated simulation to t=4.0 via Fortran RESTART = T
@@ -412,6 +432,18 @@ def test_migrate_ringmoons_and_float32_precision(tmp_path: Path):
         j4rp4=-1.5e-5,
         verbose=False,
     )
+    # A luminous body of negligible mass where Mars sees the Sun, 25 degrees over its equator, lights the ring
+    d = 1.5237 * swiftest.constants.AU2M / sim.DU2M
+    eps = np.deg2rad(25.0)
+    sim.add_body(
+        name="Lamp",
+        mass=1e-20,
+        radius=swiftest.constants.RSun / sim.DU2M,
+        rh=[d * np.cos(eps), 0.0, d * np.sin(eps)],
+        vh=[0.0, np.sqrt(sim.GU / d), 0.0],
+        luminosity=swiftest.constants.L_SUN * sim.TU2S**3 / (sim.MU2KG * sim.DU2M**2),
+        verbose=False,
+    )
     r_p = 0.25 * sim.M2DU
     rho_p = 1500.0 * sim.KG2MU / sim.M2DU**3
     m_p = 4.0 / 3.0 * np.pi * r_p**3 * rho_p
@@ -430,8 +462,6 @@ def test_migrate_ringmoons_and_float32_precision(tmp_path: Path):
         emissivity=0.9,
         gamma=thermal_inertia_scaled,
         rot_k=0.25,
-        a_pl=67248.67,
-        obliquity=25.0,
         verbose=False,
     )
     sim.run(verbose=False)

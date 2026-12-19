@@ -43,19 +43,6 @@ class TestSwiftestIO(unittest.TestCase):
         # Clean up temporary directory
         self.tmpdir.cleanup()
 
-    def test_jpl_parser(self):
-        """The opt-in Horizons parser still recognizes major-body and satellite metadata."""
-        cases = {
-            "Mars": (6.416908921385015e23, 3389920.0),
-            "Titan": (1.3451807680206165e23, 2575500.0),
-        }
-        for name, (mass, radius) in cases.items():
-            with self.subTest(name=name):
-                props = swiftest.init_cond._read_horizons_physical(name)
-                self.assertTrue(np.isclose(props["mass"], mass))
-                self.assertTrue(np.isclose(props["radius"], radius))
-                self.assertTrue(np.all(np.isfinite(props["rot"])))
-
     @pytest.mark.live_horizons
     def test_live_horizons_query(self):
         """
@@ -106,7 +93,7 @@ class TestSwiftestIO(unittest.TestCase):
         # Files that are expected to be generated:
         simdir_path = Path(self.simdir)
         expected_ic = simdir_path / "init_cond.swiftest"
-        file_list = [simdir_path, simdir_path / "param.in", expected_ic]
+        file_list = [simdir_path, simdir_path / "param.yaml", expected_ic]
 
         sim = swiftest.Simulation(simdir=self.simdir)
 
@@ -145,11 +132,11 @@ class TestSwiftestIO(unittest.TestCase):
 
         # Test that we can initialize a body with only the semimajor axis
         sim.add_body(a=1.0)
-        self.assertEqual(sim.data.isel(name=-1).e.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
-        self.assertEqual(sim.data.isel(name=-1).inc.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
-        self.assertEqual(sim.data.isel(name=-1).capom.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
-        self.assertEqual(sim.data.isel(name=-1).omega.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
-        self.assertEqual(sim.data.isel(name=-1).capm.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
+        self.assertEqual(sim.init_cond.isel(name=-1).e.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
+        self.assertEqual(sim.init_cond.isel(name=-1).inc.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
+        self.assertEqual(sim.init_cond.isel(name=-1).capom.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
+        self.assertEqual(sim.init_cond.isel(name=-1).omega.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
+        self.assertEqual(sim.init_cond.isel(name=-1).capm.values[0], 0.0, msg="Failed to initialize body with only semimajor axis")
 
         # Test that we can input cartesian coordinates
         sim.add_body(mass=1.0e-8, radius=1.0, rh=[1.0, 0.0, 0.0], vh=[0.0, 1.0, 0.0])
@@ -331,10 +318,10 @@ class TestSwiftestIO(unittest.TestCase):
             return rh, vh, elem
 
         for sat in satname:
-            sim_rh = sim.data.sel(name=sat, time=0).rh.values
-            sim_vh = sim.data.sel(name=sat, time=0).vh.values
+            sim_rh = sim.init_cond.sel(name=sat, time=0).rh.values
+            sim_vh = sim.init_cond.sel(name=sat, time=0).vh.values
             sim_elem = np.array(
-                [sim.data[var].sel(name=sat, time=0).values.item() for var in ["a", "e", "inc", "capom", "omega", "capm"]]
+                [sim.init_cond[var].sel(name=sat, time=0).values.item() for var in ["a", "e", "inc", "capom", "omega", "capm"]]
             )
 
             jpl_rh, jpl_vh, jpl_elem = get_jpl_data(sat)
@@ -374,8 +361,8 @@ class TestSwiftestIO(unittest.TestCase):
 
         # No rotation should keep it in the ecliptic frame
         sim.add_solar_system_body(["Mars", "Phobos", "Deimos"])  # Default should be ecliptic
-        sim_inc = sim.data.isel(time=0).inc.values
-        sim_rot = sim.data.isel(time=0).rot.values
+        sim_inc = sim.init_cond.isel(time=0).inc.values
+        sim_rot = sim.init_cond.isel(time=0).rot.values
 
         inc_close = np.allclose(sim_inc, inc_vals["ecliptic"], rtol=1e-2, equal_nan=True)
         rot_close = np.allclose(sim_rot, rot_vals["ecliptic"], rtol=1e-2)
@@ -387,8 +374,8 @@ class TestSwiftestIO(unittest.TestCase):
         sim = swiftest.Simulation(simdir=self.simdir)
 
         sim.add_solar_system_body(["Mars", "Phobos", "Deimos"], align_to_central_body_rotation=True)
-        sim_inc = sim.data.isel(time=0).inc.values
-        sim_rot = sim.data.isel(time=0).rot.values
+        sim_inc = sim.init_cond.isel(time=0).inc.values
+        sim_rot = sim.init_cond.isel(time=0).rot.values
 
         inc_close = np.allclose(sim_inc, inc_vals["mars equator"], rtol=1e-2, equal_nan=True)
         rot_close = np.allclose(sim_rot, rot_vals["mars equator"], rtol=1e-2)
@@ -401,8 +388,8 @@ class TestSwiftestIO(unittest.TestCase):
         # Mix and match
         sim.add_solar_system_body("Mars")  # ecliptic
         sim.add_solar_system_body(["Phobos", "Deimos"], align_to_central_body_rotation=True)  # mars equator
-        sim_inc = sim.data.isel(time=0).inc.values
-        sim_rot = sim.data.isel(time=0).rot.values
+        sim_inc = sim.init_cond.isel(time=0).inc.values
+        sim_rot = sim.init_cond.isel(time=0).rot.values
 
         inc_close = np.allclose(sim_inc[1:], inc_vals["mars equator"][1:], rtol=1e-2)
         rot_close = np.allclose(sim_rot[0:1], rot_vals["ecliptic"][0:1], rtol=1e-2) and np.allclose(
@@ -416,8 +403,8 @@ class TestSwiftestIO(unittest.TestCase):
 
         sim.add_solar_system_body("Mars", align_to_central_body_rotation=True)
         sim.add_solar_system_body(["Phobos", "Deimos"])  # ecliptic
-        sim_inc = sim.data.isel(time=0).inc.values
-        sim_rot = sim.data.isel(time=0).rot.values
+        sim_inc = sim.init_cond.isel(time=0).inc.values
+        sim_rot = sim.init_cond.isel(time=0).rot.values
 
         inc_close = np.allclose(sim_inc[1:], inc_vals["ecliptic"][1:], rtol=1e-2)
         rot_close = np.allclose(sim_rot[0:1], rot_vals["mars equator"][0:1], rtol=1e-2) and np.allclose(
@@ -432,8 +419,8 @@ class TestSwiftestIO(unittest.TestCase):
         sim.add_solar_system_body("Mars", align_to_central_body_rotation=True)
         sim.add_solar_system_body("Phobos")  # ecliptic
         sim.add_solar_system_body("Deimos", align_to_central_body_rotation=True)  # mars equator
-        sim_inc = sim.data.isel(time=0).inc.values
-        sim_rot = sim.data.isel(time=0).rot.values
+        sim_inc = sim.init_cond.isel(time=0).inc.values
+        sim_rot = sim.init_cond.isel(time=0).rot.values
 
         inc_close = np.allclose(sim_inc[1:2], inc_vals["ecliptic"][1:2], rtol=1e-2) and np.allclose(
             sim_inc[2:], inc_vals["mars equator"][2:], rtol=1e-2
@@ -452,8 +439,8 @@ class TestSwiftestIO(unittest.TestCase):
         sim.add_solar_system_body("Mars", align_to_central_body_rotation=True)
         sim.add_solar_system_body("Phobos", align_to_central_body_rotation=True)  # mars equator
         sim.add_solar_system_body("Deimos")  # ecliptic
-        sim_inc = sim.data.isel(time=0).inc.values
-        sim_rot = sim.data.isel(time=0).rot.values
+        sim_inc = sim.init_cond.isel(time=0).inc.values
+        sim_rot = sim.init_cond.isel(time=0).rot.values
 
         inc_close = np.allclose(sim_inc[1:2], inc_vals["mars equator"][1:2], rtol=1e-2) and np.allclose(
             sim_inc[2:], inc_vals["ecliptic"][2:], rtol=1e-2
@@ -475,22 +462,23 @@ class TestSwiftestIO(unittest.TestCase):
         sim = swiftest.Simulation(simdir=self.simdir)
         sim.add_solar_system_body(["Sun", "Mercury", "Venus", "Earth", "Mars"])
         sim.remove_body("Mars")
-        self.assertTrue("Mars" not in sim.data.name.values)
+        self.assertTrue("Mars" not in sim.init_cond.name.values)
 
-        with self.assertWarns(Warning) as cm:  # Using Warning as the base class, adjust if needed
-            sim.remove_body("Arrakis")
-        self.assertIn("Arrakis not found in the Dataset", str(cm.warning))
+        with self.assertRaises(KeyError) as cm:
+            sim.remove_body(["Venus", "Arrakis"])
+        self.assertIn("Arrakis", str(cm.exception))
+        self.assertTrue("Venus" in sim.init_cond.name.values, "A rejected call must not remove anything")
 
         with self.assertWarns(Warning) as cm:
             sim.remove_body(["Sun", "Mercury", "Venus", "Earth"])  # Remove all bodies
-        self.assertIn("No bodies left in the Dataset", str(cm.warning))
+        self.assertIn("removed every body", str(cm.warning))
 
         sim.add_solar_system_body(["Sun", "Mercury", "Venus", "Earth", "Mars"])
         sim.remove_body(id=4)
-        self.assertTrue("Mars" not in sim.data.name.values)
-        with self.assertWarns(Warning) as cm:  # Using Warning as the base class, adjust if needed
+        self.assertTrue("Mars" not in sim.init_cond.name.values)
+        with self.assertRaises(KeyError) as cm:
             sim.remove_body(id=10)
-        self.assertIn("10 not found in the Dataset", str(cm.warning))
+        self.assertIn("10", str(cm.exception))
         return
 
     def test_modify_body(self):
@@ -501,15 +489,15 @@ class TestSwiftestIO(unittest.TestCase):
         sim = swiftest.Simulation(simdir=self.simdir)
         sim.add_solar_system_body(["Sun", "Mercury"])
         sim.modify_body(name="Mercury", a=100.0)
-        self.assertGreater(sim.data.sel(name="Mercury")["a"].values.item(), 99.0)
+        self.assertGreater(sim.init_cond.sel(name="Mercury")["a"].values.item(), 99.0)
 
-        self.assertTrue("j2rp2" in sim.data)
+        self.assertTrue("j2rp2" in sim.init_cond)
 
         c_lm = np.ones([2, 3, 3])
         sim.modify_body(name="Sun", c_lm=c_lm)
 
-        is_close = np.allclose(sim.data.sel(name="Sun")["c_lm"].values, c_lm)
-        self.assertTrue(is_close, msg=f"Error in c_lm: {sim.data.sel(name='Sun')['c_lm'].values - c_lm}")
+        is_close = np.allclose(sim.init_cond.sel(name="Sun")["c_lm"].values, c_lm)
+        self.assertTrue(is_close, msg=f"Error in c_lm: {sim.init_cond.sel(name='Sun')['c_lm'].values - c_lm}")
 
         self.assertTrue("c_lm" in sim.init_cond, msg="c_lm not found in sim.init_cond")
         self.assertTrue("sign" in sim.init_cond.dims, msg="sign not found in sim.init_cond.dims")
@@ -523,8 +511,8 @@ class TestSwiftestIO(unittest.TestCase):
         self.assertFalse("m" in sim.init_cond.rh.dims, msg="m found in sim.init_cond.rh.dims")
 
         sim.modify_body(name="Sun", j2rp2=1.0e-6, j4rp4=1.0e-8)
-        self.assertEqual(sim.data.sel(name="Sun")["j2rp2"].values.item(), 1.0e-6)
-        self.assertEqual(sim.data.sel(name="Sun")["j4rp4"].values.item(), 1.0e-8)
+        self.assertEqual(sim.init_cond.sel(name="Sun")["j2rp2"].values.item(), 1.0e-6)
+        self.assertEqual(sim.init_cond.sel(name="Sun")["j4rp4"].values.item(), 1.0e-8)
 
         self.assertFalse("c_lm" in sim.init_cond, msg="c_lm found in sim.init_cond")
         self.assertFalse("sign" in sim.init_cond.dims, msg="sign found in sim.init_cond.dims")
@@ -626,10 +614,13 @@ class TestSwiftestIO(unittest.TestCase):
         tmpdir2 = tempfile.TemporaryDirectory()
         simdir2 = tmpdir2.name
         sim.set_parameter(simdir=simdir2)
-        sim.save(framenum=50)
+        sim.init_cond_from_frame(50)
+        sim.save()
         sim2 = swiftest.Simulation(simdir=simdir2, read_init_cond=True)
         tstart = sim2.init_cond.time.values[0]
-        sim2.run(tstart=tstart, **run_args)
+        assert sim2.param["TSTART"] == pytest.approx(tstart)
+        run_args.pop("tstop")
+        sim2.run(tstop=1.0, **run_args)
 
         # Now check if the final states of the two simulations are approximately the same:
         s1 = sim.trajectory(1)
@@ -717,7 +708,7 @@ class TestSwiftestIO(unittest.TestCase):
             sim.clean()
             sim.save()
             with chdir(sim.simdir):
-                proc = subprocess.run(["swiftest", "symba", "param.in", "quiet"], capture_output=True)
+                proc = subprocess.run(["swiftest", "symba", "param.yaml", "quiet"], capture_output=True)
                 res = proc.stdout.decode()
             if proc.returncode != 0 or "error" in res or "Usage:" in res:
                 raise SimulationError(f"Error in simulation (rc={proc.returncode}): {res}")
@@ -751,17 +742,17 @@ class TestSwiftestIO(unittest.TestCase):
         sim.param["ENERGY"] = False
         sim.save()
         with chdir(self.simdir):
-            res = subprocess.run(["swiftest", "symba", "param.in", "quiet"], capture_output=True).stdout.decode()
+            res = subprocess.run(["swiftest", "symba", "param.yaml", "quiet"], capture_output=True).stdout.decode()
             if "error" not in res:
-                self.fail(f'Failed to throw error when setting ENERGY to "NO" param.in\n{res}')
+                self.fail(f'Failed to throw error when setting ENERGY to "NO" param.yaml\n{res}')
 
         sim.param["ENERGY"] = True
         sim.param["ROTATION"] = False
         sim.save()
         with chdir(self.simdir):
-            res = subprocess.run(["swiftest", "symba", "param.in", "quiet"], capture_output=True).stdout.decode()
+            res = subprocess.run(["swiftest", "symba", "param.yaml", "quiet"], capture_output=True).stdout.decode()
             if "error" not in res:
-                self.fail(f'Failed to throw error when setting ROTATION to "NO" param.in\n{res}')
+                self.fail(f'Failed to throw error when setting ROTATION to "NO" param.yaml\n{res}')
 
     def test_netcdf_file_types_retired(self):
         """Verify NETCDF_DOUBLE / NETCDF_FLOAT raise clear migration guidance once NetCDF4 is retired."""

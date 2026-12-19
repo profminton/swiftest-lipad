@@ -113,9 +113,9 @@ def test_subembryo_stirs_tracers(ring, tmp_path):
     """A sub-embryo stirs the tracers near its orbit about as much as a full embryo of the same mass does."""
     full = tmp_path / "full"
     shutil.copytree(ring, full)
-    _patch(full / "param.in", {"LIPAD_GMEMBRYO": f"{4 * np.pi**2 * 2e-9:.16e}"})
+    _patch(full / "param.yaml", {"LIPAD_GMEMBRYO": f"{4 * np.pi**2 * 2e-9:.16e}"})
     for d in (ring, full):
-        run = _run(d, "param.in")
+        run = _run(d, "param.yaml")
         assert run.returncode == 0, run.stdout + run.stderr
     e0, e_sub = _near_e_rms(ring / "data.swiftest")
     _, e_full = _near_e_rms(full / "data.swiftest")
@@ -128,7 +128,7 @@ def test_ledger_closes_the_books(ring):
     """The subembryo_encounters ledger entry holds exactly the energy and angular momentum that the one-way pull of the
     sub-embryo gives the tracers.
     """
-    run = _run(ring, "param.in")
+    run = _run(ring, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     out = ring / "data.swiftest"
     cons = _read(out / "conservation.arrows").to_pydict()

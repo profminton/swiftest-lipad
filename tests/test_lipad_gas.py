@@ -97,7 +97,7 @@ def single_tracer(tmp_path: Path) -> Path:
     sim.add_solar_system_body("Sun")
     sim.add_body(name=["T0"], a=[1.0], e=[0.1], inc=[3.0], capom=[20.0], omega=[30.0], capm=[0.0], mass=[1e-12], radius=[1e-8])
     sim.save()
-    _patch(sim.simdir / "param.in", {**GAS_KEYS, "LIPAD_NSTAT_RATIO": "1"})
+    _patch(sim.simdir / "param.yaml", {**GAS_KEYS, "LIPAD_NSTAT_RATIO": "1"})
     return sim.simdir
 
 
@@ -116,10 +116,10 @@ def test_drag_matches_direct_integration(single_tracer, radius, regime):
     regimes (statistical step, subcycled drift, terminal velocity) each reproduce the inward drift and the settling.
     """
     _patch(
-        single_tracer / "param.in",
+        single_tracer / "param.yaml",
         {"LIPAD_RADIUS_PS_INIT": repr(radius), "DT": "0.01", "ISTEP_OUT": "100", "LIPAD_NSTAT_RATIO": "3"},
     )
-    run = _run(single_tracer, "param.in")
+    run = _run(single_tracer, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     out = single_tracer / "data.swiftest"
@@ -156,12 +156,12 @@ def test_ledger_accounts_for_drag(lipad_sim, tmp_path, radius):  # noqa: F811 (f
     nogas = tmp_path / "nogas"
     shutil.copytree(gas, nogas)
     nocol = {"LIPAD_COLLISIONAL_DAMPING": "F", "LIPAD_VISCOUS_STIRRING": "F", "LIPAD_RADIUS_PS_INIT": repr(radius)}
-    _patch(gas / "param.in", {**nocol, "LIPAD_GAS_DENSITY0": repr(RHO_G0)})
-    _patch(nogas / "param.in", nocol)
+    _patch(gas / "param.yaml", {**nocol, "LIPAD_GAS_DENSITY0": repr(RHO_G0)})
+    _patch(nogas / "param.yaml", nocol)
     split = tmp_path / "split"
     shutil.copytree(gas, split)
     for simdir in (gas, nogas):
-        run = _run(simdir, "param.in")
+        run = _run(simdir, "param.yaml")
         assert run.returncode == 0, run.stdout + run.stderr
 
     def changes(out):
@@ -186,10 +186,10 @@ def test_ledger_accounts_for_drag(lipad_sim, tmp_path, radius):  # noqa: F811 (f
     assert np.max(np.abs(de - e_led)) < 2 * err_e
     assert np.max(np.linalg.norm(dl - l_led, axis=1)) < 2 * err_l
 
-    _patch(split / "param.in", {"TSTOP": "1.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "2.0"})
-    run = _run(split, "param.restart.in")
+    _patch(split / "param.yaml", {"TSTOP": "1.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "2.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     for name in ("pl_states.arrows", "ledger.arrows"):
         assert _read(split / "data.swiftest" / name).equals(_read(gas / "data.swiftest" / name))
@@ -207,8 +207,8 @@ def test_ledger_accounts_for_drag(lipad_sim, tmp_path, radius):  # noqa: F811 (f
     ],
 )
 def test_bad_gas_keys_stop_the_run(single_tracer, updates, message):
-    _patch(single_tracer / "param.in", updates)
-    run = _run(single_tracer, "param.in")
+    _patch(single_tracer / "param.yaml", updates)
+    run = _run(single_tracer, "param.yaml")
     assert run.returncode != 0
     assert message in " ".join((run.stdout + run.stderr).split())
 
@@ -216,21 +216,21 @@ def test_bad_gas_keys_stop_the_run(single_tracer, updates, message):
 def test_gas_switches(single_tracer):
     """LIPAD_GAS_DRAG = F turns drag off, and drag stops once the gas disk has been ramped down to nothing."""
     out = single_tracer / "data.swiftest"
-    _patch(single_tracer / "param.in", {"TSTOP": "1.0"})
-    assert _run(single_tracer, "param.in").returncode == 0
+    _patch(single_tracer / "param.yaml", {"TSTOP": "1.0"})
+    assert _run(single_tracer, "param.yaml").returncode == 0
     e_full, _ = _ledger(out, "gas_drag")
     assert e_full[-1] < 0
 
-    _patch(single_tracer / "param.in", {"LIPAD_GAS_DRAG": "F"})
-    assert _run(single_tracer, "param.in").returncode == 0
+    _patch(single_tracer / "param.yaml", {"LIPAD_GAS_DRAG": "F"})
+    assert _run(single_tracer, "param.yaml").returncode == 0
     assert "gas_drag" not in _read(out / "ledger.arrows")["name"].to_pylist()
 
     # The ramp starts at t = 0, so only the first half statistical step sees any gas
     _patch(
-        single_tracer / "param.in",
+        single_tracer / "param.yaml",
         {"LIPAD_GAS_DRAG": "", "LIPAD_GAS_T_SHUTOFF": "0.0", "LIPAD_GAS_DT_SHUTOFF": "1e-6", "ISTEP_OUT": "20"},
     )
-    assert _run(single_tracer, "param.in").returncode == 0
+    assert _run(single_tracer, "param.yaml").returncode == 0
     e_off, _ = _ledger(out, "gas_drag")
     assert len(e_off) == 11
     assert e_off[1] != 0
@@ -244,8 +244,8 @@ def test_dust_discard(lipad_sim):  # noqa: F811 (fixture imported from test_lipa
     simdir, _ = lipad_sim
     out = simdir / "data.swiftest"
     # T4 and T5 get 1.5 cm planetesimals, below the smallest fragment (1 m), so they are dust
-    _patch(simdir / "param.in", {"LIPAD_RADIUS_PS_INIT": "1e-13", "LIPAD_DUST": "DISCARD"})
-    run = _run(simdir, "param.in")
+    _patch(simdir / "param.yaml", {"LIPAD_RADIUS_PS_INIT": "1e-13", "LIPAD_DUST": "DISCARD"})
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     frames = _read(out / "frames.arrows").to_pydict()
@@ -278,8 +278,8 @@ def test_dust_discard(lipad_sim):  # noqa: F811 (fixture imported from test_lipa
     assert abs(e_led[-1]) > 1e-3 * abs(cons["PE"][0]) * 1e-6
     assert np.max(np.abs(de - e_led)) < 1e-3 * abs(e_led[-1])
 
-    _patch(simdir / "param.in", {"LIPAD_DUST": "DYNAMIC"})
-    assert _run(simdir, "param.in").returncode == 0
+    _patch(simdir / "param.yaml", {"LIPAD_DUST": "DYNAMIC"})
+    assert _run(simdir, "param.yaml").returncode == 0
     states = _read(out / "pl_states.arrows").to_pydict()
     frames = _read(out / "frames.arrows").to_pydict()
     assert frames["npl"][-1] == frames["npl"][0]

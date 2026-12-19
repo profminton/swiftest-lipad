@@ -18,6 +18,13 @@ The Simulation class is the main class for the Swiftest project.
    :undoc-members:
    :no-index-entry:
 
+.. autoexception:: swiftest.SolverError
+   :members: returncode, log_tail, log_file
+   :no-index-entry:
+
+.. autoexception:: swiftest.SolverWarning
+   :no-index-entry:
+
 Data Representation
 ===================
 
@@ -47,23 +54,30 @@ SwiftestLineage
     :undoc-members:
     :no-index-entry:
 
-SwiftestDataset
----------------
+The ``swiftest`` xarray accessor
+--------------------------------
+
+Importing swiftest gives every ``xarray.Dataset`` and ``xarray.DataArray`` a ``swiftest`` accessor with Swiftest's
+methods, such as ``sim.init_cond.swiftest.xv2el()`` or ``ds["vh"].swiftest.magnitude()``. They return new objects.
+
+.. autoclass:: swiftest.data.SwiftestDatasetAccessor
+    :members:
+    :no-index-entry:
+
+.. autoclass:: swiftest.data.SwiftestDataArrayAccessor
+    :members:
+    :no-index-entry:
+
+SwiftestDataset and SwiftestDataArray (deprecated)
+--------------------------------------------------
 
 .. autoclass:: swiftest.data.SwiftestDataset
-    :members:
-    :undoc-members:
+    :members: rotate, spin_elements, el2xv, xv2el, h2b, b2h
     :no-index-entry:
-
-
-SwiftestDataArray
------------------
 
 .. autoclass:: swiftest.data.SwiftestDataArray
-    :members:
-    :undoc-members:
+    :members: magnitude, rotate
     :no-index-entry:
-
 
 
 Initial Conditions Generation Functions
@@ -76,6 +90,7 @@ Initial Conditions Generation Functions
     init_cond.horizons_query
     init_cond.get_solar_system_body_mass_rotation
     get_physical_properties
+    get_catalogue_state
     PhysicalProperties
 
 Gravitional Harmonics Functions
@@ -101,10 +116,12 @@ Reading and writing simulation parameter and initial conditions files
 
     io.process_netcdf_input
     io.read_swiftest_param
+    io.read_yaml_param
     io.read_swifter_param
     io.read_swift_param
     io.write_swift_param
     io.write_labeled_param
+    io.write_yaml_param
     io.select_active_from_frame
     io.swiftest_xr2infile
 
@@ -130,6 +147,7 @@ Legacy NetCDF4 Migration Tools
     migrate.upgrade_arrow_dataset
     migrate.split_arrow_conservation
     migrate.split_arrow_anomalies
+    migrate.convert_param_file
     migrate.LegacySimulationInfo
     migrate.MigrationReport
 
@@ -147,6 +165,7 @@ Registering integrators that are not built into Swiftest (see the contributing g
     extensions.registered_integrators
     extensions.integrator_names
     extensions.symba_family
+    extensions.output_streams
 
 
 Tools
@@ -158,7 +177,6 @@ Miscellaneous helper functions
     :toctree: generated/
 
     tool.wrap_angle
-    tool.follow_swift
 
 
 Core

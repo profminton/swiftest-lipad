@@ -84,7 +84,7 @@ def test_stirring_heats_a_cold_ring(cold_ring):
     the inclinations depends on the random draws (between 1.9 and 6.8 times over five seeds), so it is only required to
     be clear of the noise.
     """
-    run = _run(cold_ring, "param.in")
+    run = _run(cold_ring, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     e_rms, i_rms = _rms(cold_ring / "data.swiftest")
     assert e_rms[-1] > 10 * e_rms[0]
@@ -98,9 +98,9 @@ def test_ledger_and_angular_momentum(cold_ring, tmp_path):
     """
     nostir = tmp_path / "nostir"
     shutil.copytree(cold_ring, nostir)
-    _patch(nostir / "param.in", {"LIPAD_VISCOUS_STIRRING": "F"})
+    _patch(nostir / "param.yaml", {"LIPAD_VISCOUS_STIRRING": "F"})
     for simdir in (cold_ring, nostir):
-        run = _run(simdir, "param.in")
+        run = _run(simdir, "param.yaml")
         assert run.returncode == 0, run.stdout + run.stderr
     assert "viscous_stirring" not in _read(nostir / "data.swiftest" / "ledger.arrows")["name"].to_pylist()
 
@@ -131,12 +131,12 @@ def test_threads_and_restart_reproduce_the_run(cold_ring, tmp_path):
     split = tmp_path / "split"
     shutil.copytree(cold_ring, four)
     shutil.copytree(cold_ring, split)
-    assert _run(cold_ring, "param.in", threads=1).returncode == 0
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "30.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "60.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(cold_ring, "param.yaml", threads=1).returncode == 0
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "30.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "60.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     for name in ("pl_states.arrows", "ledger.arrows"):
         ref = _read(cold_ring / "data.swiftest" / name)

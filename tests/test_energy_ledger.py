@@ -28,6 +28,11 @@ import swiftest
 from swiftest.arrow_data import ledger_names
 
 
+def _frame_at(sim, t):
+    """The index of the output frame at time t."""
+    return int(np.argmin(np.abs(np.asarray(sim.frames.time) - t)))
+
+
 def _frame_states(sim: swiftest.Simulation):
     """Per-frame central body G*mass, and heliocentric positions, velocities, and G*masses of the massive bodies."""
     frames = sim.frames
@@ -135,8 +140,6 @@ def _make_ring_simulation(simdir: str, r_outer: float, tstop: float = 2000.0) ->
         emissivity=0.9,
         gamma=1500.0 * (sim.TU2S**2.5) / sim.MU2KG,
         rot_k=0.25,
-        a_pl=67248.67,
-        obliquity=25.0,
     )
     return sim
 
@@ -307,12 +310,10 @@ class TestEnergyLedger(unittest.TestCase):
         self.assertNotEqual(e_full[-1], 0.0)
 
         restart_iout = 1000
-        sim_restart = swiftest.Simulation(
-            simdir=self.simdir, read_data=True, param_file=f"param.{restart_iout:020d}.in", verbose=False
-        )
+        sim_restart = swiftest.Simulation(simdir=self.simdir, read_data=True, verbose=False)
         self.assertEqual(sim_restart.param["YARKOVSKY_MODEL"], "VOKROUHLICKY")
         self.assertEqual(sim_restart.param["YARKOVSKY_RHO_CP"], 850000.0)
-        sim_restart.run()
+        sim_restart.run(restart_from=_frame_at(sim_restart, restart_iout * sim_restart.param["DT"]))
         e_restart = np.asarray(_ledger_entry(sim_restart, "yarkovsky").E)
         np.testing.assert_array_equal(e_restart, e_full)
 
@@ -330,7 +331,7 @@ class TestEnergyLedger(unittest.TestCase):
                 sim.add_body(name="plunger", a=1.0, e=0.9, inc=1.0, capom=10.0, omega=0.0, capm=180.0, mass=2e-6, radius=1e-5)
                 sim.set_parameter(rmin=0.2, compute_conservation_values=True, verbose=False)
                 sim.run()
-                ds = sim.data
+                ds = sim.to_xarray()
 
                 self.assertEqual(sorted(ledger_names(list(ds.data_vars))), ["discards", "spin_precession"])
                 Gm_removed = float(ds["Gmass"].sel(name=["escaper", "plunger"]).isel(time=0).sum())
@@ -338,7 +339,12 @@ class TestEnergyLedger(unittest.TestCase):
                 self.assertLess(np.abs(_bodies_mass_balance(ds)).max(), 1e-14)
 
                 E = np.asarray(ds["TE"]) - np.asarray(ds["E_discards"])
-                L = np.asarray(ds["L_orbit"]) + np.asarray(ds["L_rot"]) - np.asarray(ds["L_discards"]) - np.asarray(ds["L_spin_precession"])
+                L = (
+                    np.asarray(ds["L_orbit"])
+                    + np.asarray(ds["L_rot"])
+                    - np.asarray(ds["L_discards"])
+                    - np.asarray(ds["L_spin_precession"])
+                )
                 self.assertLess(np.abs((E - E[0]) / E[0]).max(), 1e-7)
                 self.assertLess(np.linalg.norm(L - L[0], axis=1).max() / np.linalg.norm(L[0]), 1e-6)
 
@@ -348,7 +354,7 @@ class TestEnergyLedger(unittest.TestCase):
         """
         sim = _make_ring_simulation(self.simdir, r_outer=4.0)
         sim.run()
-        ds = sim.data
+        ds = sim.to_xarray()
         self.assertGreater(int(ds["nseed"][-1]), 0)
         self.assertLess(np.abs(_bodies_mass_balance(ds)).max(), 1e-13)
 
@@ -358,7 +364,7 @@ class TestEnergyLedger(unittest.TestCase):
         sim.save()
         # The driver stops the process it runs in, so run it in its own
         run = subprocess.run(
-            [sys.executable, "-c", "from swiftest.core import driver; driver('ringmoons', 'param.in', 'QUIET')"],
+            [sys.executable, "-c", "from swiftest.core import driver; driver('ringmoons', 'param.yaml', 'QUIET')"],
             cwd=self.simdir,
             capture_output=True,
             text=True,

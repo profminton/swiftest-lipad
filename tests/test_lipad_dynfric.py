@@ -143,9 +143,9 @@ def test_friction_cools_the_heavy_bodies(swarm, request, tmp_path):
     simdir = request.getfixturevalue(swarm)
     nofric = tmp_path / "nofric"
     shutil.copytree(simdir, nofric)
-    _patch(nofric / "param.in", {"LIPAD_DYNAMICAL_FRICTION": "F"})
+    _patch(nofric / "param.yaml", {"LIPAD_DYNAMICAL_FRICTION": "F"})
     for d in (simdir, nofric):
-        run = _run(d, "param.in")
+        run = _run(d, "param.yaml")
         assert run.returncode == 0, run.stdout + run.stderr
     e_rms, i_rms = _rms_heavy(simdir / "data.swiftest")
     e_free, i_free = _rms_heavy(nofric / "data.swiftest")
@@ -165,9 +165,9 @@ def test_ledger_and_angular_momentum(tracer_swarm, tmp_path):
     """
     nofric = tmp_path / "nofric"
     shutil.copytree(tracer_swarm, nofric)
-    _patch(nofric / "param.in", {"LIPAD_DYNAMICAL_FRICTION": "F"})
+    _patch(nofric / "param.yaml", {"LIPAD_DYNAMICAL_FRICTION": "F"})
     for simdir in (tracer_swarm, nofric):
-        run = _run(simdir, "param.in")
+        run = _run(simdir, "param.yaml")
         assert run.returncode == 0, run.stdout + run.stderr
     assert "dynamical_friction" not in _read(nofric / "data.swiftest" / "ledger.arrows")["name"].to_pylist()
 
@@ -197,12 +197,12 @@ def test_threads_and_restart_reproduce_the_run(subembryo_swarm, tmp_path):
     split = tmp_path / "split"
     shutil.copytree(subembryo_swarm, four)
     shutil.copytree(subembryo_swarm, split)
-    assert _run(subembryo_swarm, "param.in", threads=1).returncode == 0
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "75.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "150.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(subembryo_swarm, "param.yaml", threads=1).returncode == 0
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "75.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "150.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     for name in ("pl_states.arrows", "ledger.arrows"):
         ref = _read(subembryo_swarm / "data.swiftest" / name)

@@ -683,9 +683,20 @@ module lipad
       logical                        :: lemfrag_reclassify = .false.
          !! .true. after a collision has turned embryos or sub-embryos into tracers in place, which the next
          !! lipad_emfrag_update_system reclassifies
+      character(len=STRMAX), dimension(:), allocatable :: restart_keys, restart_values
+         !! The evolving LIPAD_* keys and their values at the time of a frame (lipad_restart_key), taken by
+         !! lipad_addon_prepare_snapshot into the frame's copy of the add-on and written to lipad_state.arrows
    contains
       procedure :: dealloc    => lipad_addon_dealloc
          !! Deallocates all allocatables
+      procedure :: prepare_snapshot => lipad_addon_prepare_snapshot
+         !! Takes the evolving LIPAD_* keys (restart_keys) into the frame's copy of the add-on
+      procedure :: output_streams   => lipad_io_output_streams
+         !! Names lipad_state.arrows, the stream of the run state
+      procedure :: initialize_output => lipad_io_initialize_output
+         !! Starts lipad_state.arrows on a new run
+      procedure :: dump_output      => lipad_io_dump_output
+         !! Writes the state keys of the buffered frames to lipad_state.arrows
       procedure :: setup      => lipad_addon_setup
          !! Reads the LIPAD parameters when the system is built, before any body is set up or read
       procedure :: initialize => lipad_addon_initialize
@@ -1623,6 +1634,60 @@ module lipad
          class(lipad_addon), intent(inout) :: self
             !! LIPAD add-on
       end subroutine lipad_addon_dealloc
+
+      module subroutine lipad_addon_prepare_snapshot(self, nbody_system, param)
+         implicit none
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object, built but with no bodies read in yet
+         class(swiftest_parameters),           intent(inout) :: param
+            !! Current run configuration parameters (holds the LIPAD_* keys of the parameter file)
+      end subroutine lipad_addon_prepare_snapshot
+
+      module function lipad_io_output_streams(self) result(names)
+         implicit none
+         class(lipad_addon), intent(in) :: self
+            !! LIPAD add-on
+         character(len=STRMAX), dimension(:), allocatable :: names
+            !! File names of the streams
+      end function lipad_io_output_streams
+
+      module subroutine lipad_io_initialize_output(self, nbody_system, param)
+         implicit none
+         class(lipad_addon),           target, intent(inout) :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),           intent(inout) :: param
+            !! Current run configuration parameters
+      end subroutine lipad_io_initialize_output
+
+      module subroutine lipad_io_dump_output(self, system_history, islot, nframes, frame_id0, frame_values, param)
+         implicit none
+         class(lipad_addon),                     intent(inout) :: self
+            !! LIPAD add-on on the live system
+         class(swiftest_storage),        target, intent(inout) :: system_history
+            !! The buffered frames
+         integer(I4B),                           intent(in)    :: islot
+            !! The add-on's slot in each snapshot's list of add-ons
+         integer(I4B),                           intent(in)    :: nframes
+            !! Number of buffered frames to write
+         integer(I8B),                           intent(in)    :: frame_id0
+            !! frame_id of the first of them
+         integer(I8B), dimension(:,:),           intent(out)   :: frame_values
+            !! Values of the add-on's frames.arrows columns (it has none)
+         class(swiftest_parameters),             intent(inout) :: param
+            !! Current run configuration parameters
+      end subroutine lipad_io_dump_output
+
+      module subroutine lipad_io_read_state(param, keys, vals)
+         implicit none
+         class(swiftest_parameters),                       intent(in)  :: param
+            !! Current run configuration parameters
+         character(len=STRMAX), dimension(:), allocatable, intent(out) :: keys, vals
+            !! The state keys of the frame restarted from, and their values
+      end subroutine lipad_io_read_state
 
       module subroutine lipad_addon_setup(self, nbody_system, param)
          implicit none

@@ -23,9 +23,9 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import pytest
-import requests
 
 if TYPE_CHECKING:
+    import requests
     from astroquery.query import AstroQuery, BaseQuery
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "horizons_responses.json.gz"
@@ -45,6 +45,9 @@ def _canonical_key(method: str, url: str, params: dict | None) -> str:
         if ks in {"START_TIME", "STOP_TIME"}:
             vs = re.sub(r"(T\d{2}:\d{2}:\d{2})\.\d+", r"\1", vs)
         normalized.append((ks, vs))
+    # astroquery before 0.4.11 leaves out VEC_TABLE, whose Horizons default (3) newer versions send
+    if dict(normalized).get("EPHEM_TYPE") == "VECTORS" and "VEC_TABLE" not in dict(normalized):
+        normalized.append(("VEC_TABLE", "3"))
     normalized.sort()
     return f"{method.upper()} {url}?{urlencode(normalized)}"
 
@@ -67,6 +70,8 @@ def _save_recorded_responses(data: dict[str, dict[str, object]]) -> None:
 
 
 def _build_response(url: str, params: dict | None, entry: dict[str, object]) -> requests.Response:
+    import requests  # only with swiftest[horizons], which the replay needs anyway
+
     resp = requests.Response()
     resp.status_code = int(entry["status_code"])
     text = str(entry["text"])

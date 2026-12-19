@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 pytest.importorskip("pyarrow")
 
@@ -42,11 +43,10 @@ def test_set_lipad_writes_keys(tmp_path):
     assert sim.param["LIPAD_GMEMBRYO"] == pytest.approx(sim.GU * 1e-7)
     assert sim.param["LIPAD_DUST"] == "DISCARD"
     sim.save()
-    text = (sim.simdir / "param.in").read_text().split("\n")
-    lines = {ln.split()[0]: ln.split()[1] for ln in text if ln.split()}
-    assert lines["LIPAD_FRAGMENTATION"] == "NO"
-    assert lines["LIPAD_GAS_DENSITY0"] == "1e-09"
-    assert lines["LIPAD_GEN_FILE"] == "Gen.in"
+    block = yaml.safe_load((sim.simdir / "param.yaml").read_text())["lipad"]
+    assert block["lipad_fragmentation"] is False
+    assert float(block["lipad_gas_density0"]) == pytest.approx(1e-9)
+    assert block["lipad_gen_file"] == "Gen.in"
 
     # Read back as an existing run: the integrator and every LIPAD value come back with their types
     again = swiftest.Simulation(simdir=sim.simdir, read_param=True, verbose=False)

@@ -26,6 +26,11 @@ import numpy as np
 
 from .constants import AU2M, GC, JD2S, YR2S
 
+# Earth's J2000 mean obliquity (IAU 2006: 84381.406 arcsec) and mean orbital eccentricity, rounded. They fix the modern
+# orbit that the observed luni-solar precession rate refers to.
+_EARTH_OBLIQUITY_J2000_DEG = 23.4393
+_EARTH_ECCENTRICITY_J2000 = 0.01671
+
 
 @dataclass(frozen=True)
 class PhysicalProperties:
@@ -168,8 +173,8 @@ class PhysicalProperties:
             gm_sun = _catalog()["10"].gm
             if gm_sun is None or self.rotation_period is None:
                 return ip
-            obliquity = np.deg2rad(23.4393)
-            semiminor = AU2M * sqrt(1 - 0.01671**2)
+            obliquity = np.deg2rad(_EARTH_OBLIQUITY_J2000_DEG)
+            semiminor = AU2M * sqrt(1 - _EARTH_ECCENTRICITY_J2000**2)
             ellipticity = (
                 np.deg2rad(self.precession_rate_j2000 / 3600)
                 / YR2S
@@ -228,7 +233,8 @@ class PhysicalProperties:
 
 
 @cache
-def _catalog() -> dict[str, PhysicalProperties]:
+def _catalog() -> Mapping[str, PhysicalProperties]:
+    """The catalogue by identifier and lower-case name. Read-only, since the one cached copy is shared."""
     data = json.loads(files("swiftest").joinpath("solar_system_properties.json").read_text(encoding="utf-8"))
     result = {}
     for number, row in data["bodies"].items():
@@ -256,9 +262,49 @@ def _catalog() -> dict[str, PhysicalProperties]:
         if entry.designation is not None:
             result[f"({entry.designation})"] = entry
             result[f"{entry.designation} {entry.name.casefold()}"] = entry
-    return result
+    return MappingProxyType(result)
 
 
 def get_physical_properties(body: str | int) -> PhysicalProperties | None:
     """Look up a physical body by name, Horizons/NAIF identifier, or parenthesized asteroid number."""
     return _catalog().get(str(body).strip().casefold())
+
+
+@dataclass(frozen=True)
+class CatalogueState:
+    """A body's state from the catalogue, relative to the solar system barycenter in the J2000 ecliptic frame, in SI."""
+
+    epoch: str
+    """ISO date of the state, at 00:00 TDB"""
+    rb: np.ndarray
+    """Position in m"""
+    vb: np.ndarray
+    """Velocity in m/s"""
+
+
+@cache
+def _states() -> Mapping[str, CatalogueState]:
+    data = json.loads(files("swiftest").joinpath("solar_system_properties.json").read_text(encoding="utf-8"))
+    table = data.get("states")
+    if not table:
+        return MappingProxyType({})
+    result = {}
+    for number, row in table["bodies"].items():
+        rb = np.array(row["rb"], dtype=np.float64)
+        vb = np.array(row["vb"], dtype=np.float64)
+        rb.flags.writeable = False  # the one cached copy is shared
+        vb.flags.writeable = False
+        result[number] = CatalogueState(epoch=table["epoch"], rb=rb, vb=vb)
+    return MappingProxyType(result)
+
+
+def get_catalogue_state(body: str | int, epoch: str) -> CatalogueState | None:
+    """
+    The catalogue's barycentric state of a body at ``epoch``, or None when the catalogue has no state for that body at
+    that epoch. The catalogue holds states at one epoch, MBCL.
+    """
+    entry = get_physical_properties(body)
+    if entry is None:
+        return None
+    state = _states().get(entry.id)
+    return state if state is not None and state.epoch == epoch else None

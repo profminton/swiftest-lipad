@@ -111,7 +111,7 @@ def test_grinding(grinding_ring):
     year per body found by sampling the population's positions and velocities directly. The tracers keep their mass.
     Their planetesimals shrink, apart from the rare pairs that meet slowly enough to merge.
     """
-    run = _run(grinding_ring, "param.in", threads=4)
+    run = _run(grinding_ring, "param.yaml", threads=4)
     assert run.returncode == 0, run.stdout + run.stderr
     frames = _frames(grinding_ring / "data.swiftest")
     s0 = frames[0]["radius_ps"][0]
@@ -128,7 +128,7 @@ def test_accretion(accreting_ring):
     """Gentle collisions merge planetesimals: the number of planetesimals falls, their sizes only grow (apart from the
     tiny loss of cratering), and the tracers keep their mass.
     """
-    run = _run(accreting_ring, "param.in")
+    run = _run(accreting_ring, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     frames = _frames(accreting_ring / "data.swiftest")
     nps = [np.sum(fr["mass"] / fr["mass_ps"]) for fr in frames]
@@ -142,8 +142,8 @@ def test_accretion(accreting_ring):
 
 def test_dust_discard(grinding_ring):
     """With LIPAD_DUST = DISCARD the ground-down tracers are removed, and their mass is booked to the ledger."""
-    _patch(grinding_ring / "param.in", {"LIPAD_DUST": "DISCARD", "TSTOP": "5000.0"})
-    run = _run(grinding_ring, "param.in")
+    _patch(grinding_ring / "param.yaml", {"LIPAD_DUST": "DISCARD", "TSTOP": "5000.0"})
+    run = _run(grinding_ring, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     frames = _frames(grinding_ring / "data.swiftest")
     assert frames[-1]["mass"].size < frames[0]["mass"].size
@@ -164,12 +164,12 @@ def test_threads_and_restart_reproduce_the_run(accreting_ring, tmp_path):
     split = tmp_path / "split"
     shutil.copytree(accreting_ring, four)
     shutil.copytree(accreting_ring, split)
-    assert _run(accreting_ring, "param.in", threads=1).returncode == 0
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "1000.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "2000.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(accreting_ring, "param.yaml", threads=1).returncode == 0
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "1000.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "2000.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     ref = _read(accreting_ring / "data.swiftest" / "pl_states.arrows")
     assert _read(four / "data.swiftest" / "pl_states.arrows").equals(ref)
@@ -227,7 +227,7 @@ def test_promotion(tmp_path):
         mass_ps=mass_ps,
     )
     sim.save()
-    run = _run(sim.simdir, "param.in")
+    run = _run(sim.simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     assert "too light to be promoted" in run.stdout
 
@@ -319,9 +319,9 @@ def test_product_kernel(tmp_path):
     ring = _product_kernel_ring(tmp_path / "product", 1000, eta)
     four = tmp_path / "four"
     shutil.copytree(ring, four)
-    run = _run(ring, "param.in", threads=1)
+    run = _run(ring, "param.yaml", threads=1)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert _run(four, "param.in", threads=4).returncode == 0
+    assert _run(four, "param.yaml", threads=4).returncode == 0
     assert _read(four / "data.swiftest" / "pl_states.arrows").equals(_read(ring / "data.swiftest" / "pl_states.arrows"))
 
     frames = _frames(ring / "data.swiftest")

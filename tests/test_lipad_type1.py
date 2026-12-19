@@ -109,7 +109,7 @@ def test_embryo_migrates_and_damps(tmp_path):
     and the type1 ledger entry closes the books on energy and angular momentum.
     """
     simdir, gu = _embryo(tmp_path / "emb")
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     out = simdir / "data.swiftest"
     states = _read(out / "pl_states.arrows")
@@ -144,8 +144,8 @@ def test_embryo_migrates_and_damps(tmp_path):
     # millionth of the change Type I makes
     off = tmp_path / "off"
     shutil.copytree(simdir, off, ignore=shutil.ignore_patterns("data.swiftest"))
-    _patch(off / "param.in", {"LIPAD_TYPE1": "F"})
-    run = _run(off, "param.in")
+    _patch(off / "param.yaml", {"LIPAD_TYPE1": "F"})
+    run = _run(off, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
 
     def residual(out, l_led):
@@ -162,8 +162,8 @@ def test_embryo_migrates_and_damps(tmp_path):
 def test_outward_at_inner_edge(tmp_path):
     """Inside the inner edge of the gas disk, in the band of width type1_edge_width, the embryo migrates outward."""
     simdir, _ = _embryo(tmp_path / "edge", rin=1.05, edge=0.1)
-    _patch(simdir / "param.in", {"TSTOP": "300.0"})
-    run = _run(simdir, "param.in")
+    _patch(simdir / "param.yaml", {"TSTOP": "300.0"})
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     states = _read(simdir / "data.swiftest" / "pl_states.arrows")
     rh, vh = np.array(states["rh"].to_pylist()), np.array(states["vh"].to_pylist())

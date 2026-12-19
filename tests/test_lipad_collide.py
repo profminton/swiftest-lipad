@@ -108,7 +108,7 @@ def ring(tmp_path: Path) -> Path:
 
 def test_damping_lowers_e_over_i(ring):
     """Inelastic collisions damp the ring, and e_rms/i_rms falls from 2 (Levison, Duncan & Thommes 2012, Fig. 3)."""
-    run = _run(ring, "param.in")
+    run = _run(ring, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     e_rms, i_rms = _rms(ring / "data.swiftest")
     assert e_rms[-1] < 0.8 * e_rms[0]
@@ -123,9 +123,9 @@ def test_ledger_and_angular_momentum(ring, tmp_path):
     """
     nocol = tmp_path / "nocol"
     shutil.copytree(ring, nocol)
-    _patch(nocol / "param.in", {"LIPAD_COLLISIONAL_DAMPING": "F"})
+    _patch(nocol / "param.yaml", {"LIPAD_COLLISIONAL_DAMPING": "F"})
     for simdir in (ring, nocol):
-        run = _run(simdir, "param.in")
+        run = _run(simdir, "param.yaml")
         assert run.returncode == 0, run.stdout + run.stderr
     assert "collisional_damping" not in _read(nocol / "data.swiftest" / "ledger.arrows")["name"].to_pylist()
 
@@ -157,12 +157,12 @@ def test_threads_and_restart_reproduce_the_run(ring, tmp_path):
     split = tmp_path / "split"
     shutil.copytree(ring, four)
     shutil.copytree(ring, split)
-    assert _run(ring, "param.in", threads=1).returncode == 0
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "500.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "1000.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(ring, "param.yaml", threads=1).returncode == 0
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "500.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "1000.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     for name in ("pl_states.arrows", "ledger.arrows"):
         ref = _read(ring / "data.swiftest" / name)

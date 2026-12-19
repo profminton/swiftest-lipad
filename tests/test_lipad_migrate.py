@@ -83,7 +83,7 @@ def _ring(simdir: Path, e_sigma: float = 1e-3, tstop: float = 100.0) -> Path:
 @pytest.fixture(scope="module")
 def ring(tmp_path_factory) -> Path:
     simdir = _ring(tmp_path_factory.mktemp("migrate") / "ring")
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     return simdir
 
@@ -133,16 +133,31 @@ def test_threads_and_restart_reproduce_the_run(ring, tmp_path):
     shutil.copytree(ring, split)
     for d in (four, split):
         shutil.rmtree(d / "data.swiftest")
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "60.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "100.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "60.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "100.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     for name in ("pl_states.arrows", "ledger.arrows"):
         ref = _read(ring / "data.swiftest" / name)
         assert _read(four / "data.swiftest" / name).equals(ref)
         assert _read(split / "data.swiftest" / name).equals(ref)
+
+
+def test_restart_from_buffered_frame(ring, tmp_path):
+    """A rewind must use the migration clock at the selected frame, even in the middle of a batch."""
+    rewind = tmp_path / "rewind"
+    shutil.copytree(ring, rewind)
+    shutil.rmtree(rewind / "data.swiftest")
+    _patch(rewind / "param.yaml", {"DUMP_CADENCE": "5"})
+    run = _run(rewind, "param.yaml")
+    assert run.returncode == 0, run.stdout + run.stderr
+    _patch(rewind / "param.yaml", {"TSTART": "60.0", "RESTART": "T"})
+    run = _run(rewind, "param.yaml")
+    assert run.returncode == 0, run.stdout + run.stderr
+    for name in ("pl_states.arrows", "ledger.arrows", "lipad_state.arrows"):
+        assert _read(rewind / "data.swiftest" / name).equals(_read(ring / "data.swiftest" / name))
 
 
 def test_hot_disk_does_not_drive_migration(tmp_path):
@@ -151,7 +166,7 @@ def test_hot_disk_does_not_drive_migration(tmp_path):
     """
     e_hill = (M_EMB / 3) ** (1 / 3)
     simdir = _ring(tmp_path / "hot", e_sigma=15 * e_hill / np.sqrt(2), tstop=20.0)
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     out = simdir / "data.swiftest"
     assert np.all(_embryo_column(out, "migr_accel") == 0.0)

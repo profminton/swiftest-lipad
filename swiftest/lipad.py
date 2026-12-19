@@ -496,6 +496,7 @@ LIPAD_INTEGRATOR = register_integrator(
     getter=get_lipad,
     extra_kwargs=("lipad_mass_embryo",),
     pl_state_columns=("mass_ps", "radius_ps"),
+    output_streams=("lipad_state.arrows",),
 )
 
 # The setter and getter are also methods of Simulation, as sim.set_lipad(...) and sim.get_lipad(...)

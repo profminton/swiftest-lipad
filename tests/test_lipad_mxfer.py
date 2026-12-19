@@ -134,7 +134,7 @@ def test_seeded_account_turns_two_tracers(seeded):
     within the 1e-3 spread of LIPAD's RFAC). The account keeps the half tracer left over, and its per-bin masses shrink
     in proportion. Nothing else changes: no tracer's mass, orbit or other planetesimals.
     """
-    run = _run(seeded, "param.in")
+    run = _run(seeded, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     frames = _states(seeded / "data.swiftest")
     first, last = frames[0], frames[-1]
@@ -167,7 +167,7 @@ def test_accretion_turns_small_tracers(accreting, tmp_path):
     """
     off = _ring(tmp_path / "off", 40, 400, 6000.0, 0.5, 21, mass_transfer=False)
     for simdir in (accreting, off):
-        run = _run(simdir, "param.in", threads=4)
+        run = _run(simdir, "param.yaml", threads=4)
         assert run.returncode == 0, run.stdout + run.stderr
     on_last = _states(accreting / "data.swiftest")[-1]
     off_frames = _states(off / "data.swiftest")
@@ -199,12 +199,12 @@ def test_threads_and_restart_reproduce_the_run(tmp_path):
     split = tmp_path / "split"
     shutil.copytree(ref, four)
     shutil.copytree(ref, split)
-    assert _run(ref, "param.in", threads=1).returncode == 0
-    assert _run(four, "param.in", threads=4).returncode == 0
-    _patch(split / "param.in", {"TSTOP": "300.0"})
-    assert _run(split, "param.in").returncode == 0
-    _patch(split / "param.restart.in", {"TSTOP": "600.0"})
-    run = _run(split, "param.restart.in")
+    assert _run(ref, "param.yaml", threads=1).returncode == 0
+    assert _run(four, "param.yaml", threads=4).returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "300.0"})
+    assert _run(split, "param.yaml").returncode == 0
+    _patch(split / "param.yaml", {"TSTOP": "600.0", "RESTART": "T"})
+    run = _run(split, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     expect = _read(ref / "data.swiftest" / "pl_states.arrows")
     assert np.any(np.array(expect["mxfer_frac"].to_pylist()) > 1.0)
@@ -219,7 +219,7 @@ def test_copies_move_with_sigma_a(tmp_path):
     """
     simdir = _ring(tmp_path / "move", 1, 60, 2.0, 0.5, 7, fragmentation=False, mass_transfer=True, mass_transfer_sigma_a=1e-4)
     _seed_account(simdir, 3.5, 1.0)
-    run = _run(simdir, "param.in")
+    run = _run(simdir, "param.yaml")
     assert run.returncode == 0, run.stdout + run.stderr
     frames = _states(simdir / "data.swiftest")
     last = frames[-1]

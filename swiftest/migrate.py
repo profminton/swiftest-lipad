@@ -24,7 +24,8 @@ from typing import Any, Literal
 
 import numpy as np
 
-from . import constants, io
+from . import _log, constants, io
+from ._fsutil import atomic_write_text, replace_dir
 from .arrow_data import (
     HAS_ARROW_STACK,
     SwiftestArrowStore,
@@ -139,8 +140,7 @@ def split_arrow_anomalies(dataset_dir: os.PathLike | str, *, dry_run: bool = Fal
         raise ValueError(f"{ddir} is not a Swiftest Arrow dataset directory")
     files = _combined_anomaly_files(ddir)
     for path in files:
-        if verbose:
-            print(f"{'Would split' if dry_run else 'Splitting'} cape/capf in {path}")
+        _log.info(f"{'Would split' if dry_run else 'Splitting'} cape/capf in {path}", verbose)
         if dry_run:
             continue
         tmp = path.with_name(path.name + ".splitting")
@@ -214,9 +214,8 @@ def split_arrow_conservation(dataset_dir: os.PathLike | str, *, dry_run: bool = 
     cons_path = ddir / "conservation.arrows"
     ledger_path = ddir / "ledger.arrows"
     written = [frames_path, cons_path, ledger_path]
-    if verbose:
-        verb = "Would move" if dry_run else "Moving"
-        print(f"{verb} conservation columns from {frames_path} to {cons_path.name} and {ledger_path.name}")
+    verb = "Would move" if dry_run else "Moving"
+    _log.info(f"{verb} conservation columns from {frames_path} to {cons_path.name} and {ledger_path.name}", verbose)
     if dry_run:
         return written
 
@@ -412,12 +411,10 @@ def rebuild_arrow_gmbodies(dataset_dir: os.PathLike | str, *, dry_run: bool = Fa
         return []
     values, reason = _rebuilt_gmbodies(ddir, cons)
     if values is None:
-        if verbose:
-            print(f"Leaving GMbodies unrecorded in {cons_path}: {reason}")
+        _log.info(f"Leaving GMbodies unrecorded in {cons_path}: {reason}", verbose)
         return []
-    if verbose:
-        verb = "Would fill" if dry_run else "Filling"
-        print(f"{verb} {int(missing.sum())} unrecorded GMbodies value(s) in {cons_path} ({reason})")
+    verb = "Would fill" if dry_run else "Filling"
+    _log.info(f"{verb} {int(missing.sum())} unrecorded GMbodies value(s) in {cons_path} ({reason})", verbose)
     if dry_run:
         return [cons_path]
 
@@ -469,9 +466,8 @@ def upgrade_arrow_dataset(dataset_dir: os.PathLike | str, *, dry_run: bool = Fal
         meta = json.loads(meta_path.read_text())
         old_version = meta.get("format_version", 0)
         if old_version < ARROW_FORMAT_VERSION:
-            if verbose:
-                verb = "Would set" if dry_run else "Setting"
-                print(f"{verb} format_version {old_version} -> {ARROW_FORMAT_VERSION} in {meta_path}")
+            verb = "Would set" if dry_run else "Setting"
+            _log.info(f"{verb} format_version {old_version} -> {ARROW_FORMAT_VERSION} in {meta_path}", verbose)
             if not dry_run:
                 meta["format_version"] = ARROW_FORMAT_VERSION
                 tmp_meta = meta_path.with_name(meta_path.name + ".upgrading")
@@ -479,8 +475,7 @@ def upgrade_arrow_dataset(dataset_dir: os.PathLike | str, *, dry_run: bool = Fal
                 tmp_meta.replace(meta_path)
             changed.append(meta_path)
     if dry_run and (ddir / "frames.arrows") in changed:
-        if verbose:
-            print(f"Would then fill the unrecorded GMbodies values in {ddir / 'conservation.arrows'}, if that is safe")
+        _log.info(f"Would then fill the unrecorded GMbodies values in {ddir / 'conservation.arrows'}, if that is safe", verbose)
     else:
         changed += rebuild_arrow_gmbodies(ddir, dry_run=dry_run, verbose=verbose)
     return changed
@@ -776,7 +771,7 @@ def detect_legacy_simulation(simdir: os.PathLike | str, param_file: str = "param
     if pfile.is_file():
         try:
             param = io.read_swiftest_param(pfile, param={}, verbose=False)
-        except Exception:
+        except (OSError, ValueError, IndexError):
             param = {}
 
     param_files: list[Path] = []
@@ -2410,13 +2405,8 @@ def _rewrite_param_file_text(
 
 
 def _atomic_replace_dir(staging_dir: Path, target_dir: Path) -> None:
-    """Replace ``target_dir`` with ``staging_dir`` cleanly."""
-    if target_dir.exists():
-        if target_dir.is_dir():
-            shutil.rmtree(target_dir)
-        else:
-            target_dir.unlink()
-    staging_dir.rename(target_dir)
+    """Replace ``target_dir`` with ``staging_dir``, keeping the old copy until the new one is in place."""
+    replace_dir(staging_dir, target_dir)
 
 
 def migrate_simulation(
@@ -2467,8 +2457,8 @@ def migrate_simulation(
         Read back and cross-check migrated Arrow datasets against the legacy NetCDF4 files
         before finalizing (and before any legacy file deletion).
     remove_legacy : bool, default False
-        Delete the legacy ``.nc`` files after migration succeeds. Ignored if ``dry_run=True``
-        or ``output_dir`` differs from ``simdir``. Requires verification to pass if ``verify=True``.
+        Delete the legacy ``.nc`` files after migration and verification succeed. Requires ``verify=True``.
+        Ignored if ``dry_run=True`` or ``output_dir`` differs from ``simdir``.
     overwrite : bool, default False
         Overwrite existing ``data.swiftest/`` or ``init_cond.swiftest/`` directories if present.
     dry_run : bool, default False
@@ -2486,6 +2476,8 @@ def migrate_simulation(
     MigrationReport
         Detailed report of migrated datasets, byte savings, verification status, and cleaned files.
     """
+    if remove_legacy and not verify:
+        raise ValueError("remove_legacy=True requires verify=True: the legacy files are deleted only after verification")
     _require_arrow_stack()
     src_dir = Path(simdir).resolve()
     dst_dir = Path(output_dir).resolve() if output_dir is not None else src_dir
@@ -2504,8 +2496,7 @@ def migrate_simulation(
             dry_run=dry_run,
             skipped_reason="no legacy NetCDF4 (.nc) files found",
         )
-        if verbose:
-            print(report.summary())
+        _log.info(report.summary(), verbose)
         return report
 
     out_arrow_type = _infer_target_arrow_type(info.out_type, info.data_nc or info.init_cond_nc, precision)
@@ -2524,8 +2515,7 @@ def migrate_simulation(
                 bytes_after=_dir_size_bytes(data_target) + _dir_size_bytes(ic_target),
                 skipped_reason=f"{data_target.name} already exists (pass overwrite=True to replace)",
             )
-            if verbose:
-                print(report.summary())
+            _log.info(report.summary(), verbose)
             return report
         if info.data_nc is None and info.init_cond_nc is not None and is_arrow_dataset_dir(ic_target):
             report = MigrationReport(
@@ -2536,8 +2526,7 @@ def migrate_simulation(
                 bytes_after=_dir_size_bytes(ic_target),
                 skipped_reason=f"{ic_target.name} already exists (pass overwrite=True to replace)",
             )
-            if verbose:
-                print(report.summary())
+            _log.info(report.summary(), verbose)
             return report
 
     if dry_run:
@@ -2550,8 +2539,7 @@ def migrate_simulation(
             out_form=out_form_u,
             bytes_before=info.legacy_bytes,
         )
-        if verbose:
-            print(report.summary())
+        _log.info(report.summary(), verbose)
         return report
 
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -2668,7 +2656,10 @@ def migrate_simulation(
             )
             dst_pf = dst_dir / pf.name
             if dst_dir != src_dir or updated_txt != orig_txt:
-                dst_pf.write_text(updated_txt, encoding="utf-8")
+                if dst_pf == pf:
+                    # Keep the original beside the rewritten file
+                    atomic_write_text(pf.with_name(pf.name + ".bak"), orig_txt)
+                atomic_write_text(dst_pf, updated_txt)
                 params_updated.append(dst_pf)
 
     # 5. Optional Parquet archive export
@@ -2706,9 +2697,93 @@ def migrate_simulation(
         files_removed=files_removed,
         parquet_dir=parquet_dir,
     )
-    if verbose:
-        print(report.summary())
+    _log.info(report.summary(), verbose)
     return report
+
+
+def _is_yaml_name(path: Path) -> bool:
+    return path.suffix.lower() in (".yaml", ".yml")
+
+
+def convert_param_file(
+    param_file: os.PathLike | str,
+    to: Literal["yaml", "classic"] = "yaml",
+    output: os.PathLike | str | None = None,
+    overwrite: bool = False,
+    dry_run: bool = False,
+    verbose: bool = True,
+) -> Path:
+    """
+    Convert a Swiftest parameter file between the classic ``param.in`` form and the YAML form (``param.yaml``).
+
+    The source file is kept. Comments of the source are not carried over.
+
+    Parameters
+    ----------
+    param_file : PathLike or str
+        The parameter file to convert, or a simulation directory, whose ``param.in`` (``param.yaml`` when ``to`` is
+        "classic") is converted.
+    to : {"yaml", "classic"}, default "yaml"
+        The form to write.
+    output : PathLike or str, optional
+        The file to write. Defaults to the source with its suffix replaced by ``.yaml`` or ``.in``.
+    overwrite : bool, default False
+        Replace ``output`` if it exists.
+    dry_run : bool, default False
+        Report what would be written without writing it.
+    verbose : bool, default True
+        Report the conversion.
+
+    Returns
+    -------
+    Path
+        The file written (or that would be written).
+
+    Raises
+    ------
+    FileNotFoundError
+        The parameter file does not exist.
+    FileExistsError
+        ``output`` exists and ``overwrite`` is False.
+    ValueError
+        ``to`` is not "yaml" or "classic", or the source is already in that form.
+    """
+    if to not in ("yaml", "classic"):
+        raise ValueError(f'to must be "yaml" or "classic", not {to!r}')
+    source = Path(param_file)
+    if source.is_dir():
+        source = source / ("param.in" if to == "yaml" else "param.yaml")
+    if not source.is_file():
+        raise FileNotFoundError(f"Parameter file {source} not found.")
+    if _is_yaml_name(source) == (to == "yaml"):
+        raise ValueError(f"{source} is already a {'YAML' if to == 'yaml' else 'classic'} parameter file")
+    target = Path(output) if output is not None else source.with_suffix(".yaml" if to == "yaml" else ".in")
+    if target.exists() and not overwrite:
+        raise FileExistsError(f"{target} exists; pass overwrite=True (--overwrite) to replace it")
+    if to == "yaml":
+        param = io.read_swiftest_param(source, {}, verbose=False)
+    else:
+        param = io.read_yaml_param(source, {}, verbose=False)
+    if not dry_run:
+        if to == "yaml":
+            io.write_yaml_param(param, target)
+        else:
+            io.write_labeled_param(param, target)
+    _log.info(f"{'Would convert' if dry_run else 'Converted'} {source} -> {target}", verbose)
+    return target
+
+
+def _param_main(args: argparse.Namespace) -> int:
+    """Run ``swiftest-migrate --param`` over the parameter files or simulation directories in ``args.paths``."""
+    to: Literal["yaml", "classic"] = "classic" if args.to_classic else "yaml"
+    errors = 0
+    for raw_p in args.paths:
+        try:
+            convert_param_file(raw_p, to=to, overwrite=args.overwrite, dry_run=args.dry_run, verbose=not args.quiet)
+        except Exception as exc:
+            errors += 1
+            print(f"ERROR converting {raw_p}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return 1 if errors > 0 else 0
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -2718,7 +2793,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "Migrate legacy Swiftest NetCDF4 simulation directories (data.nc, init_cond.nc, "
             "collisions.nc, encounters.nc, ring.nc) to the Swiftest Arrow IPC format "
             "(data.swiftest/, init_cond.swiftest/) and optionally clean up old .nc files. "
-            "With --upgrade, bring Arrow datasets written by an earlier Swiftest version up to the current format."
+            "With --upgrade, bring Arrow datasets written by an earlier Swiftest version up to the current format. "
+            "With --param, convert param.in parameter files to param.yaml."
         ),
     )
     parser.add_argument(
@@ -2806,6 +2882,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--param",
+        action="store_true",
+        help=(
+            "Instead of migrating NetCDF4 files, convert parameter files from the classic param.in form to the YAML "
+            "form (param.yaml), written beside the source, which is kept. Each path may be a parameter file or a "
+            "simulation directory (its param.in). With --overwrite, an existing YAML file is replaced."
+        ),
+    )
+    parser.add_argument(
+        "--to-classic",
+        action="store_true",
+        help="With --param, convert the other way: a param.yaml to a classic param.in.",
+    )
+    parser.add_argument(
         "-q",
         "--quiet",
         action="store_true",
@@ -2821,6 +2911,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.upgrade and args.split_anomalies:
         parser.error("--upgrade already splits the anomaly columns; give only one of --upgrade and --split-anomalies.")
+    if args.to_classic and not args.param:
+        parser.error("--to-classic goes with --param.")
+    if args.param and (args.upgrade or args.split_anomalies):
+        parser.error("give only one of --param, --upgrade and --split-anomalies.")
+    if args.param and args.out_dir is not None:
+        parser.error("--out-dir does not apply to --param.")
+    if args.param:
+        return _param_main(args)
     if args.upgrade:
         return _upgrade_main(args)
     if args.split_anomalies:
@@ -2848,6 +2946,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.out_dir is not None and len(targets) > 1:
         parser.error("--out-dir can only be used when migrating a single simulation directory.")
+    if args.remove_legacy and args.no_verify:
+        parser.error("--remove-legacy cannot be combined with --no-verify: legacy files are deleted only after verification.")
 
     reports: list[MigrationReport] = []
     errors = 0

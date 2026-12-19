@@ -21,22 +21,49 @@ module swiftest_arrow_store
    use encounter
    use collision
    use swiftest
-   use ringmoons
    implicit none
    private
 
    public :: swiftest_arrow_is_arrow_type
    public :: swiftest_arrow_initialize_output
-   public :: swiftest_arrow_initialize_ring_output
    public :: swiftest_arrow_prepare_restart
    public :: swiftest_arrow_dump_storage
    public :: swiftest_arrow_dump_collisions
    public :: swiftest_arrow_dump_encounters
    public :: swiftest_arrow_read_frame_system
    public :: swiftest_arrow_get_t0_values_system
-   public :: swiftest_arrow_read_ring_and_seed
+   ! Helpers for add-ons that write their own streams (see swiftest_addon)
+   public :: swiftest_arrow_join_path, swiftest_arrow_float_types, swiftest_arrow_init_empty_stream
+   public :: swiftest_arrow_find_time_row, swiftest_arrow_truncate_by_frame_id, swiftest_arrow_truncate_by_time
+   public :: swiftest_arrow_time_tol
+   public :: swiftest_arrow_read_run_state
+   public :: swiftest_arrow_last_frame_time
 
    real(DP), parameter :: TIME_REL_TOL = 1.0e-11_DP
+
+   interface swiftest_arrow_join_path
+      module procedure join_path
+   end interface swiftest_arrow_join_path
+
+   interface swiftest_arrow_float_types
+      module procedure arrow_float_types
+   end interface swiftest_arrow_float_types
+
+   interface swiftest_arrow_init_empty_stream
+      module procedure init_empty_stream
+   end interface swiftest_arrow_init_empty_stream
+
+   interface swiftest_arrow_find_time_row
+      module procedure find_time_row
+   end interface swiftest_arrow_find_time_row
+
+   interface swiftest_arrow_truncate_by_time
+      module procedure truncate_by_time
+   end interface swiftest_arrow_truncate_by_time
+
+   interface swiftest_arrow_time_tol
+      module procedure time_tol
+   end interface swiftest_arrow_time_tol
 
 contains
 
@@ -246,7 +273,7 @@ contains
    ! Schema builders
    ! =========================================================================
 
-   subroutine build_frames_schema(schema, param, lringmoons, lenergy_cols)
+   subroutine build_frames_schema(schema, param, addon_cols, addon_bits, lenergy_cols, ldensity)
       !! author: David A. Minton
       !!
       !! Schema of frames.arrows: one row per output frame with the body counts, offsets into the body streams, and the
@@ -256,17 +283,22 @@ contains
          !! Schema to build
       class(swiftest_parameters), intent(in) :: param
          !! Current run configuration parameters
-      logical, intent(in) :: lringmoons
-         !! Whether to include the ring seed count and offset columns
+      character(len=NAMELEN), dimension(:), intent(in) :: addon_cols
+         !! Names of the integer columns the add-ons add (swiftest_addon%frame_columns)
+      integer(I4B),           dimension(:), intent(in) :: addon_bits
+         !! Width of each, 32 or 64 bits
       logical, intent(in) :: lenergy_cols
          !! Whether to include the conservation columns of format version 2 (see swiftest_storage%larrow_frames_energy)
-      integer(I4B) :: s_type, v3_type, ncols, c
+      logical, intent(in) :: ldensity
+         !! Whether to include the central body's density (see swiftest_storage%larrow_density)
+      integer(I4B) :: s_type, v3_type, ncols, c, k
 
       call arrow_float_types(param%out_type, s_type, v3_type)
       ! frame_id, time, npl, ntp, pl_offset, tp_offset, cb_id, cb_Gmass, cb_mass, cb_radius, cb_rb, cb_vb, cb_j2rp2, cb_j4rp4
       ncols = 14
       if (param%lmtiny_pl) ncols = ncols + 1
-      if (lringmoons) ncols = ncols + 2
+      ncols = ncols + size(addon_cols)
+      if (ldensity) ncols = ncols + 1
       if (param%lenergy .or. param%lclose) ncols = ncols + 4 ! cb_GM0, cb_dGM, cb_R0, cb_dR
       if (param%lrotation) ncols = ncols + 5 ! cb_Ip, cb_rot, cb_rotphase, cb_L0, cb_dL
       if (lenergy_cols) ncols = ncols + 11 ! KE_orbit..GMescape, L_orbit, L_rot, L_escape
@@ -282,14 +314,16 @@ contains
       if (param%lmtiny_pl) then
          c = c + 1; call schema%set_col(c, "nplm", ARROW_INT32)
       end if
-      if (lringmoons) then
-         c = c + 1; call schema%set_col(c, "nseed",       ARROW_INT32)
-         c = c + 1; call schema%set_col(c, "seed_offset", ARROW_INT64)
-      end if
+      do k = 1, size(addon_cols)
+         c = c + 1; call schema%set_col(c, trim(addon_cols(k)), merge(ARROW_INT64, ARROW_INT32, addon_bits(k) == 64))
+      end do
       c = c + 1; call schema%set_col(c, "cb_id",     ARROW_INT32)
       c = c + 1; call schema%set_col(c, "cb_Gmass",  s_type)
       c = c + 1; call schema%set_col(c, "cb_mass",   s_type)
       c = c + 1; call schema%set_col(c, "cb_radius", s_type)
+      if (ldensity) then
+         c = c + 1; call schema%set_col(c, "cb_density", s_type)
+      end if
       c = c + 1; call schema%set_col(c, "cb_rb",     v3_type, NDIM)
       c = c + 1; call schema%set_col(c, "cb_vb",     v3_type, NDIM)
       c = c + 1; call schema%set_col(c, "cb_j2rp2",  s_type)
@@ -378,6 +412,26 @@ contains
       c = c + 1; call schema%set_col(c, "L",        v3_type, NDIM)
       c = c + 1; call schema%set_col(c, "GM",       s_type)
    end subroutine build_ledger_schema
+
+
+   subroutine build_run_state_schema(schema)
+      !! author: David A. Minton
+      !!
+      !! Schema of run_state.arrows: one row per output frame with what a run needs, besides the frame itself, to restart
+      !! from that frame exactly: whether the next step starts with a full kick, whether the conservation values have yet
+      !! to be computed, and the state of the random number generator (its size followed by its values, as the SEED
+      !! parameter is written). The time is always double precision, to find the frame exactly.
+      implicit none
+      type(arrow_schema), intent(inout) :: schema
+         !! Schema to build
+
+      call schema%init(5_I4B, "build_run_state_schema")
+      call schema%set_col(1, "frame_id",    ARROW_INT64)
+      call schema%set_col(2, "time",        ARROW_FLOAT64)
+      call schema%set_col(3, "firstkick",   ARROW_INT32)
+      call schema%set_col(4, "firstenergy", ARROW_INT32)
+      call schema%set_col(5, "rng_state",   ARROW_UTF8)
+   end subroutine build_run_state_schema
 
 
    subroutine read_conservation_row(reader, nbody_system, row, call_identifier)
@@ -586,6 +640,78 @@ contains
    end subroutine truncate_by_time
 
 
+   subroutine swiftest_arrow_truncate_by_frame_id(fpath, keep_frames, call_identifier)
+      !! author: David A. Minton
+      !!
+      !! Removes the rows of a stream from the first one whose frame_id is keep_frames or more to the end, so that only the
+      !! rows of the first keep_frames frames (frame_id 0 to keep_frames - 1) remain. The rows must be in frame order; a
+      !! frame may have any number of them. Nothing is done if the stream does not exist. Add-ons cut their streams back
+      !! this way on a restart (swiftest_addon%prepare_restart_output).
+      implicit none
+      character(len=*), intent(in) :: fpath, call_identifier
+         !! Path of the stream file, and identifier of the caller for error messages
+      integer(I8B),     intent(in) :: keep_frames
+         !! Number of frames to keep
+      type(arrow_reader) :: reader
+      integer(I8B) :: nbatches, nrows, b, r, keep
+      integer(I4B) :: ncols
+      integer(I8B), dimension(:), allocatable :: id_col
+      logical :: lexists
+
+      inquire(file=fpath, exist=lexists)
+      if (.not. lexists) return
+      keep = 0_I8B
+      call reader%open(fpath, nbatches, ncols, call_identifier)
+      if (.not. reader%has_col("frame_id")) then
+         call reader%close()
+         write(ERROR_UNIT, *) trim(call_identifier) // ": " // trim(fpath) // " has no frame_id column"
+         call base_util_exit(FAILURE)
+      end if
+      outer: do b = 1_I8B, nbatches
+         call reader%read_batch(b, nrows, call_identifier)
+         if (nrows <= 0_I8B) cycle
+         allocate(id_col(nrows))
+         call reader%get_col("frame_id", id_col, call_identifier)
+         do r = 1_I8B, nrows
+            if (id_col(r) >= keep_frames) then
+               deallocate(id_col)
+               exit outer
+            end if
+            keep = keep + 1_I8B
+         end do
+         deallocate(id_col)
+      end do outer
+      call reader%close()
+      call arrow_io_truncate_rows(fpath, keep, call_identifier)
+   end subroutine swiftest_arrow_truncate_by_frame_id
+
+
+   subroutine addon_frame_columns(nbody_system, names, nbits)
+      !! author: David A. Minton
+      !!
+      !! The integer columns that the system's add-ons add to frames.arrows, in the order of the add-ons
+      !! (swiftest_addon%frame_columns).
+      implicit none
+      class(swiftest_nbody_system),                      intent(in)  :: nbody_system
+         !! Swiftest nbody system object
+      character(len=NAMELEN), dimension(:), allocatable, intent(out) :: names
+         !! Column names
+      integer(I4B),           dimension(:), allocatable, intent(out) :: nbits
+         !! Width of each column, 32 or 64 bits
+      character(len=NAMELEN), dimension(:), allocatable :: slot_names
+      integer(I4B),           dimension(:), allocatable :: slot_bits
+      integer(I4B) :: i
+
+      allocate(names(0), nbits(0))
+      if (.not. allocated(nbody_system%addons)) return
+      do i = 1, size(nbody_system%addons)
+         call nbody_system%addons(i)%item%frame_columns(slot_names, slot_bits)
+         names = [names, slot_names]
+         nbits = [nbits, slot_bits]
+      end do
+   end subroutine addon_frame_columns
+
+
    pure function ledger_names_of(nbody_system) result(names)
       !! author: David A. Minton
       !!
@@ -631,7 +757,7 @@ contains
    end subroutine build_tp_frames_schema
 
 
-   subroutine build_pl_schema(schema, param, pl)
+   subroutine build_pl_schema(schema, param, ldensity, pl)
       !! author: David A. Minton
       !!
       !! Schema of pl_states.arrows: one row per massive body per output frame. Columns for positions/velocities,
@@ -642,6 +768,8 @@ contains
          !! Schema to build
       class(swiftest_parameters), intent(in) :: param
          !! Current run configuration parameters
+      logical, intent(in) :: ldensity
+         !! Whether to include the density next to the radius (see swiftest_storage%larrow_density)
       class(swiftest_pl), optional, intent(in) :: pl
          !! Massive body object whose type supplies any extra state columns
       integer(I4B) :: s_type, v3_type, ncols, c, k, nextra
@@ -653,6 +781,7 @@ contains
 
       ncols = 5 ! id, status, Gmass, mass, rhill
       if (param%lclose) ncols = ncols + 1
+      if (param%lclose .and. ldensity) ncols = ncols + 1
       if (lxv) then
          ncols = ncols + 2
          if (param%lgr_pseudovel) ncols = ncols + 1
@@ -672,6 +801,9 @@ contains
       c = c + 1; call schema%set_col(c, "rhill",  s_type)
       if (param%lclose) then
          c = c + 1; call schema%set_col(c, "radius", s_type)
+         if (ldensity) then
+            c = c + 1; call schema%set_col(c, "density", s_type)
+         end if
       end if
       if (lxv) then
          c = c + 1; call schema%set_col(c, "rh", v3_type, NDIM)
@@ -767,7 +899,7 @@ contains
       integer(I4B) :: s_type, v3_type, ncols, c
 
       call arrow_float_types(param%out_type, s_type, v3_type)
-      ncols = 15
+      ncols = 16
       if (param%lyarkovsky) ncols = ncols + 4
       if (param%ltides) ncols = ncols + 3
 
@@ -788,6 +920,7 @@ contains
       c = c + 1; call schema%set_col(c, "discard_time",         s_type)
       c = c + 1; call schema%set_col(c, "discard_rh",           v3_type, NDIM)
       c = c + 1; call schema%set_col(c, "discard_vh",           v3_type, NDIM)
+      c = c + 1; call schema%set_col(c, "luminosity",           s_type)
       if (param%lyarkovsky) then
          c = c + 1; call schema%set_col(c, "albedo",     s_type)
          c = c + 1; call schema%set_col(c, "emissivity", s_type)
@@ -999,74 +1132,6 @@ contains
    end subroutine build_enc_tp_schema
 
 
-   subroutine build_ring_schema(schema, nbins, param)
-      !! author: David A. Minton
-      !!
-      !! Schema of ring_states.arrows: one row per output frame with the Ringmoons ring's radial profiles as fixed-size
-      !! list columns, plus Schach Yarkovsky columns when that model is enabled.
-      implicit none
-      type(arrow_schema), intent(inout) :: schema
-         !! Schema to build
-      integer(I4B), intent(in) :: nbins
-         !! Number of ring radial bins (length of the list columns)
-      class(swiftest_parameters), intent(in) :: param
-         !! Current run configuration parameters
-      integer(I4B) :: s_type, v3_type, vlist_type, ncols, c
-
-      call arrow_float_types(param%out_type, s_type, v3_type, vlist_type)
-      ncols = 12
-      if (param%lyarkovsky_schach) ncols = ncols + 8
-
-      call schema%init(ncols, "build_ring_schema")
-      c = 0
-      c = c + 1; call schema%set_col(c, "frame_id", ARROW_INT64)
-      c = c + 1; call schema%set_col(c, "time",     s_type)
-      c = c + 1; call schema%set_col(c, "r_inner",  s_type)
-      c = c + 1; call schema%set_col(c, "r_outer",  s_type)
-      c = c + 1; call schema%set_col(c, "r",        vlist_type, nbins)
-      c = c + 1; call schema%set_col(c, "sigma",    vlist_type, nbins)
-      c = c + 1; call schema%set_col(c, "r_p",      vlist_type, nbins)
-      c = c + 1; call schema%set_col(c, "m_p",      vlist_type, nbins)
-      c = c + 1; call schema%set_col(c, "tau",      vlist_type, nbins)
-      c = c + 1; call schema%set_col(c, "nu",       vlist_type, nbins)
-      c = c + 1; call schema%set_col(c, "Q_toomre", vlist_type, nbins)
-      c = c + 1; call schema%set_col(c, "vrel_p",   vlist_type, nbins)
-      if (param%lyarkovsky_schach) then
-         c = c + 1; call schema%set_col(c, "albedo",     s_type)
-         c = c + 1; call schema%set_col(c, "emissivity", s_type)
-         c = c + 1; call schema%set_col(c, "rot_k",      s_type)
-         c = c + 1; call schema%set_col(c, "gamma",      s_type)
-         c = c + 1; call schema%set_col(c, "a_pl",       s_type)
-         c = c + 1; call schema%set_col(c, "obliquity",  s_type)
-         c = c + 1; call schema%set_col(c, "Y_21",       vlist_type, nbins)
-         c = c + 1; call schema%set_col(c, "delta",      vlist_type, nbins)
-      end if
-   end subroutine build_ring_schema
-
-
-   subroutine build_seed_schema(schema, param)
-      !! author: David A. Minton
-      !!
-      !! Schema of seed_states.arrows: one row per Ringmoons satellite seed per output frame.
-      implicit none
-      type(arrow_schema), intent(inout) :: schema
-         !! Schema to build
-      class(swiftest_parameters), intent(in) :: param
-         !! Current run configuration parameters
-      integer(I4B) :: s_type, v3_type
-
-      call arrow_float_types(param%out_type, s_type, v3_type)
-      call schema%init(7_I4B, "build_seed_schema")
-      call schema%set_col(1_I4B, "id",     ARROW_INT32)
-      call schema%set_col(2_I4B, "status", ARROW_INT32)
-      call schema%set_col(3_I4B, "a",      s_type)
-      call schema%set_col(4_I4B, "mass",   s_type)
-      call schema%set_col(5_I4B, "Gmass",  s_type)
-      call schema%set_col(6_I4B, "radius", s_type)
-      call schema%set_col(7_I4B, "rhill",  s_type)
-   end subroutine build_seed_schema
-
-
    subroutine write_c_lm_arrow(filepath, c_lm)
       !! author: David A. Minton
       !!
@@ -1218,6 +1283,7 @@ contains
       integer(I4B), dimension(:), allocatable :: ind, id_col, parent_col, orig_cid_col, disc_cid_col, disc_bid_col
       character(len=NAMELEN), dimension(:), allocatable :: name_col, ptype_col, stat_col, otype_col
       real(DP), dimension(:), allocatable :: otime_col, dtime_col, alb_col, emis_col, rk_col, gam_col, k2_col, q_col, tlag_col
+      real(DP), dimension(:), allocatable :: lum_col
       real(DP), dimension(:,:), allocatable :: orh_col, ovh_col, drh_col, dvh_col
 
       call build_bodies_schema(schema, param)
@@ -1232,6 +1298,7 @@ contains
       allocate(id_col(n), parent_col(n), orig_cid_col(n), disc_cid_col(n), disc_bid_col(n))
       allocate(name_col(n), ptype_col(n), stat_col(n), otype_col(n))
       allocate(otime_col(n), dtime_col(n), orh_col(NDIM, n), ovh_col(NDIM, n), drh_col(NDIM, n), dvh_col(NDIM, n))
+      allocate(lum_col(n))
       if (param%lyarkovsky) allocate(alb_col(n), emis_col(n), rk_col(n), gam_col(n))
       if (param%ltides) allocate(k2_col(n), q_col(n), tlag_col(n))
 
@@ -1252,6 +1319,7 @@ contains
          dtime_col(i)    = reg%info(j)%discard_time
          drh_col(:, i)   = reg%info(j)%discard_rh(:)
          dvh_col(:, i)   = reg%info(j)%discard_vh(:)
+         lum_col(i)      = reg%luminosity(j)
          if (param%lyarkovsky) then
             alb_col(i)  = reg%albedo(j)
             emis_col(i) = reg%emissivity(j)
@@ -1283,6 +1351,7 @@ contains
       c = c + 1; call writer%set_col(c, dtime_col,    "write_bodies_table")
       c = c + 1; call writer%set_col(c, drh_col,      "write_bodies_table")
       c = c + 1; call writer%set_col(c, dvh_col,      "write_bodies_table")
+      c = c + 1; call writer%set_col(c, lum_col,      "write_bodies_table")
       if (param%lyarkovsky) then
          c = c + 1; call writer%set_col(c, alb_col,  "write_bodies_table")
          c = c + 1; call writer%set_col(c, emis_col, "write_bodies_table")
@@ -1316,12 +1385,13 @@ contains
          !! Cut time for restarts
       type(arrow_reader) :: reader
       logical :: lexists, lhas_parent, lhas_ocid, lhas_otype, lhas_otime, lhas_orh, lhas_ovh
-      logical :: lhas_dcid, lhas_dbid, lhas_dtime, lhas_drh, lhas_dvh, lhas_stat, lhas_yark, lhas_tides, lhas_tlag
+      logical :: lhas_dcid, lhas_dbid, lhas_dtime, lhas_drh, lhas_dvh, lhas_stat, lhas_yark, lhas_tides, lhas_tlag, lhas_lum
       integer(I8B) :: nbatches, nrows, b, r
       integer(I4B) :: ncols
       integer(I4B), dimension(:), allocatable :: id_col, parent_col, orig_cid_col, disc_cid_col, disc_bid_col
       character(len=NAMELEN), dimension(:), allocatable :: name_col, ptype_col, stat_col, otype_col
       real(DP), dimension(:), allocatable :: otime_col, dtime_col, alb_col, emis_col, rk_col, gam_col, k2_col, q_col, tlag_col
+      real(DP), dimension(:), allocatable :: lum_col
       real(DP), dimension(:,:), allocatable :: orh_col, ovh_col, drh_col, dvh_col
       type(swiftest_particle_info) :: pinfo
       real(DP) :: tol
@@ -1351,6 +1421,7 @@ contains
                    reader%has_col("rot_k") .and. reader%has_col("gamma")
       lhas_tides  = reader%has_col("k2") .and. reader%has_col("Q")
       lhas_tlag   = reader%has_col("tidal_time_lag")
+      lhas_lum    = reader%has_col("luminosity")
 
       tol = 0.0_DP
       if (present(t_cut_opt)) tol = time_tol(t_cut_opt, param%dt)
@@ -1363,6 +1434,8 @@ contains
          allocate(otime_col(nrows), dtime_col(nrows))
          allocate(orh_col(NDIM, nrows), ovh_col(NDIM, nrows), drh_col(NDIM, nrows), dvh_col(NDIM, nrows))
          allocate(alb_col(nrows), emis_col(nrows), rk_col(nrows), gam_col(nrows), k2_col(nrows), q_col(nrows), tlag_col(nrows))
+         allocate(lum_col(nrows))
+         lum_col = 0.0_DP
 
          parent_col = -1_I4B; orig_cid_col = 0_I4B; disc_cid_col = 0_I4B; disc_bid_col = -1_I4B
          stat_col = "ACTIVE"; otype_col = "Initial conditions"
@@ -1398,6 +1471,7 @@ contains
          end if
 
          if (lhas_tlag) call reader%get_col("tidal_time_lag", tlag_col, "read_bodies_into_registry")
+         if (lhas_lum) call reader%get_col("luminosity", lum_col, "read_bodies_into_registry")
 
          do r = 1_I8B, nrows
             if (present(t_cut_opt)) then
@@ -1417,13 +1491,14 @@ contains
                                  discard_time=dtime_col(r), discard_rh=drh_col(:, r), discard_vh=dvh_col(:, r), &
                                  discard_body_id=disc_bid_col(r), discard_collision_id=disc_cid_col(r))
             call reg%upsert(id_col(r), pinfo, albedo=alb_col(r), emissivity=emis_col(r), &
-                            rot_k=rk_col(r), gamma=gam_col(r), k2=k2_col(r), Q=q_col(r), tlag=tlag_col(r))
+                            rot_k=rk_col(r), gamma=gam_col(r), k2=k2_col(r), Q=q_col(r), tlag=tlag_col(r), &
+                            luminosity=lum_col(r))
          end do
 
          deallocate(id_col, parent_col, orig_cid_col, disc_cid_col, disc_bid_col)
          deallocate(name_col, ptype_col, stat_col, otype_col)
          deallocate(otime_col, dtime_col, orh_col, ovh_col, drh_col, dvh_col)
-         deallocate(alb_col, emis_col, rk_col, gam_col, k2_col, q_col, tlag_col)
+         deallocate(alb_col, emis_col, rk_col, gam_col, k2_col, q_col, tlag_col, lum_col)
       end do
 
       call reader%close()
@@ -1514,6 +1589,111 @@ contains
    ! Output initialization & RESTART preparation
    ! =========================================================================
 
+   subroutine read_param_echo(fpath, keys, values, n)
+      !! author: David A. Minton
+      !!
+      !! Reads the key-value lines of a parameter echo written by the solver. n is 0 if the file is not there.
+      implicit none
+      character(len=*), intent(in) :: fpath
+         !! The parameter echo to read
+      character(len=NAMELEN), dimension(:), allocatable, intent(out) :: keys
+         !! The keys, upper case as the solver writes them
+      character(len=STRMAX), dimension(:), allocatable, intent(out) :: values
+         !! The rest of each line, trimmed
+      integer(I4B), intent(out) :: n
+         !! The number of key-value lines read
+      character(len=4096) :: line
+      character(len=NAMELEN), dimension(:), allocatable :: ktmp
+      character(len=STRMAX), dimension(:), allocatable :: vtmp
+      integer(I4B) :: iu, ierr, ifirst
+
+      n = 0
+      allocate(keys(64), values(64))
+      open(newunit=iu, file=fpath, status="old", action="read", iostat=ierr)
+      if (ierr /= 0) return
+      do
+         read(iu, '(A)', iostat=ierr) line
+         if (ierr /= 0) exit
+         line = adjustl(line)
+         if (len_trim(line) == 0 .or. line(1:1) == "!") cycle
+         ifirst = index(line, " ")
+         if (n == size(keys)) then
+            allocate(ktmp(2 * n), vtmp(2 * n))
+            ktmp(1:n) = keys(1:n)
+            vtmp(1:n) = values(1:n)
+            call move_alloc(ktmp, keys)
+            call move_alloc(vtmp, values)
+         end if
+         n = n + 1
+         keys(n) = line(1:ifirst - 1)
+         values(n) = adjustl(line(ifirst:))
+      end do
+      close(iu)
+   end subroutine read_param_echo
+
+
+   subroutine compare_resolved_params(okeys, ovals, nold, new_path, display_unit)
+      !! author: David A. Minton
+      !!
+      !! Warns when a restart runs with other parameters than the run segment it continues, naming each parameter that
+      !! changed, so a restart that is meant to repeat the run bit for bit is not silently changed. Run control (the
+      !! times, the input source, the output cadence) and the run state are left out: a restart changes those as a
+      !! matter of course.
+      implicit none
+      character(len=NAMELEN), dimension(:), intent(in) :: okeys
+         !! The keys of the echo of the run segment this one continues
+      character(len=STRMAX), dimension(:), intent(in) :: ovals
+         !! Their values
+      integer(I4B), intent(in) :: nold
+         !! The number of keys in that echo
+      character(len=*), intent(in) :: new_path
+         !! The echo of this run segment
+      integer(I4B), intent(in) :: display_unit
+         !! Where to write the warning
+      character(len=*), dimension(*), parameter :: IGNORED = [character(len=16) :: &
+         "RESTART", "TSTART", "TSTOP", "IN_TYPE", "NC_IN", "IN_FORM", "CB_IN", "PL_IN", "TP_IN", "OUT_STAT", &
+         "DUMP_CADENCE", "ISTEP_OUT", "SEED", "FIRSTKICK", "FIRSTENERGY", "EORBIT_ORIG", "GMTOT_ORIG", "LTOT_ORIG", &
+         "LORBIT_ORIG", "LROT_ORIG", "LESCAPE", "GMESCAPE", "ECOLLISIONS", "EUNTRACKED"]
+      character(len=NAMELEN), dimension(:), allocatable :: nkeys
+      character(len=STRMAX), dimension(:), allocatable :: nvals
+      character(len=STRMAX) :: oval, nval
+      integer(I4B) :: nnew, i, j
+      logical :: lheader
+
+      call read_param_echo(new_path, nkeys, nvals, nnew)
+      lheader = .false.
+      ! Every key either echo names, once
+      do i = 1, nold + nnew
+         if (i <= nold) then
+            if (any(IGNORED(:) == okeys(i))) cycle
+            oval = ovals(i)
+            nval = "(not set)"
+            do j = 1, nnew
+               if (nkeys(j) == okeys(i)) nval = nvals(j)
+            end do
+            if (oval == nval) cycle
+            call report(okeys(i), oval, nval)
+         else
+            j = i - nold
+            if (any(IGNORED(:) == nkeys(j)) .or. any(okeys(1:nold) == nkeys(j))) cycle
+            call report(nkeys(j), "(not set)", nvals(j))
+         end if
+      end do
+      if (lheader) write(display_unit, '(A)') "   The run from here on will differ from one that kept the old values."
+
+      contains
+
+         subroutine report(key, before, after)
+            character(len=*), intent(in) :: key, before, after
+            if (.not. lheader) then
+               write(display_unit, '(A)') "Warning: this restart runs with other parameters than the run it continues:"
+               lheader = .true.
+            end if
+            write(display_unit, '(4A)') "   " // trim(key) // ": ", trim(before), " -> ", trim(after)
+         end subroutine report
+   end subroutine compare_resolved_params
+
+
    subroutine swiftest_arrow_initialize_output(nbody_system, system_history, param)
       !! author: David A. Minton
       !!
@@ -1528,7 +1708,12 @@ contains
          !! Current run configuration parameters
       type(arrow_schema) :: schema
       character(len=:), allocatable :: outdir, frames_path
-      logical :: ldir_exists, lringmoons
+      logical :: ldir_exists
+      character(len=NAMELEN), dimension(:), allocatable :: addon_cols
+      integer(I4B), dimension(:), allocatable :: addon_bits
+      character(len=NAMELEN), dimension(:), allocatable :: prev_keys
+      character(len=STRMAX), dimension(:), allocatable :: prev_vals
+      integer(I4B) :: nprev
 #ifdef COARRAY
       character(len=32) :: part_suffix
 #endif
@@ -1537,16 +1722,17 @@ contains
       frames_path = join_path(outdir, "frames.arrows")
       inquire(file=frames_path, exist=ldir_exists)
 
-      lringmoons = associated(ringmoons_addon_of(nbody_system))
+      call addon_frame_columns(nbody_system, addon_cols, addon_bits)
 
       system_history%arrow_frame_count = 0_I8B
       system_history%arrow_pl_offset   = 0_I8B
       system_history%arrow_tp_offset   = 0_I8B
-      system_history%arrow_seed_offset = 0_I8B
       system_history%larrow_restart_prepared = .false.
       ! New runs keep the conservation values out of frames.arrows. A restart from older output may switch this back on
       ! (swiftest_arrow_prepare_restart)
       system_history%larrow_frames_energy = .false.
+      ! New runs save the densities. A restart from older output may switch this off (swiftest_arrow_prepare_restart)
+      system_history%larrow_density = .true.
 
 #ifdef COARRAY
       if (this_image() == 1 .or. .not. param%lcoarray) then
@@ -1578,8 +1764,10 @@ contains
                end if
             end if
 
-            call build_frames_schema(schema, param, lringmoons, lenergy_cols=.false.)
+            call build_frames_schema(schema, param, addon_cols, addon_bits, lenergy_cols=.false., ldensity=.true.)
             call init_empty_stream(frames_path, schema, "init frames.arrows")
+            call build_run_state_schema(schema)
+            call init_empty_stream(join_path(outdir, "run_state.arrows"), schema, "init run_state.arrows")
 
             if (param%lenergy) then
                call build_conservation_schema(schema, param)
@@ -1590,9 +1778,9 @@ contains
 
             ! The body type sets any extra per-body state columns, and appended batches must match this schema
             if (allocated(nbody_system%pl)) then
-               call build_pl_schema(schema, param, nbody_system%pl)
+               call build_pl_schema(schema, param, .true., nbody_system%pl)
             else
-               call build_pl_schema(schema, param)
+               call build_pl_schema(schema, param, .true.)
             end if
             call init_empty_stream(join_path(outdir, "pl_states.arrows"), schema, "init pl_states.arrows")
 
@@ -1621,12 +1809,16 @@ contains
                call build_enc_tp_schema(schema, param)
                call init_empty_stream(join_path(outdir, "encounter_tp_states.arrows"), schema, "init encounter_tp_states.arrows")
             end if
-            if (lringmoons) then
-               call build_seed_schema(schema, param)
-               call init_empty_stream(join_path(outdir, "seed_states.arrows"), schema, "init seed_states.arrows")
-            end if
+            ! The add-ons start their own streams once they are initialized (swiftest_addon%initialize_output)
             call schema%destroy()
          end if
+         ! The parameters this run segment was made with, every default filled in, as the solver understood them. A
+         ! restart that runs with other parameters than the run it continues says which
+         nprev = 0
+         if (param%lrestart) call read_param_echo(join_path(outdir, "param.resolved.in"), prev_keys, prev_vals, nprev)
+         call param%dump(join_path(outdir, "param.resolved.in"))
+         if (nprev > 0) call compare_resolved_params(prev_keys, prev_vals, nprev, join_path(outdir, "param.resolved.in"), &
+                                                     param%display_unit)
 #ifdef COARRAY
       end if
       if (param%lcoarray) then
@@ -1648,29 +1840,6 @@ contains
    end subroutine swiftest_arrow_initialize_output
 
 
-   subroutine swiftest_arrow_initialize_ring_output(ring, param)
-      !! author: David A. Minton
-      !!
-      !! Initializes `ring_states.arrows` once `ring%nbins` is known on new Ringmoons runs.
-      implicit none
-      class(ringmoons_ring),      intent(in) :: ring
-         !! Ringmoons ring object
-      class(swiftest_parameters), intent(in) :: param
-         !! Current run configuration parameters
-      type(arrow_schema) :: schema
-      character(len=:), allocatable :: rpath
-
-      if (param%lrestart .or. ring%nbins <= 0) return
-#ifdef COARRAY
-      if (param%lcoarray .and. this_image() /= 1) return
-#endif
-      rpath = join_path(trim(adjustl(param%outfile)), "ring_states.arrows")
-      call build_ring_schema(schema, ring%nbins, param)
-      call init_empty_stream(rpath, schema, "init ring_states.arrows")
-      call schema%destroy()
-   end subroutine swiftest_arrow_initialize_ring_output
-
-
    subroutine swiftest_arrow_prepare_restart(nbody_system, system_history, param)
       !! author: David A. Minton
       !!
@@ -1685,14 +1854,15 @@ contains
          !! Current run configuration parameters
       character(len=:), allocatable :: outdir, fpath
       type(arrow_reader) :: reader
-      logical :: lexists, lhas_seed
-      integer(I8B) :: nbatches, nrows, b, r, keep_frames, keep_pl, keep_tp, keep_seed
+      logical :: lexists
+      integer(I8B) :: nbatches, nrows, b, r, keep_frames, keep_pl, keep_tp
       integer(I8B) :: keep_coll, keep_coll_bodies, keep_closest, keep_ef, keep_epl, keep_etp
       integer(I4B) :: ncols, max_cid
       real(DP) :: tol, tcut
       real(DP), dimension(:), allocatable :: t_col
-      integer(I4B), dimension(:), allocatable :: npl_col, ntp_col, nseed_col, cid_col, nafter_col
-      integer(I8B), dimension(:), allocatable :: pl_off_col, tp_off_col, seed_off_col, after_off_col
+      integer(I4B), dimension(:), allocatable :: npl_col, ntp_col, cid_col, nafter_col
+      integer(I8B), dimension(:), allocatable :: pl_off_col, tp_off_col, after_off_col
+      integer(I4B) :: ia
 #ifdef COARRAY
       character(len=32) :: part_suffix
       integer(I8B) :: keep_tp_frames, keep_tp_local
@@ -1712,13 +1882,13 @@ contains
          keep_frames = 0_I8B
          keep_pl     = 0_I8B
          keep_tp     = 0_I8B
-         keep_seed   = 0_I8B
          inquire(file=fpath, exist=lexists)
          if (lexists) then
             call reader%open(fpath, nbatches, ncols, "prepare_restart frames")
-            lhas_seed = reader%has_col("nseed") .and. reader%has_col("seed_offset")
             ! Output from before conservation.arrows existed keeps its conservation values in frames.arrows
             system_history%larrow_frames_energy = reader%has_col("KE_orbit")
+            ! Output from before the densities were saved has none, in any of the streams
+            system_history%larrow_density = reader%has_col("cb_density")
             outer_frames: do b = 1_I8B, nbatches
                call reader%read_batch(b, nrows, "prepare_restart frames")
                if (nrows <= 0_I8B) cycle
@@ -1728,25 +1898,17 @@ contains
                call reader%get_col("ntp",       ntp_col,    "prepare_restart frames")
                call reader%get_col("pl_offset", pl_off_col, "prepare_restart frames")
                call reader%get_col("tp_offset", tp_off_col, "prepare_restart frames")
-               if (lhas_seed) then
-                  allocate(nseed_col(nrows), seed_off_col(nrows))
-                  call reader%get_col("nseed",       nseed_col,    "prepare_restart frames")
-                  call reader%get_col("seed_offset", seed_off_col, "prepare_restart frames")
-               end if
                do r = 1_I8B, nrows
                   if (t_col(r) < tcut - tol) then
                      keep_frames = keep_frames + 1_I8B
                      keep_pl     = pl_off_col(r) + int(npl_col(r), I8B)
                      keep_tp     = tp_off_col(r) + int(ntp_col(r), I8B)
-                     if (lhas_seed) keep_seed = seed_off_col(r) + int(nseed_col(r), I8B)
                   else
                      deallocate(t_col, npl_col, ntp_col, pl_off_col, tp_off_col)
-                     if (lhas_seed) deallocate(nseed_col, seed_off_col)
                      exit outer_frames
                   end if
                end do
                deallocate(t_col, npl_col, ntp_col, pl_off_col, tp_off_col)
-               if (lhas_seed) deallocate(nseed_col, seed_off_col)
             end do outer_frames
             call reader%close()
 
@@ -1754,11 +1916,11 @@ contains
          end if
          call truncate_by_time(join_path(outdir, "conservation.arrows"), tcut, tol, "truncate conservation.arrows")
          call truncate_by_time(join_path(outdir, "ledger.arrows"), tcut, tol, "truncate ledger.arrows")
+         call truncate_by_time(join_path(outdir, "run_state.arrows"), tcut, tol, "truncate run_state.arrows")
 
          system_history%arrow_frame_count = keep_frames
          system_history%arrow_pl_offset   = keep_pl
          system_history%arrow_tp_offset   = keep_tp
-         system_history%arrow_seed_offset = keep_seed
 
          fpath = join_path(outdir, "pl_states.arrows")
          inquire(file=fpath, exist=lexists)
@@ -1770,13 +1932,12 @@ contains
             if (lexists) call arrow_io_truncate_rows(fpath, keep_tp, "truncate tp_states.arrows")
          end if
 
-         fpath = join_path(outdir, "ring_states.arrows")
-         inquire(file=fpath, exist=lexists)
-         if (lexists) call arrow_io_truncate_rows(fpath, keep_frames, "truncate ring_states.arrows")
-
-         fpath = join_path(outdir, "seed_states.arrows")
-         inquire(file=fpath, exist=lexists)
-         if (lexists) call arrow_io_truncate_rows(fpath, keep_seed, "truncate seed_states.arrows")
+         ! The add-ons cut their own streams back to the same frames
+         if (allocated(nbody_system%addons)) then
+            do ia = 1, size(nbody_system%addons)
+               call nbody_system%addons(ia)%item%prepare_restart_output(nbody_system, keep_frames, param)
+            end do
+         end if
 
          ! 2. Truncate collisions.arrows & collision_bodies.arrows to time <= tstart + tol
          fpath = join_path(outdir, "collisions.arrows")
@@ -1939,9 +2100,9 @@ contains
       !! author: David A. Minton
       !!
       !! Flushes all buffered snapshots in `system_history` as contiguous Arrow RecordBatches
-      !! into `<param%outfile>/frames.arrows`, `pl_states.arrows`, `tp_states.arrows`,
-      !! `ring_states.arrows`, `seed_states.arrows`, `conservation.arrows`, and `ledger.arrows`, and atomically refreshes
-      !! `bodies.arrows`.
+      !! into `<param%outfile>/frames.arrows`, `pl_states.arrows`, `tp_states.arrows`, `conservation.arrows`, and
+      !! `ledger.arrows`, and atomically refreshes `bodies.arrows`. Each add-on first writes its own streams for the same
+      !! frames (swiftest_addon%dump_output).
       implicit none
       class(swiftest_storage),      target, intent(inout)   :: system_history
          !! Stored snapshot history of the nbody system
@@ -1953,16 +2114,21 @@ contains
       type(arrow_schema) :: schema
       type(arrow_writer) :: writer
       character(len=:), allocatable :: outdir, rpath
-      integer(I4B) :: nf, iframe, i, j, c, nbins, npl_f, ntp_f, nseed_f
-      integer(I8B) :: tot_pl, tot_tp, tot_seed, pos_pl, pos_tp, pos_seed
-      logical :: lringmoons, lxv, lel, lr_exists
+      integer(I4B) :: nf, iframe, i, j, c, npl_f, ntp_f
+      integer(I8B) :: tot_pl, tot_tp, pos_pl, pos_tp
+      logical :: lxv, lel, ladd_writer
       integer(I4B), dimension(:), allocatable :: ind
-      class(ringmoons_addon), pointer :: rm
+      ! Add-ons: the integer columns they add to frames.arrows, and their values for each frame
+      character(len=NAMELEN), dimension(:), allocatable :: addon_cols, slot_cols
+      integer(I4B), dimension(:), allocatable :: addon_bits, slot_bits
+      integer(I8B), dimension(:,:), allocatable :: addon_vals
+      integer(I4B) :: ia, nslots, ka
+      class(swiftest_addon), pointer :: addon_ptr
 
       ! Frame-level buffers
-      integer(I8B), dimension(:), allocatable :: f_id, f_pl_off, f_tp_off, f_seed_off
-      integer(I4B), dimension(:), allocatable :: f_npl, f_ntp, f_nplm, f_nseed, f_cb_id
-      real(DP), dimension(:), allocatable :: f_time, f_cb_Gmass, f_cb_mass, f_cb_radius, f_cb_rotphase
+      integer(I8B), dimension(:), allocatable :: f_id, f_pl_off, f_tp_off
+      integer(I4B), dimension(:), allocatable :: f_npl, f_ntp, f_nplm, f_cb_id
+      real(DP), dimension(:), allocatable :: f_time, f_cb_Gmass, f_cb_mass, f_cb_radius, f_cb_density, f_cb_rotphase
       real(DP), dimension(:), allocatable :: f_cb_j2, f_cb_j4, f_cb_GM0, f_cb_dGM, f_cb_R0, f_cb_dR
       real(DP), dimension(:), allocatable :: f_ke_orb, f_ke_rot, f_pe, f_be, f_te, f_ecoll, f_euntr, f_gmesc, f_gmbod
       real(DP), dimension(:,:), allocatable :: f_cb_rb, f_cb_vb, f_cb_Ip, f_cb_rot, f_cb_L0, f_cb_dL
@@ -1977,10 +2143,13 @@ contains
       real(DP), dimension(:,:), allocatable :: l_L
       character(len=NAMELEN), dimension(:), allocatable :: l_name
       logical :: lc_exists
+      ! Run state rows (one per frame)
+      integer(I4B), dimension(:), allocatable :: rs_kick, rs_energy
+      character(len=STRMAX), dimension(:), allocatable :: rs_rng
 
       ! Massive-body buffers
       integer(I4B), dimension(:), allocatable :: p_id, p_stat
-      real(DP), dimension(:), allocatable :: p_Gmass, p_mass, p_rhill, p_rad
+      real(DP), dimension(:), allocatable :: p_Gmass, p_mass, p_rhill, p_rad, p_dens
       real(DP), dimension(:,:), allocatable :: p_rh, p_vh, p_pvh, p_Ip, p_rot
       real(DP), dimension(:), allocatable :: p_a, p_e, p_inc, p_capom, p_omega, p_capm, p_varpi, p_lam, p_f, p_cape, p_capf
       ! Extra per-body state values of an extended massive body type (one column each), and a body object of that type
@@ -1993,11 +2162,6 @@ contains
       real(DP), dimension(:,:), allocatable :: t_rh, t_vh, t_pvh
       real(DP), dimension(:), allocatable :: t_a, t_e, t_inc, t_capom, t_omega, t_capm, t_varpi, t_lam, t_f, t_cape, t_capf
 
-      ! Ringmoons buffers
-      real(DP), dimension(:), allocatable :: r_inner, r_outer, r_alb, r_emis, r_rk, r_gam, r_apl, r_obl
-      real(DP), dimension(:,:), allocatable :: r_r, r_sig, r_rp, r_mp, r_tau, r_nu, r_Q, r_vrel, r_Y21, r_del
-      integer(I4B), dimension(:), allocatable :: s_id, s_stat
-      real(DP), dimension(:), allocatable :: s_a, s_mass, s_Gmass, s_rad, s_rhill
 
       real(DP), dimension(NDIM) :: vh_true
       real(DP) :: oa, oe, oinc, ocapom, oomega, ocapm, ovarpi, olam, of, ocape, ocapf
@@ -2016,9 +2180,6 @@ contains
       nf = 0
       tot_pl = 0_I8B
       tot_tp = 0_I8B
-      tot_seed = 0_I8B
-      lringmoons = .false.
-      nbins = 0
 
       do iframe = 1, system_history%iframe
          if (.not. allocated(system_history%frame(iframe)%item)) exit
@@ -2028,12 +2189,6 @@ contains
             tot_pl = tot_pl + int(snap%pl%nbody, I8B)
             tot_tp = tot_tp + int(snap%tp%nbody, I8B)
             if (.not. allocated(pl_type) .and. allocated(snap%pl)) allocate(pl_type, mold=snap%pl)
-            rm => ringmoons_addon_of(snap)
-            if (associated(rm)) then
-               lringmoons = .true.
-               if (allocated(rm%ring)) nbins = max(nbins, rm%ring%nbins)
-               if (allocated(rm%seed)) tot_seed = tot_seed + int(rm%seed%nbody, I8B)
-            end if
          end select
       end do
 
@@ -2053,10 +2208,10 @@ contains
 
       ! Allocate frame arrays
       allocate(f_id(nf), f_time(nf), f_npl(nf), f_ntp(nf), f_pl_off(nf), f_tp_off(nf))
-      allocate(f_cb_id(nf), f_cb_Gmass(nf), f_cb_mass(nf), f_cb_radius(nf))
+      allocate(rs_kick(nf), rs_energy(nf), rs_rng(nf))
+      allocate(f_cb_id(nf), f_cb_Gmass(nf), f_cb_mass(nf), f_cb_radius(nf), f_cb_density(nf))
       allocate(f_cb_rb(NDIM, nf), f_cb_vb(NDIM, nf), f_cb_j2(nf), f_cb_j4(nf))
       if (param%lmtiny_pl) allocate(f_nplm(nf))
-      if (lringmoons) allocate(f_nseed(nf), f_seed_off(nf))
       if (param%lenergy .or. param%lclose) allocate(f_cb_GM0(nf), f_cb_dGM(nf), f_cb_R0(nf), f_cb_dR(nf))
       if (param%lrotation) then
          allocate(f_cb_Ip(NDIM, nf), f_cb_rot(NDIM, nf), f_cb_rotphase(nf), f_cb_L0(NDIM, nf), f_cb_dL(NDIM, nf))
@@ -2074,7 +2229,7 @@ contains
       ! Allocate ragged pl buffers
       if (tot_pl > 0_I8B) then
          allocate(p_id(tot_pl), p_stat(tot_pl), p_Gmass(tot_pl), p_mass(tot_pl), p_rhill(tot_pl))
-         if (param%lclose) allocate(p_rad(tot_pl))
+         if (param%lclose) allocate(p_rad(tot_pl), p_dens(tot_pl))
          if (lxv) then
             allocate(p_rh(NDIM, tot_pl), p_vh(NDIM, tot_pl))
             if (param%lgr_pseudovel) allocate(p_pvh(NDIM, tot_pl))
@@ -2102,25 +2257,47 @@ contains
          end if
       end if
 
-      ! Allocate ring & seed buffers
-      if (lringmoons .and. nbins > 0) then
-         allocate(r_inner(nf), r_outer(nf))
-         allocate(r_r(nbins, nf), r_sig(nbins, nf), r_rp(nbins, nf), r_mp(nbins, nf))
-         allocate(r_tau(nbins, nf), r_nu(nbins, nf), r_Q(nbins, nf), r_vrel(nbins, nf))
-         if (param%lyarkovsky_schach) then
-            allocate(r_alb(nf), r_emis(nf), r_rk(nf), r_gam(nf), r_apl(nf), r_obl(nf))
-            allocate(r_Y21(nbins, nf), r_del(nbins, nf))
+
+      ! The add-ons write their streams for these frames, and give their values of the columns they add to frames.arrows.
+      ! An add-on on the live system keeps any running counts across dumps; without one, its copy on the first frame does
+      allocate(addon_cols(0), addon_bits(0))
+      nslots = 0
+      select type(snap => system_history%frame(1)%item)
+      class is (swiftest_nbody_system)
+         call addon_frame_columns(snap, addon_cols, addon_bits)
+         if (allocated(snap%addons)) nslots = size(snap%addons)
+      end select
+      allocate(addon_vals(nf, size(addon_cols)))
+      addon_vals(:,:) = 0_I8B
+      ladd_writer = .true.
+#ifdef COARRAY
+      ladd_writer = (this_image() == 1 .or. .not. param%lcoarray)
+#endif
+      ka = 0
+      do ia = 1, nslots
+         nullify(addon_ptr)
+         if (present(nbody_system_live)) then
+            if (allocated(nbody_system_live%addons)) then
+               if (ia <= size(nbody_system_live%addons)) addon_ptr => nbody_system_live%addons(ia)%item
+            end if
          end if
-      end if
-      if (lringmoons .and. tot_seed > 0_I8B) then
-         allocate(s_id(tot_seed), s_stat(tot_seed), s_a(tot_seed), s_mass(tot_seed), &
-                  s_Gmass(tot_seed), s_rad(tot_seed), s_rhill(tot_seed))
-      end if
+         if (.not. associated(addon_ptr)) then
+            select type(snap => system_history%frame(1)%item)
+            class is (swiftest_nbody_system)
+               addon_ptr => snap%addons(ia)%item
+            end select
+         end if
+         call addon_ptr%frame_columns(slot_cols, slot_bits)
+         if (ladd_writer) then
+            call addon_ptr%dump_output(system_history, ia, nf, system_history%arrow_frame_count, &
+                                       addon_vals(:, ka + 1:ka + size(slot_cols)), param)
+         end if
+         ka = ka + size(slot_cols)
+      end do
 
       ! Pack all frames
       pos_pl = 0_I8B
       pos_tp = 0_I8B
-      pos_seed = 0_I8B
 
       do iframe = 1, nf
          select type(snap => system_history%frame(iframe)%item)
@@ -2129,6 +2306,13 @@ contains
             ntp_f = snap%tp%nbody
             f_id(iframe)     = system_history%arrow_frame_count + int(iframe - 1, I8B)
             f_time(iframe)   = snap%t
+            rs_kick(iframe)   = merge(1_I4B, 0_I4B, snap%lfirstkick_state)
+            rs_energy(iframe) = merge(1_I4B, 0_I4B, snap%lfirstenergy_state)
+            if (allocated(snap%rng_state)) then
+               write(rs_rng(iframe), '(I0,*(1X,I0))') size(snap%rng_state), snap%rng_state(:)
+            else
+               rs_rng(iframe) = ""
+            end if
             f_npl(iframe)    = npl_f
             f_ntp(iframe)    = ntp_f
             f_pl_off(iframe) = system_history%arrow_pl_offset + pos_pl
@@ -2139,6 +2323,7 @@ contains
             f_cb_Gmass(iframe)  = snap%cb%Gmass
             f_cb_mass(iframe)   = snap%cb%mass
             f_cb_radius(iframe) = snap%cb%radius
+            f_cb_density(iframe) = snap%cb%density
             f_cb_rb(:, iframe)  = snap%cb%rb(:)
             f_cb_vb(:, iframe)  = snap%cb%vb(:)
             f_cb_j2(iframe)     = snap%cb%j2rp2
@@ -2189,7 +2374,10 @@ contains
                   p_Gmass(pos_pl) = snap%pl%Gmass(j)
                   p_mass(pos_pl)  = snap%pl%mass(j)
                   p_rhill(pos_pl) = snap%pl%rhill(j)
-                  if (param%lclose) p_rad(pos_pl) = snap%pl%radius(j)
+                  if (param%lclose) then
+                     p_rad(pos_pl)  = snap%pl%radius(j)
+                     p_dens(pos_pl) = snap%pl%density(j)
+                  end if
                   do k = 1, nextra
                      p_extra(pos_pl, k) = snap%pl%get_extra_state(k, j)
                   end do
@@ -2276,64 +2464,16 @@ contains
                deallocate(ind)
             end if
 
-            ! Pack ring & seeds if ringmoons
-            if (lringmoons) then
-               rm => ringmoons_addon_of(snap)
-               if (associated(rm)) then
-                  nseed_f = 0
-                  if (allocated(rm%seed)) nseed_f = rm%seed%nbody
-                  f_nseed(iframe)    = nseed_f
-                  f_seed_off(iframe) = system_history%arrow_seed_offset + pos_seed
-
-                  if (allocated(rm%ring) .and. nbins > 0) then
-                     r_inner(iframe)   = rm%ring%r_inner
-                     r_outer(iframe)   = rm%ring%r_outer
-                     r_r(:, iframe)    = rm%ring%r(1:nbins)
-                     r_sig(:, iframe)  = rm%ring%sigma(1:nbins)
-                     r_rp(:, iframe)   = rm%ring%r_p(1:nbins)
-                     r_mp(:, iframe)   = rm%ring%m_p(1:nbins)
-                     r_tau(:, iframe)  = rm%ring%tau(1:nbins)
-                     r_nu(:, iframe)   = rm%ring%nu(1:nbins)
-                     r_Q(:, iframe)    = rm%ring%Q(1:nbins)
-                     r_vrel(:, iframe) = rm%ring%vrel_p(1:nbins)
-                     if (param%lyarkovsky_schach) then
-                        r_alb(iframe)    = rm%ring%albedo
-                        r_emis(iframe)   = rm%ring%emissivity
-                        r_rk(iframe)     = rm%ring%rot_k
-                        r_gam(iframe)    = rm%ring%gamma
-                        r_apl(iframe)    = rm%ring%a_pl
-                        r_obl(iframe)    = rm%ring%obliquity
-                        r_Y21(:, iframe) = rm%ring%Y_21(1:nbins)
-                        r_del(:, iframe) = rm%ring%delta(1:nbins)
-                     end if
-                  end if
-
-                  if (nseed_f > 0) then
-                     call util_sort(rm%seed%id(1:nseed_f), ind)
-                     do i = 1, nseed_f
-                        j = ind(i)
-                        pos_seed = pos_seed + 1_I8B
-                        s_id(pos_seed)    = rm%seed%id(j)
-                        s_stat(pos_seed)  = rm%seed%status(j)
-                        s_a(pos_seed)     = rm%seed%a(j)
-                        s_mass(pos_seed)  = rm%seed%mass(j)
-                        s_Gmass(pos_seed) = rm%seed%Gmass(j)
-                        s_rad(pos_seed)   = rm%seed%radius(j)
-                        s_rhill(pos_seed) = rm%seed%rhill(j)
-                     end do
-                     deallocate(ind)
-                  end if
-               end if
-            end if
          end select
          deallocate(system_history%frame(iframe)%item)
       end do
 
-      ! Write frames.arrows, pl_states.arrows, ring_states.arrows, seed_states.arrows (image 1 in Coarray)
+      ! Write frames.arrows and pl_states.arrows (image 1 in Coarray)
 #ifdef COARRAY
       if (this_image() == 1 .or. .not. param%lcoarray) then
 #endif
-         call build_frames_schema(schema, param, lringmoons, param%lenergy .and. system_history%larrow_frames_energy)
+         call build_frames_schema(schema, param, addon_cols, addon_bits, &
+                                  param%lenergy .and. system_history%larrow_frames_energy, system_history%larrow_density)
          call writer%open(join_path(outdir, "frames.arrows"), schema, lappend=.true., call_identifier="dump frames.arrows")
          call writer%begin_batch(int(nf, I8B), "dump frames.arrows")
          c = 0
@@ -2346,14 +2486,20 @@ contains
          if (param%lmtiny_pl) then
             c = c + 1; call writer%set_col(c, f_nplm, "dump frames.arrows")
          end if
-         if (lringmoons) then
-            c = c + 1; call writer%set_col(c, f_nseed,    "dump frames.arrows")
-            c = c + 1; call writer%set_col(c, f_seed_off, "dump frames.arrows")
-         end if
+         do ka = 1, size(addon_cols)
+            if (addon_bits(ka) == 64) then
+               c = c + 1; call writer%set_col(c, addon_vals(:, ka), "dump frames.arrows")
+            else
+               c = c + 1; call writer%set_col(c, int(addon_vals(:, ka), I4B), "dump frames.arrows")
+            end if
+         end do
          c = c + 1; call writer%set_col(c, f_cb_id,     "dump frames.arrows")
          c = c + 1; call writer%set_col(c, f_cb_Gmass,  "dump frames.arrows")
          c = c + 1; call writer%set_col(c, f_cb_mass,   "dump frames.arrows")
          c = c + 1; call writer%set_col(c, f_cb_radius, "dump frames.arrows")
+         if (system_history%larrow_density) then
+            c = c + 1; call writer%set_col(c, f_cb_density, "dump frames.arrows")
+         end if
          c = c + 1; call writer%set_col(c, f_cb_rb,     "dump frames.arrows")
          c = c + 1; call writer%set_col(c, f_cb_vb,     "dump frames.arrows")
          c = c + 1; call writer%set_col(c, f_cb_j2,     "dump frames.arrows")
@@ -2443,8 +2589,22 @@ contains
             end if
          end if
 
+         ! The run state of each frame, for restarting from it
+         rpath = join_path(outdir, "run_state.arrows")
+         inquire(file=rpath, exist=lc_exists)
+         call build_run_state_schema(schema)
+         call writer%open(rpath, schema, lappend=lc_exists, call_identifier="dump run_state.arrows")
+         call writer%begin_batch(int(nf, I8B), "dump run_state.arrows")
+         call writer%set_col(1, f_id,      "dump run_state.arrows")
+         call writer%set_col(2, f_time,    "dump run_state.arrows")
+         call writer%set_col(3, rs_kick,   "dump run_state.arrows")
+         call writer%set_col(4, rs_energy, "dump run_state.arrows")
+         call writer%set_col(5, rs_rng,    "dump run_state.arrows")
+         call writer%write_batch("dump run_state.arrows")
+         call writer%close("dump run_state.arrows")
+
          if (tot_pl > 0_I8B) then
-            call build_pl_schema(schema, param, pl_type)
+            call build_pl_schema(schema, param, system_history%larrow_density, pl_type)
             call writer%open(join_path(outdir, "pl_states.arrows"), schema, lappend=.true., call_identifier="dump pl_states.arrows")
             call writer%begin_batch(tot_pl, "dump pl_states.arrows")
             c = 0
@@ -2455,6 +2615,9 @@ contains
             c = c + 1; call writer%set_col(c, p_rhill, "dump pl_states.arrows")
             if (param%lclose) then
                c = c + 1; call writer%set_col(c, p_rad, "dump pl_states.arrows")
+               if (system_history%larrow_density) then
+                  c = c + 1; call writer%set_col(c, p_dens, "dump pl_states.arrows")
+               end if
             end if
             if (lxv) then
                c = c + 1; call writer%set_col(c, p_rh, "dump pl_states.arrows")
@@ -2487,54 +2650,6 @@ contains
             call writer%close("dump pl_states.arrows")
          end if
 
-         if (lringmoons .and. nbins > 0) then
-            rpath = join_path(outdir, "ring_states.arrows")
-            call build_ring_schema(schema, nbins, param)
-            inquire(file=rpath, exist=lr_exists)
-            call writer%open(rpath, schema, lappend=lr_exists, call_identifier="dump ring_states.arrows")
-            call writer%begin_batch(int(nf, I8B), "dump ring_states.arrows")
-            c = 0
-            c = c + 1; call writer%set_col(c, f_id,    "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, f_time,  "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_inner, "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_outer, "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_r,     "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_sig,   "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_rp,    "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_mp,    "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_tau,   "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_nu,    "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_Q,     "dump ring_states.arrows")
-            c = c + 1; call writer%set_col(c, r_vrel,  "dump ring_states.arrows")
-            if (param%lyarkovsky_schach) then
-               c = c + 1; call writer%set_col(c, r_alb,  "dump ring_states.arrows")
-               c = c + 1; call writer%set_col(c, r_emis, "dump ring_states.arrows")
-               c = c + 1; call writer%set_col(c, r_rk,   "dump ring_states.arrows")
-               c = c + 1; call writer%set_col(c, r_gam,  "dump ring_states.arrows")
-               c = c + 1; call writer%set_col(c, r_apl,  "dump ring_states.arrows")
-               c = c + 1; call writer%set_col(c, r_obl,  "dump ring_states.arrows")
-               c = c + 1; call writer%set_col(c, r_Y21,  "dump ring_states.arrows")
-               c = c + 1; call writer%set_col(c, r_del,  "dump ring_states.arrows")
-            end if
-            call writer%write_batch("dump ring_states.arrows")
-            call writer%close("dump ring_states.arrows")
-         end if
-
-         if (lringmoons .and. tot_seed > 0_I8B) then
-            call build_seed_schema(schema, param)
-            call writer%open(join_path(outdir, "seed_states.arrows"), schema, lappend=.true., &
-                             call_identifier="dump seed_states.arrows")
-            call writer%begin_batch(tot_seed, "dump seed_states.arrows")
-            call writer%set_col(1_I4B, s_id,    "dump seed_states.arrows")
-            call writer%set_col(2_I4B, s_stat,  "dump seed_states.arrows")
-            call writer%set_col(3_I4B, s_a,     "dump seed_states.arrows")
-            call writer%set_col(4_I4B, s_mass,  "dump seed_states.arrows")
-            call writer%set_col(5_I4B, s_Gmass, "dump seed_states.arrows")
-            call writer%set_col(6_I4B, s_rad,   "dump seed_states.arrows")
-            call writer%set_col(7_I4B, s_rhill, "dump seed_states.arrows")
-            call writer%write_batch("dump seed_states.arrows")
-            call writer%close("dump seed_states.arrows")
-         end if
 #ifdef COARRAY
       end if
 #endif
@@ -2650,7 +2765,6 @@ contains
       system_history%arrow_frame_count = system_history%arrow_frame_count + int(nf, I8B)
       system_history%arrow_pl_offset   = system_history%arrow_pl_offset + tot_pl
       system_history%arrow_tp_offset   = system_history%arrow_tp_offset + tot_tp
-      system_history%arrow_seed_offset = system_history%arrow_seed_offset + tot_seed
 
       call system_history%reset()
    end subroutine swiftest_arrow_dump_storage
@@ -3395,19 +3509,23 @@ contains
       type(arrow_reader) :: reader
       integer(I8B) :: nbatches, nrows, b, cum, lo_g, hi_g, lo_b, hi_b, copied, ncopy, d1, d2
       integer(I4B) :: ncols, k
-      logical :: lhas_mass, lhas_rhill, lhas_rad, lhas_rh, lhas_vh, lhas_pvh, lhas_el, lhas_rot, lhas_stat
+      logical :: lhas_mass, lhas_rhill, lhas_rad, lhas_dens, lhas_rh, lhas_vh, lhas_pvh, lhas_el, lhas_rot, lhas_stat
       integer(I4B), dimension(:), allocatable :: i_buf
       real(DP), dimension(:), allocatable :: r_buf
       real(DP), dimension(:,:), allocatable :: v_buf
+      logical, dimension(:), allocatable :: lderive
 
       lpseudo_found = .false.
       if (npl <= 0) return
+      allocate(lderive(npl))
+      lderive(:) = .true.
 
       call reader%open(filepath, nbatches, ncols, "read_pl_slice")
       lhas_stat  = reader%has_col("status")
       lhas_mass  = reader%has_col("mass")
       lhas_rhill = reader%has_col("rhill")
       lhas_rad   = reader%has_col("radius")
+      lhas_dens  = reader%has_col("density")
       lhas_rh    = reader%has_col("rh")
       lhas_vh    = reader%has_col("vh")
       lhas_pvh   = reader%has_col("gr_pseudo_vh")
@@ -3479,6 +3597,11 @@ contains
             else
                pl%radius(d1:d2) = 0.0_DP
             end if
+            if (lhas_dens) then
+               call reader%get_col("density", r_buf, "read_pl_slice")
+               lderive(d1:d2) = .not. (r_buf(lo_b:hi_b) > 0.0_DP)
+               where (.not. lderive(d1:d2)) pl%density(d1:d2) = r_buf(lo_b:hi_b)
+            end if
          end if
 
          if ((param%in_form == "XV" .or. param%in_form == "XVEL") .and. lhas_rh) then
@@ -3522,6 +3645,15 @@ contains
       end do
 
       call reader%close()
+
+      ! A body without a saved density (output from before densities were saved, or initial conditions that give only
+      ! a radius) has the one its mass and radius imply. A saved density is kept as it is: recomputing it from the
+      ! mass and radius would not give back the same bits, and a restart would not continue the run exactly
+      if (param%lclose) then
+         where (lderive(:) .and. (pl%radius(1:npl) > 0.0_DP))
+            pl%density(1:npl) = pl%mass(1:npl) / (4.0_DP / 3.0_DP * PI * pl%radius(1:npl)**3)
+         end where
+      end if
    end subroutine read_pl_slice
 
 
@@ -3656,6 +3788,7 @@ contains
          if (idx > 0) then
             call cb%info%copy(reg%info(idx))
             call cb%info%set_value(status="ACTIVE")
+            cb%luminosity = reg%luminosity(idx)
             if (param%ltides) then
                cb%k2 = reg%k2(idx)
                cb%Q  = reg%Q(idx)
@@ -3673,6 +3806,7 @@ contains
             if (idx > 0) then
                call pl%info(i)%copy(reg%info(idx))
                call pl%info(i)%set_value(status="ACTIVE")
+               pl%luminosity(i) = reg%luminosity(idx)
                if (param%lyarkovsky) then
                   pl%albedo(i)     = reg%albedo(idx)
                   pl%emissivity(i) = reg%emissivity(idx)
@@ -3798,10 +3932,18 @@ contains
          else
             cb%radius = param%rmin
          end if
-         if (cb%radius > 0.0_DP) then
-            cb%density = cb%mass / (4.0_DP / 3.0_DP * PI * cb%radius**3)
-         else
-            cb%density = 1.0_DP
+         ! A saved density is kept as it is (see read_pl_slice); without one it follows from the mass and radius
+         cb%density = 0.0_DP
+         if (reader%has_col("cb_density")) then
+            call reader%get_col("cb_density", r_buf, "read_frame cb_density")
+            cb%density = r_buf(f_row)
+         end if
+         if (.not. (cb%density > 0.0_DP)) then
+            if (cb%radius > 0.0_DP) then
+               cb%density = cb%mass / (4.0_DP / 3.0_DP * PI * cb%radius**3)
+            else
+               cb%density = 1.0_DP
+            end if
          end if
 
          if (reader%has_col("cb_rb")) then
@@ -4212,183 +4354,6 @@ contains
    end subroutine swiftest_arrow_get_t0_values_system
 
 
-   subroutine swiftest_arrow_read_ring_and_seed(ring, seed, t, dataset_dir, param, reg_opt)
-      !! author: David A. Minton
-      !!
-      !! Reads Ringmoons `ring_states.arrows` and `seed_states.arrows` at time `t` from an Arrow dataset directory.
-      implicit none
-      class(ringmoons_ring),                 intent(inout) :: ring
-         !! Ringmoons ring object that receives the ring state
-      class(ringmoons_seed),                 intent(inout) :: seed
-         !! Ringmoons seed object that receives the seed states
-      real(DP),                              intent(in)    :: t
-         !! Time to read
-      character(len=*),                      intent(in)    :: dataset_dir
-         !! Arrow dataset directory
-      class(swiftest_parameters),            intent(in)    :: param
-         !! Current run configuration parameters
-      type(swiftest_body_registry), optional, intent(in)   :: reg_opt
-         !! Body genealogy registry
-
-      type(arrow_reader) :: reader
-      character(len=:), allocatable :: rpath, fpath, spath
-      logical :: lexists, lfound
-      integer(I8B) :: nbatches, nrows, f_batch, f_row, seed_off, b, cum, lo_g, hi_g, lo_b, hi_b, copied, ncopy, d1, d2
-      integer(I4B) :: ncols, ctype, nbins, nseed, i, idx
-      real(DP) :: found_t
-      integer(I4B), dimension(:), allocatable :: i_buf
-      integer(I8B), dimension(:), allocatable :: i8_buf
-      real(DP), dimension(:), allocatable :: r_buf
-      real(DP), dimension(:,:), allocatable :: m_buf
-
-      ! 1. Read ring_states.arrows (check dataset_dir first, fallback to param%ring_file)
-      rpath = join_path(dataset_dir, "ring_states.arrows")
-      inquire(file=rpath, exist=lexists)
-      if (.not. lexists) then
-         rpath = join_path(trim(adjustl(param%ring_file)), "ring_states.arrows")
-         inquire(file=rpath, exist=lexists)
-      end if
-      if (.not. lexists) then
-         write(ERROR_UNIT, *) "Error reading Arrow Ringmoons dataset: ring_states.arrows not found in ", trim(dataset_dir)
-         call base_util_exit(FAILURE, param%display_unit)
-      end if
-
-      call reader%open(rpath, nbatches, ncols, "arrow_read_ring")
-      if (.not. reader%has_col("r", ctype, nbins) .or. nbins <= 0) then
-         call reader%close()
-         write(ERROR_UNIT, *) "Error reading Arrow ring_states.arrows: invalid ring bin count"
-         call base_util_exit(FAILURE, param%display_unit)
-      end if
-
-      call find_time_row(reader, t, param%dt, f_batch, f_row, found_t, lfrom_end=param%lrestart, lfound=lfound)
-      if (.not. lfound) then
-         call reader%close()
-         write(ERROR_UNIT, *) "Error reading Arrow ring_states.arrows: no time rows found"
-         call base_util_exit(FAILURE, param%display_unit)
-      end if
-
-      call ring%setup(nbins, param)
-      ring%t = found_t
-      nrows = reader%current_nrows
-      allocate(r_buf(nrows), m_buf(nbins, nrows))
-
-      call reader%get_col("r_inner", r_buf, "arrow_read_ring"); ring%r_inner = r_buf(f_row)
-      call reader%get_col("r_outer", r_buf, "arrow_read_ring"); ring%r_outer = r_buf(f_row)
-      call reader%get_col("r",       m_buf, "arrow_read_ring"); ring%r(1:nbins)     = m_buf(:, f_row)
-      call reader%get_col("sigma",   m_buf, "arrow_read_ring"); ring%sigma(1:nbins) = m_buf(:, f_row)
-      call reader%get_col("r_p",     m_buf, "arrow_read_ring"); ring%r_p(1:nbins)   = m_buf(:, f_row)
-      call reader%get_col("m_p",     m_buf, "arrow_read_ring"); ring%m_p(1:nbins)   = m_buf(:, f_row)
-      if (reader%has_col("tau")) then
-         call reader%get_col("tau", m_buf, "arrow_read_ring"); ring%tau(1:nbins) = m_buf(:, f_row)
-      end if
-      if (reader%has_col("nu")) then
-         call reader%get_col("nu", m_buf, "arrow_read_ring"); ring%nu(1:nbins) = m_buf(:, f_row)
-      end if
-      if (reader%has_col("Q_toomre")) then
-         call reader%get_col("Q_toomre", m_buf, "arrow_read_ring"); ring%Q(1:nbins) = m_buf(:, f_row)
-      end if
-      if (reader%has_col("vrel_p")) then
-         call reader%get_col("vrel_p", m_buf, "arrow_read_ring"); ring%vrel_p(1:nbins) = m_buf(:, f_row)
-      end if
-
-      if (param%lyarkovsky_schach) then
-         call reader%get_col("albedo",     r_buf, "arrow_read_ring"); ring%albedo     = r_buf(f_row)
-         call reader%get_col("emissivity", r_buf, "arrow_read_ring"); ring%emissivity = r_buf(f_row)
-         call reader%get_col("rot_k",      r_buf, "arrow_read_ring"); ring%rot_k      = r_buf(f_row)
-         call reader%get_col("gamma",      r_buf, "arrow_read_ring"); ring%gamma      = r_buf(f_row)
-         call reader%get_col("a_pl",       r_buf, "arrow_read_ring"); ring%a_pl       = r_buf(f_row)
-         call reader%get_col("obliquity",  r_buf, "arrow_read_ring"); ring%obliquity  = r_buf(f_row)
-         call reader%get_col("Y_21",       m_buf, "arrow_read_ring"); ring%Y_21(1:nbins)  = m_buf(:, f_row)
-         call reader%get_col("delta",      m_buf, "arrow_read_ring"); ring%delta(1:nbins) = m_buf(:, f_row)
-      end if
-      deallocate(r_buf, m_buf)
-      call reader%close()
-
-      ! 2. Read seed_states.arrows if nseed > 0 in frames.arrows
-      nseed = 0
-      seed_off = 0_I8B
-      fpath = join_path(dataset_dir, "frames.arrows")
-      inquire(file=fpath, exist=lexists)
-      if (lexists) then
-         call reader%open(fpath, nbatches, ncols, "arrow_read_seed frames")
-         if (nbatches > 0_I8B .and. reader%has_col("nseed") .and. reader%has_col("seed_offset")) then
-            call find_time_row(reader, t, param%dt, f_batch, f_row, found_t, lfrom_end=param%lrestart, lfound=lfound)
-            if (lfound) then
-               nrows = reader%current_nrows
-               allocate(i_buf(nrows), i8_buf(nrows))
-               call reader%get_col("nseed",       i_buf,  "arrow_read_seed nseed");       nseed    = i_buf(f_row)
-               call reader%get_col("seed_offset", i8_buf, "arrow_read_seed seed_offset"); seed_off = i8_buf(f_row)
-               deallocate(i_buf, i8_buf)
-            end if
-         end if
-         call reader%close()
-      end if
-
-      call seed%setup(nseed, param)
-      if (nseed <= 0) return
-
-      spath = join_path(dataset_dir, "seed_states.arrows")
-      inquire(file=spath, exist=lexists)
-      if (.not. lexists) return
-
-      call reader%open(spath, nbatches, ncols, "arrow_read_seed")
-      cum    = 0_I8B
-      copied = 0_I8B
-      lo_g   = seed_off
-      hi_g   = seed_off + int(nseed, I8B)
-
-      do b = 1_I8B, nbatches
-         call reader%read_batch(b, nrows, "arrow_read_seed")
-         if (nrows <= 0_I8B) cycle
-         if (cum + nrows <= lo_g) then
-            cum = cum + nrows
-            cycle
-         end if
-         if (cum >= hi_g) exit
-
-         lo_b  = max(1_I8B, lo_g - cum + 1_I8B)
-         hi_b  = min(nrows, hi_g - cum)
-         ncopy = hi_b - lo_b + 1_I8B
-         d1    = copied + 1_I8B
-         d2    = copied + ncopy
-
-         allocate(i_buf(nrows), r_buf(nrows))
-         call reader%get_col("id",     i_buf, "arrow_read_seed"); seed%id(d1:d2)     = i_buf(lo_b:hi_b)
-         call reader%get_col("status", i_buf, "arrow_read_seed"); seed%status(d1:d2) = i_buf(lo_b:hi_b)
-         call reader%get_col("a",      r_buf, "arrow_read_seed"); seed%a(d1:d2)      = r_buf(lo_b:hi_b)
-         call reader%get_col("mass",   r_buf, "arrow_read_seed"); seed%mass(d1:d2)   = r_buf(lo_b:hi_b)
-         call reader%get_col("Gmass",  r_buf, "arrow_read_seed"); seed%Gmass(d1:d2)  = r_buf(lo_b:hi_b)
-         call reader%get_col("radius", r_buf, "arrow_read_seed"); seed%radius(d1:d2) = r_buf(lo_b:hi_b)
-         call reader%get_col("rhill",  r_buf, "arrow_read_seed"); seed%rhill(d1:d2)  = r_buf(lo_b:hi_b)
-         deallocate(i_buf, r_buf)
-
-         copied = copied + ncopy
-         cum = cum + nrows
-         if (copied >= int(nseed, I8B)) exit
-      end do
-      call reader%close()
-
-      do i = 1, nseed
-         if (seed%radius(i) > tiny(1.0_DP)) then
-            seed%density(i) = seed%mass(i) / ((4.0_DP / 3.0_DP) * PI * seed%radius(i)**3)
-         else
-            seed%density(i) = 0.0_DP
-         end if
-         idx = 0
-         if (present(reg_opt)) then
-            if (reg_opt%n > 0) idx = findloc(reg_opt%id(1:reg_opt%n), seed%id(i), dim=1)
-         end if
-         if (idx > 0) then
-            call seed%info(i)%copy(reg_opt%info(idx))
-            call seed%info(i)%set_value(status="ACTIVE")
-         else
-            call seed%info(i)%set_value(particle_type=SEED_TYPE_NAME, status="ACTIVE")
-         end if
-      end do
-      seed%maxid = max(seed%maxid, maxval(seed%id(1:nseed)))
-   end subroutine swiftest_arrow_read_ring_and_seed
-
-
    pure function cb_spin_energy0(nbody_system) result(ke0)
       !! author: David A. Minton
       !!
@@ -4409,5 +4374,102 @@ contains
          if (I0 > 0.0_DP) ke0 = dot_product(cb%L0, cb%L0) / (2 * I0)
       end associate
    end function cb_spin_energy0
+
+
+   subroutine swiftest_arrow_last_frame_time(dataset_dir, t, lfound)
+      !! author: David A. Minton
+      !!
+      !! The time of the last output frame of a dataset, from run_state.arrows (whose time is always double precision), or
+      !! from frames.arrows for output written before it existed.
+      implicit none
+      character(len=*), intent(in)  :: dataset_dir
+         !! Arrow dataset directory
+      real(DP),         intent(out) :: t
+         !! Time of the last frame
+      logical,          intent(out) :: lfound
+         !! .false. if the dataset has no frames
+      type(arrow_reader) :: reader
+      character(len=:), allocatable :: fpath
+      integer(I8B) :: nbatches, nrows, b
+      integer(I4B) :: ncols, k
+      real(DP), dimension(:), allocatable :: t_col
+      logical :: lexists
+      character(len=*), dimension(2), parameter :: STREAMS = [character(len=16) :: "run_state.arrows", "frames.arrows"]
+
+      lfound = .false.
+      t = 0.0_DP
+      do k = 1, size(STREAMS)
+         fpath = join_path(dataset_dir, trim(STREAMS(k)))
+         inquire(file=fpath, exist=lexists)
+         if (.not. lexists) cycle
+         call reader%open(fpath, nbatches, ncols, "last_frame_time")
+         do b = nbatches, 1_I8B, -1_I8B
+            call reader%read_batch(b, nrows, "last_frame_time")
+            if (nrows <= 0_I8B) cycle
+            allocate(t_col(nrows))
+            call reader%get_col("time", t_col, "last_frame_time")
+            t = t_col(nrows)
+            lfound = .true.
+            deallocate(t_col)
+            exit
+         end do
+         call reader%close()
+         if (lfound) return
+      end do
+   end subroutine swiftest_arrow_last_frame_time
+
+
+   subroutine swiftest_arrow_read_run_state(dataset_dir, param)
+      !! author: David A. Minton
+      !!
+      !! Restores the run state recorded with the frame at param%tstart in run_state.arrows: param%lfirstkick,
+      !! param%lfirstenergy and the state of the random number generator. Output written before run_state.arrows existed
+      !! has none, and then the values from the parameter file stand.
+      implicit none
+      character(len=*),           intent(in)    :: dataset_dir
+         !! Arrow dataset directory
+      class(swiftest_parameters), intent(inout) :: param
+         !! Current run configuration parameters
+      type(arrow_reader) :: reader
+      character(len=:), allocatable :: fpath
+      integer(I8B) :: nbatches, nrows, b, r
+      integer(I4B) :: ncols, n, nnow
+      real(DP) :: tfound
+      logical :: lexists, lfound
+      integer(I4B), dimension(:), allocatable :: kick, energy, state
+      character(len=STRMAX), dimension(:), allocatable :: rng
+
+      fpath = join_path(dataset_dir, "run_state.arrows")
+      inquire(file=fpath, exist=lexists)
+      if (.not. lexists) return
+      call reader%open(fpath, nbatches, ncols, "read_run_state")
+      call find_time_row(reader, param%tstart, param%dt, b, r, tfound, .true., lfound)
+      if (.not. lfound .or. abs(tfound - param%tstart) > time_tol(param%tstart, param%dt)) then
+         call reader%close()
+         return
+      end if
+      call reader%read_batch(b, nrows, "read_run_state")
+      allocate(kick(nrows), energy(nrows), rng(nrows))
+      call reader%get_col("firstkick",   kick,   "read_run_state")
+      call reader%get_col("firstenergy", energy, "read_run_state")
+      call reader%get_col("rng_state",   rng,    "read_run_state")
+      call reader%close()
+
+      param%lfirstkick   = (kick(r) /= 0_I4B)
+      param%lfirstenergy = (energy(r) /= 0_I4B)
+      if (len_trim(rng(r)) > 0) then
+         read(rng(r), *) n
+         call random_seed(size=nnow)
+         if (n == nnow) then
+            allocate(state(n))
+            read(rng(r), *) n, state(:)
+            call random_seed(put=state)
+         else
+            ! Another compiler's generator: the run goes on, but its random draws differ from the original run's
+            write(param%display_unit, *) "Warning: the random number generator state of the restart frame does not fit ", &
+                                         "this build's generator, so random draws will differ from the original run"
+         end if
+      end if
+   end subroutine swiftest_arrow_read_run_state
 
 end module swiftest_arrow_store
