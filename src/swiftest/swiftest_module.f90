@@ -541,6 +541,9 @@ module swiftest
          !! Thermal inertia
       real(DP),     dimension(:,:), allocatable :: rot
          !! Spin vector (degrees / time unit)
+      real(DP),     dimension(:),   allocatable :: tau_a
+         !! Migration timescale: the e-folding time of the semimajor axis under the drag -v / (2 tau_a), inward when
+         !! positive and outward when negative; zero for none. Allocated only when param%ltp_migration is set
 
       ! Note to developers: If you add components to this class, be sure to update methods and subroutines that traverse the
       ! component list, such as swiftest_util_setup_tp and util_spill_tp
@@ -673,6 +676,8 @@ module swiftest
          !! Brings the add-on's state on the live system up to date before a snapshot of it is taken
       procedure :: generate_collision => swiftest_addon_generate_collision
          !! Resolves a collision in place of the run's collision model, if the add-on takes it
+      procedure :: body_counts      => swiftest_addon_body_counts
+         !! Names the kinds of body the add-on keeps track of, and counts each, for the run's status line
       procedure :: output_streams   => swiftest_addon_output_streams
          !! Names the add-on's output streams that have a frame_id column
       procedure :: frame_columns    => swiftest_addon_frame_columns
@@ -693,6 +698,25 @@ module swiftest
       class(swiftest_addon), allocatable :: item
          !! The add-on
    end type swiftest_addon_slot
+
+
+   !> What the status report of a system (swiftest_io_display_run_information) keeps from one frame to the next
+   type :: swiftest_status_report
+      character(len=NAMELEN), dimension(:), allocatable :: labels
+         !! Names of the counts in the last report, which are the table's columns
+      integer(I8B),           dimension(:), allocatable :: counts
+         !! The counts in the last report
+      integer(I4B) :: nrows = 0
+         !! Table rows written since the last header
+      real(DP)     :: wall_steps = 0.0_DP
+         !! Wall time spent on the steps reported so far
+      integer(I8B) :: nsteps = 0_I8B
+         !! Number of steps reported so far
+      real(DP)     :: t_shown = 0.0_DP
+         !! Time of the last frame reported
+      logical      :: lshown = .false.
+         !! A frame has been reported
+   end type swiftest_status_report
 
 
    !> An abstract class for a basic Swiftest nbody system
@@ -729,6 +753,8 @@ module swiftest
          !! Stores encounter history for later retrieval and saving to file
       type(swiftest_addon_slot), dimension(:), allocatable :: addons
          !! The add-ons that run alongside the integrator
+      type(swiftest_status_report)    :: status_report
+         !! What the status report keeps from one frame to the next
       type(swiftest_body_registry)    :: body_registry
          !! Persistent particle genealogy and static parameter registry for normalized v2 output
       integer(I4B)                    :: maxid = 0
@@ -967,6 +993,13 @@ module swiftest
          !! Child steps since its last output frame
       integer(I4B)                              :: idump = 0
          !! Output frames since its last dump
+      type(walltimer)                           :: timer
+         !! Wall time of the child's steps, for its status report
+      logical                                   :: lstepped = .false.
+         !! The child has taken a step since its last status report
+      integer(I4B)                              :: echo_unit = -1
+         !! Unit of the terminal of the run that drives it, where its status is shown too when that run uses the CLASSIC
+         !! display style (-1 when it is not)
    end type swiftest_ext_pert_child
 
 
@@ -1365,7 +1398,7 @@ module swiftest
             !! Indicates whether to output information to the terminal screen
       end subroutine swiftest_io_conservation_report
 
-      module subroutine swiftest_io_display_run_information(self, param, integration_timer, phase)
+      module subroutine swiftest_io_display_run_information(self, param, integration_timer, phase, echo_unit, echo_title)
          implicit none
          class(swiftest_nbody_system), target, intent(inout) :: self
             !! Swiftest nbody system object
@@ -1375,6 +1408,10 @@ module swiftest
             !! Object used for computing elapsed wall time
          character(len=*), optional,   intent(in)    :: phase
             !! One of "first" or "last"
+         integer(I4B),     optional,   intent(in)    :: echo_unit
+            !! A unit where the report of each frame is also written, as a block
+         character(len=*), optional,   intent(in)    :: echo_title
+            !! Name of the simulation, at the start of each block written to echo_unit
       end subroutine swiftest_io_display_run_information
 
       module subroutine swiftest_io_dump_param(self, param_file_name)
@@ -2351,6 +2388,12 @@ module swiftest
             !! Run configuration parameters of the system it perturbs
       end subroutine swiftest_ext_pert_dump
 
+      module subroutine swiftest_ext_pert_report(child)
+         implicit none
+         type(swiftest_ext_pert_child), intent(inout) :: child
+            !! External perturber simulation
+      end subroutine swiftest_ext_pert_report
+
       module subroutine swiftest_ext_pert_finish(child)
          implicit none
          type(swiftest_ext_pert_child), intent(inout) :: child
@@ -2442,6 +2485,18 @@ module swiftest
          logical,                              intent(out)   :: lhandled
             !! True if the add-on resolved the collision, so the run's collision model is not called
       end subroutine swiftest_addon_generate_collision
+
+      module subroutine swiftest_addon_body_counts(self, nbody_system, labels, counts)
+         implicit none
+         class(swiftest_addon),                             intent(in)  :: self
+            !! Add-on
+         class(swiftest_nbody_system),                      intent(in)  :: nbody_system
+            !! Swiftest nbody system object
+         character(len=NAMELEN), dimension(:), allocatable, intent(out) :: labels
+            !! Short name of each kind of body, as it appears in the status line
+         integer(I8B),           dimension(:), allocatable, intent(out) :: counts
+            !! Number of bodies of each kind
+      end subroutine swiftest_addon_body_counts
 
       module subroutine swiftest_addon_dealloc(self)
          implicit none

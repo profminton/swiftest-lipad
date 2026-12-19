@@ -34,8 +34,15 @@ by the Sun and the planets, with all states from JPL Horizons:
     perturbers = sim.external_perturbers   # the child, a Simulation of its own
 
 The child lives in its own directory, ``mars/external_perturbers``, with its own ``param.yaml``, output
-(``data.swiftest``) and log (``swiftest.log``). It uses the same units as the main simulation. The host is added to
-the child when the main simulation is run, so bodies can be added to the returned child before then:
+(``data.swiftest``) and log (``swiftest.log``). Its log has a status table like the main one, with the wall time
+of its own steps but without the elapsed time and time left, which are the main simulation's. The child reports with
+the main simulation's output frames, and only after it has taken a step since it last reported: when the frames are
+farther apart than its step, every frame has a child report; when they are closer together, only the first frame after
+each child step does. The child runs up to one of its steps ahead, so its report shows its state at or a little after
+the time of the frame. When the main simulation runs from the terminal with the ``classic`` display style, the child's
+reports are also shown there, each as a block headed ``external perturbers``, indented under the main block of its frame. It uses the same units as the
+main simulation. The host is added to the child when the main simulation is run, so bodies can be added to the
+returned child before then:
 
 .. code-block:: python
 
@@ -176,7 +183,9 @@ Limitations
 
 - The nesting is one way: the satellites do not perturb the child's bodies, and the host moves as a single point mass.
   The child's bodies feel neither the host's oblateness nor its satellites individually.
-- The child cannot have external perturbers of its own, and cannot use YORP. Nested runs cannot use coarrays.
+- The child cannot have external perturbers of its own, and cannot use YORP.
+- A nested run can spread its test particles over Coarray images (``coarray=True``). Every image steps its own copy of
+  the child, which is cheap next to the test particles, and the first image alone writes the child's files.
 
 Verification
 ============

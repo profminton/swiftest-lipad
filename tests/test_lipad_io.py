@@ -195,3 +195,24 @@ def test_bad_keys_stop_the_run(lipad_sim, updates, message):
     run = _run(simdir, "param.yaml")
     assert run.returncode != 0
     assert message in " ".join((run.stdout + run.stderr).split())
+
+
+def test_status_report_counts_classes(lipad_sim):
+    """The status table in swiftest.log has a column for each LIPAD class, which together hold every massive body."""
+    simdir, _ = lipad_sim
+    result = _run(simdir, "param.yaml")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    header, rows = None, []
+    for line in (simdir / "swiftest.log").read_text().splitlines():
+        fields = line.split()
+        if line.lstrip().startswith("time ("):
+            header = ["time"] + fields[2:]
+        elif header is not None and len(fields) == len(header) and fields[1].endswith("%"):
+            rows.append(dict(zip(header, fields, strict=True)))
+    assert header[2:9] == ["pl", "plm", "tp", "embryos", "sub-embryos", "tracers", "dust"]
+    assert len(rows) == 5
+    for row in rows:
+        classes = sum(int(row[name]) for name in ("embryos", "sub-embryos", "tracers", "dust"))
+        assert classes == int(row["pl"])
+    assert (int(rows[0]["embryos"]), int(rows[0]["tracers"])) == (2, NTRACER)

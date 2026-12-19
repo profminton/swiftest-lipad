@@ -31,6 +31,8 @@ submodule(swiftest) s_swiftest_ext_pert
 
    character(*), parameter :: EXT_PERT_RESTART_FILE = "ext_pert.restart.bin"
       !! State of the external perturbers at the last dump of the main simulation, read on a restart
+   character(*), parameter :: EXT_PERT_TITLE = "external perturbers"
+      !! Name of the child simulation at the start of its status blocks on the terminal of the run that drives it
 
    interface
       function swiftest_c_chdir(path) bind(C, name="swiftest_c_chdir") result(ierr)
@@ -771,15 +773,20 @@ contains
       associate(sys => child%nbody_system, param => child%param, dt => child%param%dt)
          ! As in the driver, param%iloop is the number of the step being taken
          param%iloop = param%iloop + 1
+         call child%timer%start()
          call sys%step(param, sys%t, dt)
          call sys%discard(param)
+         call child%timer%stop()
+         child%lstepped = .true.
 
          if (param%istep_out > 0) then
             child%iout = child%iout + 1
             if (child%iout >= param%istep_out) then
                child%iout = 0
-               if (param%lenergy) call sys%conservation_report(param, lterminal=.true.)
-               call child%system_history%take_snapshot(param, sys)
+               if (.not. param%lno_output) then
+                  if (param%lenergy) call sys%conservation_report(param, lterminal=.false.)
+                  call child%system_history%take_snapshot(param, sys)
+               end if
             end if
          end if
       end associate
@@ -824,6 +831,9 @@ contains
          param_file_name = "param.in"
       end if
       display_style = "NESTED"
+      ! The child shows its status on the terminal of this run too when this run shows a block for each frame
+      child%echo_unit = -1
+      if (param%display_style == "CLASSIC") child%echo_unit = param%display_unit
       call swiftest_io_get_args(integrator, param_file_name, display_style, from_cli=.false.)
       call child%param%set_integrator(integrator)
       child%param%display_style = display_style
@@ -867,20 +877,31 @@ contains
          child%idump = 0
 
          call swiftest_util_setup_construct_system(child%nbody_system, cp)
+#ifdef COARRAY
+         ! Every Coarray image steps its own copy of the child, but only the first writes the child's files. It sets them
+         ! up (or, on a restart, cuts them back to the last dump) before the others read them
+         if (param%lcoarray) then
+            cp%lno_output = (this_image() /= 1)
+            if (this_image() /= 1) sync all
+         end if
+#endif
          call child%nbody_system%initialize(child%system_history, cp)
+#ifdef COARRAY
+         if (param%lcoarray .and. (this_image() == 1)) sync all
+#endif
          call child%nbody_system%initialize_addons(child%system_history, cp)
          if (cp%ltides) call swiftest_tides_validate(child%nbody_system, cp)
          child%nbody_system%t = cp%t0 + cp%iloop * cp%dt
 
-         if (cp%lenergy) then
+         if (cp%lenergy .and. .not. cp%lno_output) then
             if (cp%lrestart) then
                call child%nbody_system%get_t0_values(cp)
             else
                call child%nbody_system%conservation_report(cp, lterminal=.false.)
             end if
-            call child%nbody_system%conservation_report(cp, lterminal=.true.)
+            call child%nbody_system%conservation_report(cp, lterminal=.false.)
          end if
-         if (.not. cp%lrestart) call child%system_history%take_snapshot(cp, child%nbody_system)
+         if (.not. (cp%lrestart .or. cp%lno_output)) call child%system_history%take_snapshot(cp, child%nbody_system)
       end associate
       call ext_pert_chdir(child%home, unit)
 
@@ -978,6 +999,9 @@ contains
       character(len=STRMAX) :: errmsg
 
       if (.not. allocated(child%nbody_system)) return
+      ! On Coarray images but the first, which all step the child alike, the first writes the child's files and the
+      ! perturbers' states
+      if (child%param%lno_output) return
       call ext_pert_chdir(child%dir, param%display_unit)
       ! A simulation restarts from its last output frame, so the child's current state is stored if it is not already
       ! the last frame. Its output cadence goes on as before.
@@ -1065,6 +1089,39 @@ contains
    end subroutine ext_pert_read_restart
 
 
+   module subroutine swiftest_ext_pert_report(child)
+      !! author: David A. Minton
+      !!
+      !! Reports the state of the external perturber simulation, to its own log and to the terminal of the run that drives
+      !! it if that shows a block for each frame. Called at each output frame of the main simulation, just after the
+      !! main report, so that its block nests in the main one. The child reports only if it has taken a step since it last did,
+      !! so it never reports more often than either simulation takes frames or it takes steps: with frames farther apart
+      !! than its step, every main frame has its child report, a child step or less ahead of it; with frames closer
+      !! together, only the frames after a child step do.
+      implicit none
+      ! Arguments
+      type(swiftest_ext_pert_child), intent(inout) :: child
+         !! External perturber simulation
+
+      if (.not. allocated(child%nbody_system)) return
+      associate(sys => child%nbody_system, cp => child%param)
+         if (cp%lno_output) return
+         if (sys%status_report%lshown .and. .not. child%lstepped) return
+         if (cp%lenergy) call sys%conservation_report(cp, lterminal=.false.)
+         if (sys%status_report%lshown) then
+            call sys%display_run_information(cp, child%timer, echo_unit=child%echo_unit, echo_title=EXT_PERT_TITLE)
+         else
+            call sys%display_run_information(cp, child%timer, phase="first", echo_unit=child%echo_unit, &
+                                             echo_title=EXT_PERT_TITLE)
+         end if
+         call child%timer%reset()
+         child%lstepped = .false.
+      end associate
+
+      return
+   end subroutine swiftest_ext_pert_report
+
+
    module subroutine swiftest_ext_pert_finish(child)
       !! author: David A. Minton
       !!
@@ -1075,7 +1132,14 @@ contains
          !! External perturber simulation
 
       if (.not. allocated(child%nbody_system)) return
-      if (child%param%log_output) close(child%param%display_unit)
+      if (child%param%lno_output) then
+         ! A Coarray image other than the first writes nothing for the child
+         if (child%param%log_output) close(child%param%display_unit)
+      else
+         ! The last report closes the log
+         call child%nbody_system%display_run_information(child%param, child%timer, phase="last", &
+                                                         echo_unit=child%echo_unit, echo_title=EXT_PERT_TITLE)
+      end if
 
       return
    end subroutine swiftest_ext_pert_finish

@@ -1942,6 +1942,42 @@ contains
       end select
    end function lipad_restart_key
 
+   module subroutine lipad_addon_body_counts(self, nbody_system, labels, counts)
+      !! author: David A. Minton
+      !!
+      !! Counts the massive bodies of each LIPAD class, for the run's status report. Every class is always listed, so the
+      !! columns of the status table stay the same through the run. Bodies not classified yet are counted in none.
+      implicit none
+      ! Arguments
+      class(lipad_addon),                                intent(in)  :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system),                      intent(in)  :: nbody_system
+         !! Swiftest nbody system object
+      character(len=NAMELEN), dimension(:), allocatable, intent(out) :: labels
+         !! "embryos", "sub-embryos", "tracers", and "dust"
+      integer(I8B),           dimension(:), allocatable, intent(out) :: counts
+         !! Number of massive bodies of each class
+      ! Internals
+      integer(I4B), dimension(4), parameter :: classes = [LIPAD_CLASS_EMBRYO, LIPAD_CLASS_SUBEMBRYO, &
+                                                          LIPAD_CLASS_TRACER, LIPAD_CLASS_DUST]
+      integer(I4B) :: k
+
+      labels = [character(len=NAMELEN) :: "embryos", "sub-embryos", "tracers", "dust"]
+      allocate(counts(size(classes)), source=0_I8B)
+      select type(pl => nbody_system%pl)
+      class is (lipad_pl)
+         if (.not. allocated(pl%lipad_class)) return
+         associate(npl => pl%nbody)
+            do k = 1, size(classes)
+               counts(k) = count(pl%lipad_class(1:npl) == classes(k), kind=I8B)
+            end do
+         end associate
+      end select
+
+      return
+   end subroutine lipad_addon_body_counts
+
+
    module subroutine lipad_addon_prepare_snapshot(self, nbody_system, param)
       !! Capture state at the frame time, since a dump can contain several statistical blocks.
       class(lipad_addon), target, intent(inout) :: self
