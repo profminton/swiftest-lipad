@@ -64,6 +64,8 @@ def test_set_lipad_rejects_bad_values(tmp_path):
 def test_every_setting_has_a_key():
     """The table of settings covers each key the Fortran reader accepts, and nothing else."""
     src = Path(__file__).parents[1] / "src" / "lipad" / "lipad_util.f90"
+    if not src.is_file():
+        pytest.skip("The Fortran source is not in this copy of the tests")
     fortran_keys = set()
     for line in src.read_text().splitlines():
         line = line.strip()
