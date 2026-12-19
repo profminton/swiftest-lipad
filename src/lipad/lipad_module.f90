@@ -689,6 +689,8 @@ module lipad
    contains
       procedure :: dealloc    => lipad_addon_dealloc
          !! Deallocates all allocatables
+      procedure :: body_counts      => lipad_addon_body_counts
+         !! Counts the embryos, sub-embryos, tracers, and dust tracers, for the run's status report
       procedure :: prepare_snapshot => lipad_addon_prepare_snapshot
          !! Takes the evolving LIPAD_* keys (restart_keys) into the frame's copy of the add-on
       procedure :: output_streams   => lipad_io_output_streams
@@ -1634,6 +1636,18 @@ module lipad
          class(lipad_addon), intent(inout) :: self
             !! LIPAD add-on
       end subroutine lipad_addon_dealloc
+
+      module subroutine lipad_addon_body_counts(self, nbody_system, labels, counts)
+         implicit none
+         class(lipad_addon),                                intent(in)  :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system),                      intent(in)  :: nbody_system
+            !! Swiftest nbody system object
+         character(len=NAMELEN), dimension(:), allocatable, intent(out) :: labels
+            !! "embryos", "sub-embryos", "tracers", and "dust"
+         integer(I8B),           dimension(:), allocatable, intent(out) :: counts
+            !! Number of massive bodies of each class
+      end subroutine lipad_addon_body_counts
 
       module subroutine lipad_addon_prepare_snapshot(self, nbody_system, param)
          implicit none
