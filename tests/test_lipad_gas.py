@@ -34,6 +34,9 @@ GAS_KEYS = {
     "LIPAD_RADIUS_PS_INIT": repr(S_PS),
     "LIPAD_COLLISIONAL_DAMPING": "F",
     "LIPAD_VISCOUS_STIRRING": "F",
+    # Drag alone: with fragmentation on, a statistical collision among a tracer's own planetesimals now and then grinds
+    # them to dust (about one 10-year run in 40 for the 1.5 m tracer), and the run's SEED is random
+    "LIPAD_FRAGMENTATION": "F",
 }
 
 
@@ -155,7 +158,12 @@ def test_ledger_accounts_for_drag(lipad_sim, tmp_path, radius):  # noqa: F811 (f
     gas, _ = lipad_sim
     nogas = tmp_path / "nogas"
     shutil.copytree(gas, nogas)
-    nocol = {"LIPAD_COLLISIONAL_DAMPING": "F", "LIPAD_VISCOUS_STIRRING": "F", "LIPAD_RADIUS_PS_INIT": repr(radius)}
+    nocol = {
+        "LIPAD_COLLISIONAL_DAMPING": "F",
+        "LIPAD_VISCOUS_STIRRING": "F",
+        "LIPAD_FRAGMENTATION": "F",
+        "LIPAD_RADIUS_PS_INIT": repr(radius),
+    }
     _patch(gas / "param.yaml", {**nocol, "LIPAD_GAS_DENSITY0": repr(RHO_G0)})
     _patch(nogas / "param.yaml", nocol)
     split = tmp_path / "split"
