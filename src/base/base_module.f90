@@ -107,8 +107,6 @@ module base
          !! Universal gravitational constant in the system units
       real(DP)          :: inv_c2               = -1.0_DP
          !! Inverse speed of light squared in the system units
-      real(DP)          :: L_SUN_sys            = -1.0_DP
-         !! Solar luminosity in system units (L_SUN converted to system units)
       real(DP)          :: sigma_sys            = -1.0_DP
          !! Stefan-Boltzmann constant in system units (SIGMA converted to system units)
       real(DP)          :: yark_radius_threshold_sys = -1.0_DP
@@ -191,7 +189,13 @@ module base
       logical :: ltides         = .false.
          !! Include tidal dissipation
       logical :: lradiation     = .false.
-         !! Include radiation effects (PR-drag + radiation pressure) on massive bodies
+         !! Include radiation pressure and Poynting-Robertson drag from the luminous bodies, on the massive bodies and on the
+         !! test particles that have a size
+      real(DP) :: radiation_shadow_rmin = 0.0_DP
+         !! Smallest radius of a massive body that can cast a shadow for the radiation forces (system units); 0 lets every
+         !! massive body with a radius cast one
+      logical :: lthermal_pl = .false.
+         !! The massive bodies carry albedo, emissivity, thermal inertia and rot_k (set from lyarkovsky and lradiation)
       logical :: lyarkovsky = .false.
          !! Turn on Yarkovsky effect
       character(STRMAX) :: yarkovsky_model = "VOKROUHLICKY"
@@ -204,6 +208,9 @@ module base
          !! Volumetric heat capacity in simulation units
       logical :: lyarkovsky_schach = .false.
          !! Turn on Yarkovsky-Schach effect
+      logical :: ltp_physical = .false.
+         !! Test particles carry physical properties (radius, density, albedo, emissivity, rot_k, gamma and spin), for the
+         !! non-gravitational forces. Set when the input (or, on a restart, the output) gives test particles a radius
       character(STRMAX) :: ring_file            = RING_FILE
          !! Name of binary file for ring data in Ringmoons
       character(STRMAX), dimension(:), allocatable :: ext_param_name
