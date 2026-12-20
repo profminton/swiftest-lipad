@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import xarray as xr
 from swiftest.core import el2xv
 
 import swiftest
@@ -39,13 +40,22 @@ def _find_caf_executable() -> Path | None:
     return None
 
 
-def _uses_mpi_coarrays(exe: Path) -> bool:
-    """Return True if ``exe`` is linked against MPI/OpenCoarrays (``libcaf_mpi``) rather than GCC shmem."""
+def _linked_libraries(exe: Path) -> str:
+    """The shared libraries ``exe`` links, as ``ldd`` (``otool -L`` on macOS) lists them, or "" without the tool."""
     inspect_cmd = ["otool", "-L", str(exe)] if sys.platform == "darwin" else ["ldd", str(exe)]
     if shutil.which(inspect_cmd[0]) is None:
-        return False
-    res = subprocess.run(inspect_cmd, capture_output=True, text=True, check=False)  # noqa: S603
-    return any(tok in res.stdout for tok in ("caf_mpi", "caf_openmpi", "caf_mpich", "libmpi"))
+        return ""
+    return subprocess.run(inspect_cmd, capture_output=True, text=True, check=False).stdout  # noqa: S603
+
+
+def _uses_intel_coarrays(exe: Path) -> bool:
+    """Return True if ``exe`` is an Intel (ifx) Coarray build, which starts its own images (``libicaf``)."""
+    return "libicaf" in _linked_libraries(exe)
+
+
+def _uses_mpi_coarrays(exe: Path) -> bool:
+    """Return True if ``exe`` is linked against MPI/OpenCoarrays (``libcaf_mpi``) rather than GCC shmem."""
+    return any(tok in _linked_libraries(exe) for tok in ("caf_mpi", "caf_openmpi", "caf_mpich", "libmpi"))
 
 
 def _run_caf(exe: Path, simdir: Path, integrator: str, num_images: int = 4, display_style: str = "quiet") -> subprocess.CompletedProcess[str]:
@@ -60,7 +70,12 @@ def _run_caf(exe: Path, simdir: Path, integrator: str, num_images: int = 4, disp
     env.setdefault("OMPI_ALLOW_RUN_AS_ROOT", "1")
     env.setdefault("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
 
-    if _uses_mpi_coarrays(exe):
+    if _uses_intel_coarrays(exe):
+        # An Intel Coarray program starts FOR_COARRAY_NUM_IMAGES images itself: under mpirun every rank would start a
+        # full set. On one node Intel MPI can start them without a job scheduler's launcher.
+        env.setdefault("I_MPI_HYDRA_BOOTSTRAP", "fork")
+        cmd = [str(exe), integrator, "param.yaml", display_style]
+    elif _uses_mpi_coarrays(exe):
         cafrun = shutil.which("cafrun")
         mpirun = shutil.which("mpirun")
         if cafrun is not None:
@@ -424,3 +439,139 @@ def test_coarray_nested_mars_ring_parity(tmp_path: Path, caf_exe: Path) -> None:
     child_ser = swiftest.Simulation(simdir=str(d_ser / "external_perturbers"), read_data=True, verbose=False)
     child_caf = swiftest.Simulation(simdir=str(d_caf / "external_perturbers"), read_data=True, verbose=False)
     np.testing.assert_allclose(np.asarray(child_caf.frames.time), np.asarray(child_ser.frames.time))
+
+
+def _damped_ring(simdir: Path, *, coarray: bool) -> swiftest.Simulation:
+    """A Sun and two tilted rings of test particles damped toward the mean plane of their annulus."""
+    sim = swiftest.Simulation(simdir=str(simdir), DU="AU", TU="y", MU="Msun", general_relativity=False, verbose=False)
+    sim.add_body(name="Sun", mass=1.0, radius=0.00465, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+    rng = np.random.default_rng(11)
+    n = 16
+    a = np.concatenate([rng.uniform(0.9, 1.1, n), rng.uniform(1.9, 2.1, n)])
+    inc = np.concatenate([rng.uniform(0.0, 5.0, n), 30.0 + rng.uniform(-5.0, 5.0, n)])
+    sim.add_body(
+        name=[f"ring_{i:02d}" for i in range(2 * n)],
+        a=a,
+        e=rng.uniform(0.0, 0.05, 2 * n),
+        inc=inc,
+        capom=np.concatenate([rng.uniform(0.0, 360.0, n), rng.uniform(-10.0, 10.0, n)]),
+        omega=rng.uniform(0.0, 360.0, 2 * n),
+        capm=rng.uniform(0.0, 360.0, 2 * n),
+    )
+    sim.set_parameter(
+        t0=0.0,
+        tstop=2.0,
+        dt=0.005,
+        istep_out=100,
+        dump_cadence=1,
+        integrator="whm",
+        coarray=coarray,
+        tp_damping_tau_e=1.0,
+        tp_damping_tau_i=1.0,
+        tp_damping_nbin=2,
+        tp_damping_rmin=0.5,
+        tp_damping_rmax=2.5,
+        tp_damping_plane_steps=30,
+    )
+    sim.save()
+    return sim
+
+
+def test_coarray_tp_damping_parity(tmp_path: Path, caf_exe: Path) -> None:
+    """The annuli's mean planes are summed over every image, so 4 images damp the rings as one process does."""
+    d_ser = tmp_path / "serial"
+    d_caf = tmp_path / "coarray"
+    sim_ser = _damped_ring(d_ser, coarray=False)
+    _damped_ring(d_caf, coarray=True)
+    sim_ser.run()
+    _run_caf(caf_exe, d_caf, "whm", num_images=4)
+
+    ser = swiftest.Simulation(simdir=str(d_ser), read_data=True, verbose=False)
+    caf = swiftest.Simulation(simdir=str(d_caf), read_data=True, verbose=False)
+    for i in range(32):
+        name = f"ring_{i:02d}"
+        t_ser = ser.trajectory(name)
+        t_caf = caf.trajectory(name)
+        for comp in ("x", "y", "z"):
+            # The sums run in another order over 4 images, which changes the planes in their last bits
+            np.testing.assert_allclose(np.asarray(getattr(t_caf.vh, comp)), np.asarray(getattr(t_ser.vh, comp)), atol=1e-12, rtol=1e-10)
+
+
+def _jupiter_impactors(simdir: Path, *, coarray: bool) -> swiftest.Simulation:
+    """Sun and Jupiter, with test particles that start sunward of Jupiter and fall onto it at staggered times."""
+    sim = swiftest.Simulation(simdir=str(simdir), integrator="whm", general_relativity=False, rotation=False,
+                              verbose=False)  # fmt: skip
+    sim.add_body(name="Sun", mass=1.0, radius=0.00465, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+    rj = np.array([5.2, 0.0, 0.0])
+    vj = np.array([0.0, np.sqrt(2.959122e-4 * (1 + 9.5479e-4) / 5.2), 0.0])
+    sim.add_body(name="Jupiter", mass=9.5479e-4, radius=0.000478, rh=rj, vh=vj)
+    off = np.linspace(0.002, 0.006, 8)
+    sim.add_body(name=[f"imp{i}" for i in range(8)], rh=[rj - [o, 0.0, 0.0] for o in off],
+                 vh=[vj + [0.002, 0.0, 0.0] for _ in off])  # fmt: skip
+    sim.set_parameter(tstop=4.0, dt=0.01, istep_out=100, dump_cadence=1, rmin=0.005, rmax=40.0, coarray=coarray)
+    sim.save()
+    return sim
+
+
+def _logged_collision_ids(simdir: Path) -> list[int]:
+    """The collision ids that every image's collision log records."""
+    ids = []
+    for log in sorted(simdir.glob("collision_coimage*.log")):
+        ids += [int(line.split()[-1]) for line in log.read_text().splitlines() if line.strip().startswith("collision_id")]
+    return ids
+
+
+def _collision_records(simdir: Path) -> xr.Dataset:
+    """The collision records of a run, read back."""
+    return swiftest.Simulation(simdir=str(simdir), read_data=True, verbose=False).to_xarray("collisions")
+
+
+def _check_collision_records(caf: xr.Dataset, ser: xr.Dataset) -> None:
+    """The Coarray run's collision records match the serial run's, all but the ids, which differ but are distinct."""
+    assert caf.sizes["collision_id"] == ser.sizes["collision_id"]
+    np.testing.assert_allclose(np.asarray(caf.time), np.sort(np.asarray(ser.time)))
+    ids = np.asarray(caf.collision_id)
+    assert len(set(ids.tolist())) == len(ids)
+    assert len({int(i) % 4 for i in ids}) > 1, "the impacts should come from more than one image"
+
+
+def test_coarray_collision_records_from_every_image(tmp_path: Path, caf_exe: Path) -> None:
+    """
+    Test particles hit Jupiter on different images. Each image hands out collision ids from its own residue class, so the
+    ids differ from the serial run's 1, 2, 3, ... but all of them are distinct, without the images waiting on each other.
+    The other images save their collisions in shards of their own, and the reader merges them in, in order of time.
+    """
+    _jupiter_impactors(tmp_path / "serial", coarray=False).run()
+    _jupiter_impactors(tmp_path / "coarray", coarray=True)
+    _run_caf(caf_exe, tmp_path / "coarray", "whm", num_images=4)
+
+    ser = _collision_records(tmp_path / "serial")
+    assert ser.sizes["collision_id"] >= 3
+    caf = _collision_records(tmp_path / "coarray")
+    _check_collision_records(caf, ser)
+    assert sorted(_logged_collision_ids(tmp_path / "coarray")) == sorted(np.asarray(caf.collision_id).tolist())
+
+    # Each collision finds its own test particle among the bodies, whichever shard it came from
+    tree = swiftest.Simulation(simdir=str(tmp_path / "coarray"), read_data=True, verbose=False).collision_tree
+    imps = [n for event in tree for n in (str(b) for b in event.before.name) if n.startswith("imp")]
+    assert len(imps) == len(tree) and len(set(imps)) == len(imps)
+
+
+def test_coarray_collision_records_across_restart(tmp_path: Path, caf_exe: Path) -> None:
+    """A Coarray run restarted partway keeps every image's collisions, and the new ones get ids not used before."""
+    _jupiter_impactors(tmp_path / "serial", coarray=False).run()
+    sim = _jupiter_impactors(tmp_path / "coarray", coarray=True)
+    sim.set_parameter(tstop=2.0)
+    sim.save()
+    _run_caf(caf_exe, tmp_path / "coarray", "whm", num_images=4)
+    first = _collision_records(tmp_path / "coarray")
+    assert first.sizes["collision_id"] > 0
+
+    reloaded = swiftest.Simulation(simdir=str(tmp_path / "coarray"), read_data=True, verbose=False)
+    reloaded.set_parameter(tstop=4.0, restart=True)
+    reloaded.save()
+    _run_caf(caf_exe, tmp_path / "coarray", "whm", num_images=4)
+
+    ser = _collision_records(tmp_path / "serial")
+    assert first.sizes["collision_id"] < ser.sizes["collision_id"], "some impacts should come after the restart"
+    _check_collision_records(_collision_records(tmp_path / "coarray"), ser)

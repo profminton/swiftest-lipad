@@ -179,9 +179,12 @@ module swiftest
       real(DP),                     dimension(:),   allocatable :: Q
       real(DP),                     dimension(:),   allocatable :: tlag
       real(DP),                     dimension(:),   allocatable :: luminosity
+      integer(I4B),                 dimension(:),   allocatable :: hslot
+         !! Hash index of the ids: the row of each id, by open addressing (0 for an empty slot), with a power of two slots
    contains
       procedure :: dealloc => swiftest_util_dealloc_body_registry
       procedure :: upsert  => swiftest_util_upsert_body_registry
+      procedure :: find    => swiftest_util_find_body_registry
    end type swiftest_body_registry
 
 
@@ -700,6 +703,18 @@ module swiftest
    end type swiftest_addon_slot
 
 
+   !> The mean orbits of the annuli toward which the test particles' orbits are damped (see swiftest_damping_update_planes)
+   type :: swiftest_tp_damping
+      real(DP), dimension(:,:), allocatable :: normal
+         !! (NDIM, nbin) Unit normal of each annulus's mean plane: the direction of the summed specific angular momenta of
+         !! its test particles, or zero for an annulus with none
+      real(DP), dimension(:,:), allocatable :: emean
+         !! (NDIM, nbin) Mean eccentricity vector of each annulus's test particles, or zero for an annulus with none
+      integer(I4B) :: nsince = 0
+         !! Steps since the means were last updated
+   end type swiftest_tp_damping
+
+
    !> What the status report of a system (swiftest_io_display_run_information) keeps from one frame to the next
    type :: swiftest_status_report
       character(len=NAMELEN), dimension(:), allocatable :: labels
@@ -754,6 +769,8 @@ module swiftest
       type(swiftest_addon_slot), dimension(:), allocatable :: addons
          !! The add-ons that run alongside the integrator
       type(swiftest_status_report)    :: status_report
+      type(swiftest_tp_damping)       :: tp_damping
+         !! Mean planes and eccentricity vectors of the annuli for the damping of the test particles (param%ltp_damping)
          !! What the status report keeps from one frame to the next
       type(swiftest_body_registry)    :: body_registry
          !! Persistent particle genealogy and static parameter registry for normalized v2 output
@@ -2894,6 +2911,38 @@ module swiftest
             !! Barycentric velocity of the central body, with lbary
       end subroutine swiftest_radiation_velocity_step_tp
 
+      module subroutine swiftest_damping_update_planes(nbody_system, param, lforce)
+         implicit none
+         class(swiftest_nbody_system), intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in)    :: param
+            !! Current run configuration parameters
+         logical,                      intent(in)    :: lforce
+            !! Update the planes whatever the number of steps since the last update
+      end subroutine swiftest_damping_update_planes
+
+      module subroutine swiftest_damping_matrix(nbody_system, param, n, lmask, rh, vh, dmat, dvec, ldamped)
+         implicit none
+         class(swiftest_nbody_system), intent(in)    :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in)    :: param
+            !! Current run configuration parameters
+         integer(I4B),                 intent(in)    :: n
+            !! Number of test particles
+         logical,  dimension(:),       intent(in)    :: lmask
+            !! Active test particles
+         real(DP), dimension(:,:),     intent(in)    :: rh
+            !! Positions of the test particles relative to the central body
+         real(DP), dimension(:,:),     intent(in)    :: vh
+            !! Velocities of the test particles relative to the central body
+         real(DP), dimension(:,:,:),   intent(inout) :: dmat
+            !! (NDIM, NDIM, n) Drag matrices, to which the damping is added: the acceleration is -dmat v + dvec
+         real(DP), dimension(:,:),     intent(inout) :: dvec
+            !! (NDIM, n) Constant parts of the drag, to which the damping is added
+         logical,  dimension(:),       intent(out)   :: ldamped
+            !! Test particles that are damped
+      end subroutine swiftest_damping_matrix
+
       module subroutine swiftest_radiation_check_sources(nbody_system, param)
          !! author: David A. Minton
          !!
@@ -3782,6 +3831,16 @@ module swiftest
          class(swiftest_body_registry), intent(inout) :: self
             !! Body registry object
       end subroutine swiftest_util_dealloc_body_registry
+
+      pure module function swiftest_util_find_body_registry(self, id) result(idx)
+         implicit none
+         class(swiftest_body_registry), intent(in) :: self
+            !! Body registry
+         integer(I4B),                  intent(in) :: id
+            !! Id of the body
+         integer(I4B) :: idx
+            !! Row of the body in the registry, or 0 if it is not there
+      end function swiftest_util_find_body_registry
 
       module subroutine swiftest_util_upsert_body_registry(self, id, info, albedo, emissivity, rot_k, gamma, k2, Q, tlag, &
                                                            luminosity)
