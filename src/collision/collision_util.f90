@@ -40,11 +40,7 @@ contains
          pl%mass(npl_before+1:npl_after) = fragments%mass(1:nfrag)
          pl%Gmass(npl_before+1:npl_after) = fragments%mass(1:nfrag) * param%GU
          pl%radius(npl_before+1:npl_after) = fragments%radius(1:nfrag)
-#ifdef DOCONLOC
-         do concurrent (i = 1:nfrag) shared(cb, pl, fragments)
-#else
-         do concurrent (i = 1:nfrag)
-#endif
+         do i = 1, nfrag
             pl%rb(:, npl_before+i) =  fragments%rb(:, i)
             pl%vb(:, npl_before+i) =  fragments%vb(:, i)
             pl%rh(:, npl_before+i) =  fragments%rb(:, i) - cb%rb(:)
@@ -160,11 +156,7 @@ contains
             ! which are natural units while Fraggle works, so that the same pairs are counted as in the system energy.
             Gscale = self%dscale**3 / self%tscale**2
             if (phase_val == 1) then
-#ifdef DOCONLOC
-               do concurrent(i = 1:2) shared(impactors)
-#else
-               do concurrent(i = 1:2)
-#endif
+               do i = 1, 2
                   impactors%ke_orbit(i) = 0.5_DP * impactors%mass(i) * dot_product(impactors%vc(:, i), impactors%vc(:, i))
                   impactors%ke_rot(i) = 0.5_DP * impactors%mass(i) * impactors%radius(i)**2 * impactors%Ip(3, i)  &
                                                 * dot_product(impactors%rot(:, i), impactors%rot(:, i))
@@ -190,11 +182,7 @@ contains
                                                             GMfull=pl%GMfull / Gscale)
                self%te(phase_val) = self%ke_orbit(phase_val) + self%ke_rot(phase_val) + self%be(phase_val) + self%pe(phase_val)
             else if (phase_val == 2) then
-#ifdef DOCONLOC
-               do concurrent(i = 1:nfrag) shared(fragments)
-#else
-               do concurrent(i = 1:nfrag)
-#endif
+               do i = 1, nfrag
                   fragments%ke_orbit(i) = 0.5_DP * fragments%mass(i) * dot_product(fragments%vc(:, i), fragments%vc(:, i))
                   fragments%ke_rot(i) = 0.5_DP * fragments%mass(i) * fragments%radius(i)**2 * fragments%Ip(3, i) &
                                                 * dot_product(fragments%rot(:, i), fragments%rot(:, i))
@@ -812,8 +800,17 @@ contains
             associate(collider => sys%collider)
                collider%maxid_collision = max(collider%maxid_collision, maxval(sys%pl%info(:)%collision_id))
 #ifdef COARRAY
-               ! Make sure all images get updated so that we don't get repeat collision_id numbers
-               call next_collision_id(collider%maxid_collision)
+               if (param%lcoarray) then
+                  ! Each image hands out ids from its own residue class modulo the number of images: the smallest id above the
+                  ! largest one it knows of that leaves the remainder this_image(). No two images can give out the same id,
+                  ! and no image has to wait for another (asking every image for its latest id under a critical construct
+                  ! stalled until each of them made progress in MPI, a large fraction of a second per collision)
+                  collider%maxid_collision = collider%maxid_collision + 1
+                  collider%maxid_collision = collider%maxid_collision &
+                                             + modulo(this_image() - collider%maxid_collision, num_images())
+               else
+                  collider%maxid_collision = collider%maxid_collision + 1
+               end if
 #else
                collider%maxid_collision = collider%maxid_collision + 1
 #endif
@@ -935,33 +932,6 @@ contains
       end select
 
       return
-#ifdef COARRAY
-
-   contains
-
-      subroutine next_collision_id(maxid)
-         !! Advances the collision id across all images, so that no two images hand out the same id. The critical construct
-         !! sits in its own procedure because gfortran (-fcoarray=lib) leaves the lock token of a critical construct undefined
-         !! when the construct is nested in a single select type or block, which fails at link time.
-         implicit none
-         ! Arguments
-         integer(I4B), intent(inout) :: maxid
-            !! The largest collision id known to this image on entry; the new collision id on return
-         ! Internals
-         integer(I4B), save :: maxid_collision[*] = 0
-         integer(I4B) :: i
-
-         critical
-            do i = 1, num_images()
-               maxid = max(maxid_collision[i], maxid)
-            end do
-            maxid = maxid + 1
-            maxid_collision = maxid
-         end critical
-
-         return
-      end subroutine next_collision_id
-#endif
    end subroutine collision_util_take_snapshot
 
 
@@ -1060,7 +1030,9 @@ contains
          impactors%ke_orbit(:)  = impactors%ke_orbit(:)   / collider%Escale
          impactors%ke_rot(:)   = impactors%ke_rot(:)    / collider%Escale
 
-         do concurrent(i = 1:2)
+         ! The collision code uses plain loops: ifx 2024.1 loses polymorphic associate names (impactors, fragments) inside DO
+         ! CONCURRENT bodies
+         do i = 1, 2
             impactors%rot(:, i) = impactors%L_rot(:, i) / (impactors%mass(i) * impactors%radius(i)**2 * impactors%Ip(3, i))
          end do
 
@@ -1114,11 +1086,7 @@ contains
          impactors%L_orbit   = impactors%L_orbit   * collider%Lscale
          impactors%ke_orbit  = impactors%ke_orbit  * collider%Escale
          impactors%ke_rot   = impactors%ke_rot   * collider%Escale
-#ifdef DOCONLOC
-         do concurrent(i = 1:2) shared(impactors)
-#else
-         do concurrent(i = 1:2)
-#endif
+         do i = 1, 2
             impactors%rot(:, i) = impactors%L_rot(:, i) / (impactors%mass(i) * impactors%radius(i)**2 * impactors%Ip(3, i)) &
                                   * RAD2DEG
          end do
