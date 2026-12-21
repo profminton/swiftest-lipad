@@ -170,18 +170,16 @@ contains
          !! WHM massive body object
       ! Internals
       integer(I4B)                 :: i, npl
-      real(DP), dimension(NDIM)    :: ah1h, ah1j
 
       npl = pl%nbody
+      ! No local arrays: LLVM Flang allocates them on the heap in every iteration
 #ifdef DOCONLOC
-      do concurrent (i = 2:npl) shared(pl, cb) local(ah1j, ah1h)
+      do concurrent (i = 2:npl) shared(pl, cb)
 #else
       do concurrent (i = 2:npl)
 #endif
          if (pl%lmask(i)) then
-            ah1j(:) = pl%xj(:, i) * pl%ir3j(i)
-            ah1h(:) = pl%rh(:, i) * pl%ir3h(i)
-            pl%ah(:, i) = pl%ah(:, i) + cb%Gmass * (ah1j(:) - ah1h(:))
+            pl%ah(:, i) = pl%ah(:, i) + cb%Gmass * (pl%xj(:, i) * pl%ir3j(i) - pl%rh(:, i) * pl%ir3h(i))
          end if
       end do
 
@@ -278,6 +276,10 @@ contains
             end do
             call pl%accel(nbody_system, param, t)
          end if
+         ! The central body's spin takes the reaction to the torque of its non-spherical gravity on the bodies, and the bodies
+         ! are kicked with the field of the axis in the middle of that turn (see swiftest_obl_kick_cb_spin)
+         if (param%lnon_spherical_cb) call swiftest_obl_kick_cb_spin(nbody_system, param, t, dt, merge(1, 2, lbeg), &
+                                                                     lreflex=.true., ltp=.false., lext=.false.)
 #ifdef DOCONLOC
          do concurrent(i = 1:npl) shared(pl, dt)
 #else
@@ -287,9 +289,6 @@ contains
                pl%vh(:, i) = pl%vh(:, i) + pl%ah(:, i) * dt
             end if
          end do
-         ! The central body's spin takes the reaction to the torque of its non-spherical gravity on the bodies (pl%aobl, from
-         ! the accelerations of this kick)
-         if (param%lnon_spherical_cb) call swiftest_obl_kick_cb_spin(nbody_system, param, dt)
          if (param%lenergy .and. allocated(nbody_system%ledger_accel)) then
             call nbody_system%book_ledger_kick(pl, pl%vh, dt, lbarycentric=.false.)
          end if

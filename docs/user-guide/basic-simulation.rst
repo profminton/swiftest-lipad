@@ -83,29 +83,29 @@ steps are saved to file: ``tstep_out``, ``istep_out``, and ``nstep_out``.
   is equivalent to the standard linear output (i.e. ``f==1``) and is the same as not passing anything for this argument.
 
 Simulation data is stored as a normalized Apache Arrow IPC dataset directory (``data.swiftest/`` by default), which streams
-active-body records contiguously and supports zero-copy memory-mapped reads in Python. To amortize disk writes during long runs,
-Swiftest has a ``dump_cadence`` parameter that controls how often buffered output frames are flushed to disk. The integer value passed
-to ``dump_cadence`` controls the number of output steps (as determined by ``istep_out``) between disk dumps. The default value is 10,
-which means that Swiftest will store 10 outputs in memory before appending them to disk.
-Setting ``dump_cadence`` to 0 is a special case that tells Swiftest to store *all* output in memory until the end of the
-simulation. This is useful for short simulations, but can be memory intensive for long simulations.
+active-body records contiguously and supports zero-copy memory-mapped reads in Python. Swiftest keeps the output frames in
+memory as it takes them and writes them to disk from time to time. By default it chooses when: it writes the frames it holds
+once ``dump_interval`` seconds of wall time (60 by default) have passed since the last write, or sooner if they grow large. A
+run whose frames are cheap writes them in batches, which keeps the disk from slowing it down, and one whose frames take longer
+than that writes each as it is taken, so the files are never far behind the run and can be read while it goes on.
+
+To look at a run that is still going, read its output as usual, for example with
+``swiftest.Simulation(simdir=..., read_data=True)``. It gives the frames written so far. If the read catches a write in
+progress, the frames that are not yet complete on disk are left out, with a warning, and the next read picks them up.
+
+The ``dump_cadence`` parameter sets it instead: ``dump_cadence=1`` writes each frame as it is taken, ``dump_cadence=n`` keeps
+``n`` frames in memory and then writes them together, and ``dump_cadence=0`` keeps all of them in memory until the end of the
+run. Writing only at the end is the fastest for short runs, but uses the most memory, and nothing is on disk if the run is
+stopped before it ends.
 
 .. note::
-  Changing the value of ``dump_cadence`` does not change the amount of data that is output by the end of the simulation. It only
-  changes how often the data is written to disk. Changing the value of ``tstep_out`` (or ``istep_out``) *does* change the amount of
-  data that is output by the end of the simulation. Intermediate steps between output steps are not saved to disk, and cannot be
-  recovered after the simulation has finished.
-
-The choice of what values to set for ``tstep_out`` (or ``istep_out``), ``nstep_out``, and ``dump_cadence`` depends on the particular
-simulation. Higher values of ``dump_cadence`` are typically useful for simulations with small numbers of bodies and small values
-of ``tstep_out`` where frequent writing to disk can severely impact performance. For simulations with large numbers of bodies and
-larger values of ``tstep_out``, it is often better to set ``dump_cadence`` to a smaller value and write the data to disk more often
-so that the memory usage does not become too large. The default value of ``dump_cadence`` of 10 is a good compromise for most use
-cases.
+  When the frames are written does not change them: the files a run writes are the same, bit for bit, whichever is chosen. The
+  frames themselves are set by ``tstep_out`` (or ``istep_out``) and ``nstep_out``. The steps between output frames are not
+  saved to disk, and cannot be recovered after the simulation has finished.
 
 We can set these simulation parameters using the :func:`set_parameter <swiftest.Simulation.set_parameter>` method.
-Here we run a simulation for 10,000 y with a step size of 0.01 y, saving outputs every 100 y and buffering in memory until the end
-with ``dump_cadence=0``:
+Here we run a simulation for 10,000 y with a step size of 0.01 y, saving outputs every 100 y and buffering in memory until the
+end with ``dump_cadence=0``:
 
 .. code-block:: python
 
@@ -172,6 +172,22 @@ or from any other output frame, make that frame the initial conditions and set a
     sim.run(tstop=2.0e4)
 
 The next run replaces the output of the previous one, so copy the simulation directory first if you need to keep it.
+
+Running Backward in Time
+------------------------
+
+A negative ``dt`` with a ``tstop`` before ``tstart`` integrates backward in time. The WHM, HELIO and TU4 integrators
+can do this, because their steps are symmetric in time, for runs with conservative forces only: a backward run stops with
+an error if it has tides, radiation forces, the Yarkovsky effect, YORP, or test particle migration or damping, and the
+other integrators, which handle collisions and close encounters, cannot run backward. ``tstep_out`` can be given with
+either sign. The frames are written in the order of the run, so their times decrease, and a backward run can be
+restarted like any other. To turn around at its earliest frame and run forward again:
+
+.. code-block:: python
+
+    sim.run(tstop=-1.0e4, dt=-0.01, tstep_out=100.0)
+    sim.init_cond_from_frame(-1)  # the earliest frame, at t = -1e4
+    sim.run(tstop=1.0e4, dt=0.01)
 
 Analyzing Simulation Output
 =============================

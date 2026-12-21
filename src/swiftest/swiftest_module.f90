@@ -87,7 +87,7 @@ module swiftest
       character(STRMAX) :: name             !! Body name in the initial conditions
       real(DP) :: efficiency                !! Multiplier for the tabulated rates
       real(DP), allocatable :: tilt(:)      !! Obliquity nodes in radians
-      real(DP), allocatable :: rate(:,:)    !! Axial and obliquity torque divided by polar inertia in SI
+      real(DP), allocatable :: rate(:,:)    !! Axial and obliquity torque coefficients, in units of F R^3 / c
       real(DP), allocatable :: slope(:,:)   !! Derivative of rate with respect to obliquity
    end type swiftest_yorp_table
 
@@ -322,6 +322,19 @@ module swiftest
          !! Barycentric acceleration due to central body oblatenes at beginning of step (at time pl%tbeg)
       real(DP), dimension(NDIM)                   :: aoblend  = 0.0_DP
          !! Barycentric acceleration due to central body oblatenes at end of step (at time pl%tend)
+      real(DP), dimension(NDIM)                   :: rotkbeg  = 0.0_DP
+         !! Spin (deg / TU) whose axis the massive bodies' kick at time tkbeg used: the middle of that kick (see
+         !! swiftest_obl_kick_cb_spin). The test particles' kick at that time uses it too
+      real(DP), dimension(NDIM)                   :: rotkend  = 0.0_DP
+         !! As rotkbeg, for the kick at time tkend
+      real(DP)                                    :: tkbeg    = 0.0_DP
+         !! Time of the kick that rotkbeg belongs to
+      real(DP)                                    :: tkend    = 0.0_DP
+         !! Time of the kick that rotkend belongs to
+      logical                                     :: lkbeg    = .false.
+         !! rotkbeg is set
+      logical                                     :: lkend    = .false.
+         !! rotkend is set
       real(DP), dimension(NDIM)                   :: rb       = 0.0_DP
          !! Barycentric position (units DU)
       real(DP), dimension(NDIM)                   :: vb       = 0.0_DP
@@ -370,6 +383,8 @@ module swiftest
          !! Sets the rotation phase at the end of the step about to be taken
       procedure :: rotphase_at     => swiftest_drift_cb_rotphase_at
          !! Rotation phase at a given time
+      procedure :: rot_at          => swiftest_obl_cb_rot_at
+         !! Spin whose axis the field takes at a given time: that of the massive bodies' kick at that time, if any
       procedure :: phase_twist     => swiftest_drift_cb_phase_twist
          !! Change in the rotation phase as the spin axis moves from rotaxis to that of rot
       procedure :: rotphase_commit => swiftest_drift_cb_rotphase_commit
@@ -924,6 +939,9 @@ module swiftest
          !! Displays helpful information about the run
       procedure :: dump                    => swiftest_io_dump_system
          !! Dump the state of the nbody_system to a file
+      procedure :: frame_taken             => swiftest_util_frame_taken_system
+         !! Called as each output frame is taken: a run can restart from any frame, so an integrator that carries state
+         !! between steps which a restart cannot know (IAS15) discards it here
       procedure :: get_t0_values           => swiftest_io_get_t0_values_system
          !! Reads initial (t0) conservation reference values on restart
       procedure :: read_in                 => swiftest_io_read_in_system
@@ -1010,6 +1028,8 @@ module swiftest
          !! Child steps since its last output frame
       integer(I4B)                              :: idump = 0
          !! Output frames since its last dump
+      integer(I8B)                              :: iloop_frame = -1
+         !! The child's step count (param%iloop) at its latest output frame
       type(walltimer)                           :: timer
          !! Wall time of the child's steps, for its status report
       logical                                   :: lstepped = .false.
@@ -1394,6 +1414,14 @@ module swiftest
          class(swiftest_parameters), intent(in)    :: param
             !! Current run configuration parameters
       end subroutine swiftest_gr_vh2pv_body
+
+      module subroutine swiftest_io_check_backward(param, unit)
+         implicit none
+         class(swiftest_parameters), intent(in) :: param
+            !! Current run configuration parameters
+         integer(I4B),               intent(in) :: unit
+            !! Unit to write the error to
+      end subroutine swiftest_io_check_backward
 
       module subroutine swiftest_io_compact_output(self, param, timer)
          implicit none
@@ -1995,15 +2023,35 @@ module swiftest
             !! Swiftest central body object
       end subroutine swiftest_obl_set_cb_rot
 
-      module subroutine swiftest_obl_kick_cb_spin(nbody_system, param, dt)
+      module subroutine swiftest_obl_kick_cb_spin(nbody_system, param, t, dt, islot, lreflex, ltp, lext)
          implicit none
          class(swiftest_nbody_system), target, intent(inout) :: nbody_system
             !! Swiftest nbody system object
          class(swiftest_parameters),   intent(in)    :: param
             !! Current run configuration parameters
+         real(DP),                     intent(in)    :: t
+            !! Time of the kick
          real(DP),                     intent(in)    :: dt
-            !! Time step of the kick
+            !! Length of the kick, which may be negative
+         integer(I4B),                 intent(in)    :: islot
+            !! Keep the axis of the kick for the test particles' kick at the same time: 1 in rotkbeg, 2 in rotkend, 0 not
+         logical,                      intent(in)    :: lreflex
+            !! The field accelerations are relative to the central body (see swiftest_non_spherical_cb_acc_pl)
+         logical,                      intent(in)    :: ltp
+            !! Recompute the test particles' field accelerations too, for a kick of theirs that follows at once
+         logical,                      intent(in)    :: lext
+            !! The external perturbers' torque on the figure turns the spin in the same kick
       end subroutine swiftest_obl_kick_cb_spin
+
+      pure module function swiftest_obl_cb_rot_at(self, t) result(rot)
+         implicit none
+         class(swiftest_cb), intent(in) :: self
+            !! Swiftest central body object
+         real(DP),           intent(in) :: t
+            !! Time
+         real(DP), dimension(NDIM) :: rot
+            !! Spin (deg / TU) whose axis the field takes at t
+      end function swiftest_obl_cb_rot_at
 
       pure module subroutine swiftest_obl_cb_spin_torque(nbody_system, param, torque, lactive)
          implicit none
@@ -2394,6 +2442,24 @@ module swiftest
          class(swiftest_parameters),    intent(inout) :: param
             !! Run configuration parameters of the system it perturbs
       end subroutine swiftest_ext_pert_advance
+
+      module subroutine swiftest_ext_pert_frame(child, nbody_system, param)
+         implicit none
+         type(swiftest_ext_pert_child), intent(inout) :: child
+            !! External perturber simulation
+         class(swiftest_nbody_system),  target, intent(inout) :: nbody_system
+            !! The system it perturbs
+         class(swiftest_parameters),    intent(inout) :: param
+            !! Run configuration parameters of the system it perturbs
+      end subroutine swiftest_ext_pert_frame
+
+      module subroutine swiftest_ext_pert_snapshot(nbody_system, snapshot)
+         implicit none
+         class(swiftest_nbody_system), intent(in)    :: nbody_system
+            !! The system the perturbers act on
+         class(swiftest_nbody_system), intent(inout) :: snapshot
+            !! Its snapshot
+      end subroutine swiftest_ext_pert_snapshot
 
       module subroutine swiftest_ext_pert_dump(child, nbody_system, param)
          implicit none
@@ -3611,7 +3677,7 @@ module swiftest
             !! Array holding the indices of the two bodies involved in the collision)
       end subroutine swiftest_util_make_impactors_pl
 
-      module subroutine swiftest_util_peri(n, m, r, v, atp, q, isperi)
+      module subroutine swiftest_util_peri(n, m, r, v, atp, q, isperi, tdir)
          implicit none
          integer(I4B),                 intent(in)    :: n
             !! Number of bodies
@@ -3627,6 +3693,8 @@ module swiftest
             !! Periapsis
          integer(I4B), dimension(:),   intent(inout) :: isperi
             !! Periapsis passage flag
+         real(DP),                     intent(in)    :: tdir
+            !! Direction of time: the sign of the step (-1 for a backward run)
       end subroutine swiftest_util_peri
 
       module subroutine swiftest_util_peri_body(self, nbody_system, param)
@@ -3927,6 +3995,12 @@ module swiftest
             !! Swiftest central body object
       end subroutine swiftest_util_set_rhill_approximate
 
+      module subroutine swiftest_util_frame_taken_system(self)
+         implicit none
+         class(swiftest_nbody_system), intent(inout) :: self
+            !! Swiftest nbody system object
+      end subroutine swiftest_util_frame_taken_system
+
       module subroutine swiftest_util_snapshot_system(self, param, nbody_system, t, arg)
          implicit none
          class(swiftest_storage),      intent(inout)        :: self
@@ -4151,6 +4225,18 @@ module swiftest
          type(swiftest_parameters), intent(inout) :: param
             !! Current run configuration parameters, broadcast from image 1
       end subroutine swiftest_coarray_coclone_param
+   end interface
+
+   interface coscatter
+      module subroutine swiftest_coarray_component_scatter_info_arr1D(var, counts, src_img)
+         implicit none
+         type(swiftest_particle_info), dimension(:), allocatable, intent(inout) :: var
+            !! Variable to be scattered; on exit, each image holds only its own block of the source image's array
+         integer(I4B), dimension(:), intent(in) :: counts
+            !! Number of bodies that go to each image (the same on all images)
+         integer(I4B), intent(in), optional :: src_img
+            !! Source image to scatter from (default 1)
+      end subroutine swiftest_coarray_component_scatter_info_arr1D
    end interface
 
    interface cocollect

@@ -14,7 +14,49 @@ submodule (shgrav) s_shgrav_accel
    use swiftest
    implicit none
 
+   integer(I4B), parameter :: NLANE = 8
+      !! Points evaluated together, one per SIMD lane
+
+   type :: shgrav_table
+      !! Recurrence tables of shgrav_tables up to some degree. A table for a degree holds the one for every lower degree as
+      !! its first elements, so one table serves every field up to its degree.
+      integer(I4B) :: l_max = -1
+      real(DP), dimension(:), allocatable :: f1, f2, rn, sqr
+   end type shgrav_table
+
+   type(shgrav_table), pointer, save :: shgrav_cache => null()
+      !! The tables for the largest degree asked for so far. A larger degree replaces the pointer with a new table and
+      !! leaves the old one allocated, so a thread still reading the old one is never left with freed memory.
+
 contains
+
+   function shgrav_table_for(l_max) result(tab)
+      !! author: David A. Minton
+      !!
+      !! The recurrence tables for fields up to degree l_max, built the first time a degree that large is asked for
+      implicit none
+      integer(I4B), intent(in) :: l_max
+         !! Largest degree
+      type(shgrav_table), pointer :: tab
+      integer(I4B) :: nlm
+
+      !$omp critical (shgrav_table_cache)
+      if (associated(shgrav_cache)) then
+         if (shgrav_cache%l_max < l_max) nullify(shgrav_cache)
+      end if
+      if (.not. associated(shgrav_cache)) then
+         allocate(shgrav_cache)
+         nlm = (l_max + 1) * (l_max + 2) / 2
+         allocate(shgrav_cache%f1(nlm), shgrav_cache%f2(nlm), shgrav_cache%rn(nlm), shgrav_cache%sqr(2 * l_max + 3))
+         call shgrav_tables(l_max, shgrav_cache%f1, shgrav_cache%f2, shgrav_cache%sqr, shgrav_cache%rn)
+         shgrav_cache%l_max = l_max
+      end if
+      tab => shgrav_cache
+      !$omp end critical (shgrav_table_cache)
+
+      return
+   end function shgrav_table_for
+
 
    module function shgrav_body_frame(rot) result(E)
       !! author: David A. Minton
@@ -35,7 +77,7 @@ contains
 
       E(:,:) = 0.0_DP
       E(1, 1) = 1.0_DP; E(2, 2) = 1.0_DP; E(3, 3) = 1.0_DP
-      smag = norm2(rot)
+      smag = sqrt(dot_product(rot, rot))
       if (.not. (smag > 0.0_DP)) return
       s(:) = rot(:) / smag
       n(:) = swiftest_drift_equator_node(s)
@@ -99,131 +141,186 @@ contains
    end subroutine shgrav_tables
 
 
-   pure subroutine shgrav_plmbar(p, pd, l_max, z, u, f1, f2, sqr)
+   pure subroutine shgrav_plmbar(nb, nlm, p, pd, l_max, z, u, f1, f2, sqr)
       !! author: David A. Minton
       !!
-      !! The 4-pi normalized associated Legendre functions at z = cos(theta), without the Condon-Shortley phase: the
-      !! algorithm of SHTOOLS's PlmBar (Holmes and Featherstone 2002, with its scaling against underflow), with the
-      !! recurrence factors passed in. PlmBar keeps them in saved variables, which makes it unsafe to call from threads.
-      !! Also returns P(l, m) / sin(theta) for m >= 1, from the same recurrence with one power of sin(theta) fewer, so it
-      !! holds on the pole too, where the m = 1 functions over sin(theta) do not vanish.
+      !! The 4-pi normalized associated Legendre functions at z = cos(theta), without the Condon-Shortley phase, at nb points
+      !! at once (one per SIMD lane): the algorithm of SHTOOLS's PlmBar (Holmes and Featherstone 2002, with its scaling
+      !! against underflow), with the recurrence factors passed in. PlmBar keeps them in saved variables, which makes it
+      !! unsafe to call from threads. Also returns P(l, m) / sin(theta) for m >= 1, from the same recurrence with one power
+      !! of sin(theta) fewer, so it holds on the pole too, where the m = 1 functions over sin(theta) do not vanish. The values
+      !! up to a degree do not depend on l_max, so points that need fewer degrees can share the recurrence.
       implicit none
-      real(DP), dimension(:), intent(out) :: p
-         !! The functions, indexed as PlmIndex(l, m) = l * (l + 1) / 2 + m + 1
-      real(DP), dimension(:), intent(out) :: pd
+      integer(I4B), intent(in) :: nb
+         !! Number of points (at most NLANE)
+      integer(I4B), intent(in) :: nlm
+         !! Size of the second dimension of p and pd, at least (l_max + 1) * (l_max + 2) / 2
+      real(DP), dimension(NLANE, nlm), intent(out) :: p
+         !! The functions, indexed as (point, PlmIndex(l, m) = l * (l + 1) / 2 + m + 1)
+      real(DP), dimension(NLANE, nlm), intent(out) :: pd
          !! The functions over sin(theta), indexed as p (0 for m = 0)
       integer(I4B), intent(in) :: l_max
          !! Largest degree
-      real(DP), intent(in) :: z, u
+      real(DP), dimension(NLANE), intent(in) :: z, u
          !! cos(theta) and sin(theta). PlmBar takes sin(theta) as sqrt(1 - z**2), which loses digits near the poles
       real(DP), dimension(:), intent(in) :: f1, f2, sqr
          !! Recurrence factors and square roots (see shgrav_tables)
       real(DP), parameter :: scalef = 1.0e-280_DP
-      real(DP) :: pmm, rescalem, rescale1
-      integer(I4B) :: k, kstart, l, m
+      real(DP) :: pmm, pmm_top
+      real(DP), dimension(NLANE) :: rescalem, rescale1
+      integer(I4B) :: i, k, kstart, l, m
 
-      p(1) = 1.0_DP
-      pd(1) = 0.0_DP
+      p(1:nb, 1) = 1.0_DP
+      pd(1:nb, 1) = 0.0_DP
       if (l_max == 0) return
-      p(2) = sqr(3) * z
-      pd(2) = 0.0_DP
+      do i = 1, nb
+         p(i, 2) = sqr(3) * z(i)
+      end do
+      pd(1:nb, 2) = 0.0_DP
       k = 2
       do l = 2, l_max
          k = k + l
-         p(k) = f1(k) * z * p(k-l) - f2(k) * p(k-2*l+1)
-         pd(k) = 0.0_DP
+         do i = 1, nb
+            p(i, k) = f1(k) * z(i) * p(i, k-l) - f2(k) * p(i, k-2*l+1)
+            pd(i, k) = 0.0_DP
+         end do
       end do
 
       pmm = sqr(2) * scalef
-      rescalem = 1.0_DP / scalef
+      rescalem(1:nb) = 1.0_DP / scalef
       kstart = 1
       do m = 1, l_max - 1
-         rescale1 = rescalem          ! sin(theta)**(m-1) / scalef
-         rescalem = rescalem * u      ! sin(theta)**m / scalef
+         do i = 1, nb
+            rescale1(i) = rescalem(i)          ! sin(theta)**(m-1) / scalef
+            rescalem(i) = rescalem(i) * u(i)   ! sin(theta)**m / scalef
+         end do
          kstart = kstart + m + 1
          pmm = pmm * sqr(2*m+1) / sqr(2*m)
-         p(kstart) = pmm
          k = kstart + m + 1
-         p(k) = z * sqr(2*m+3) * pmm
+         do i = 1, nb
+            p(i, kstart) = pmm
+            p(i, k) = z(i) * sqr(2*m+3) * pmm
+         end do
          do l = m + 2, l_max
             k = k + l
-            p(k) = z * f1(k) * p(k-l) - f2(k) * p(k-2*l+1)
-            pd(k-2*l+1) = p(k-2*l+1) * rescale1
-            p(k-2*l+1) = p(k-2*l+1) * rescalem
+            do i = 1, nb
+               p(i, k) = z(i) * f1(k) * p(i, k-l) - f2(k) * p(i, k-2*l+1)
+               pd(i, k-2*l+1) = p(i, k-2*l+1) * rescale1(i)
+               p(i, k-2*l+1) = p(i, k-2*l+1) * rescalem(i)
+            end do
          end do
-         pd(k) = p(k) * rescale1
-         p(k) = p(k) * rescalem
-         pd(k-l_max) = p(k-l_max) * rescale1
-         p(k-l_max) = p(k-l_max) * rescalem
+         do i = 1, nb
+            pd(i, k) = p(i, k) * rescale1(i)
+            p(i, k) = p(i, k) * rescalem(i)
+            pd(i, k-l_max) = p(i, k-l_max) * rescale1(i)
+            p(i, k-l_max) = p(i, k-l_max) * rescalem(i)
+         end do
       end do
-      rescale1 = rescalem
-      rescalem = rescalem * u
       kstart = kstart + l_max + 1
-      pd(kstart) = pmm * sqr(2*l_max+1) / sqr(2*l_max) * rescale1
-      p(kstart) = pmm * sqr(2*l_max+1) / sqr(2*l_max) * rescalem
+      pmm_top = pmm * sqr(2*l_max+1) / sqr(2*l_max)
+      do i = 1, nb
+         rescale1(i) = rescalem(i)
+         rescalem(i) = rescalem(i) * u(i)
+         pd(i, kstart) = pmm_top * rescale1(i)
+         p(i, kstart) = pmm_top * rescalem(i)
+      end do
 
       return
    end subroutine shgrav_plmbar
 
 
-   pure subroutine shgrav_g_body(GMcb, r_0, cpc, spc, rl, c_lm, l_max, f1, f2, sqr, rn, g)
+   pure subroutine shgrav_g_batch(nb, GMcb, r_0, cpc, spc, rl, c_lm, l_max, nlm, f1, f2, sqr, rn, p, pd, cm, sm, g)
       !! author: Kaustub P. Anand and David A. Minton
       !!
-      !! Acceleration from the spherical harmonic terms (degree 1 and up) at one point, in the central body's frame. The
-      !! angles come from the position's components, cos and sin of m * phi from the angle-sum recurrence, and r_0**l / r**l
-      !! from a running product, so a point costs one Legendre recurrence and no trigonometric functions.
+      !! Acceleration from the spherical harmonic terms (degree 1 and up) at nb points at once (one per SIMD lane), in the
+      !! central body's frame. The angles come from the position's components, cos and sin of m * phi from the angle-sum
+      !! recurrence, and r_0**l / r**l from a running product, so a point costs one Legendre recurrence and no trigonometric
+      !! functions. The sum at a point stops at the first degree l with (r_0 / r)**l below the machine epsilon: the
+      !! coefficients are below 1 when they are normalized, so those terms are below the rounding of the monopole, and a
+      !! distant point costs only a few degrees. The points share the recurrence up to the largest of their degrees; a point's
+      !! terms above its own degree are added as zeros, so each point gets the same sum, to the bit, as on its own.
       implicit none
+      integer(I4B), intent(in) :: nb
+         !! Number of points (at most NLANE)
       real(DP), intent(in) :: GMcb, r_0
          !! G * mass and radius of the central body
       real(DP), intent(in) :: cpc, spc
          !! cos and sin of the central body's rotation phase
-      real(DP), dimension(NDIM), intent(in) :: rl
-         !! Position in the central body's frame
+      real(DP), dimension(NLANE, NDIM), intent(in) :: rl
+         !! Positions in the central body's frame
       real(DP), dimension(:, :, :), intent(in) :: c_lm
          !! Spherical harmonic coefficients
-      integer(I4B), intent(in) :: l_max
-         !! Largest degree
+      integer(I4B), intent(in) :: l_max, nlm
+         !! Largest degree, and (l_max + 1) * (l_max + 2) / 2
       real(DP), dimension(:), intent(in) :: f1, f2, sqr, rn
          !! Tables from shgrav_tables
-      real(DP), dimension(NDIM), intent(out) :: g
-         !! Acceleration in the central body's frame
-      real(DP), dimension((l_max + 1) * (l_max + 2) / 2) :: p, pd
-      real(DP), dimension(0:l_max) :: cm, sm
-      real(DP) :: rho, r_mag, cos_theta, sin_theta, cphi, sphi, cpb, spb, z
-      real(DP) :: plm, plm1, ccss, cssc, fac1, fac2, r_fac, q, c, s
-      integer(I4B) :: l, m, k
+      real(DP), dimension(NLANE, nlm), intent(out) :: p, pd
+         !! Work space for the Legendre functions
+      real(DP), dimension(NLANE, 0:l_max), intent(out) :: cm, sm
+         !! Work space for cos and sin of m * phi
+      real(DP), dimension(NLANE, NDIM), intent(out) :: g
+         !! Accelerations in the central body's frame
+      real(DP), dimension(NLANE) :: rho, r_mag, cos_theta, sin_theta, cphi, sphi, cpb, spb, z, q, r_fac
+      integer(I4B), dimension(NLANE) :: l_top
+      real(DP) :: plm, plm1, ccss, cssc, fac1, fac2, c, s, ql, rf
+      integer(I4B) :: i, l, m, k, l_all
 
-      g(:) = 0.0_DP
-      rho = sqrt(rl(1)**2 + rl(2)**2)
-      r_mag = sqrt(rho**2 + rl(3)**2)
-      cos_theta = rl(3) / r_mag
-      sin_theta = rho / r_mag
-      if (rho > 0.0_DP) then
-         cphi = rl(1) / rho
-         sphi = rl(2) / rho
-      else
-         cphi = 1.0_DP
-         sphi = 0.0_DP
-      end if
-      ! The phase of the point relative to the central body's
-      cpb = cphi * cpc + sphi * spc
-      spb = sphi * cpc - cphi * spc
-      cm(0) = 1.0_DP
-      sm(0) = 0.0_DP
-      do m = 1, l_max
-         cm(m) = cm(m-1) * cpb - sm(m-1) * spb
-         sm(m) = sm(m-1) * cpb + cm(m-1) * spb
+      g(1:nb, :) = 0.0_DP
+      do i = 1, nb
+         rho(i) = sqrt(rl(i, 1)**2 + rl(i, 2)**2)
+         r_mag(i) = sqrt(rho(i)**2 + rl(i, 3)**2)
+         cos_theta(i) = rl(i, 3) / r_mag(i)
+         sin_theta(i) = rho(i) / r_mag(i)
+         if (rho(i) > 0.0_DP) then
+            cphi(i) = rl(i, 1) / rho(i)
+            sphi(i) = rl(i, 2) / rho(i)
+         else
+            cphi(i) = 1.0_DP
+            sphi(i) = 0.0_DP
+         end if
+         q(i) = r_0 / r_mag(i)
+      end do
+      ! The degrees that are above the rounding of the monopole at each point
+      do i = 1, nb
+         l_top(i) = 0
+         ql = 1.0_DP
+         do l = 1, l_max
+            ql = ql * q(i)
+            if (ql < epsilon(1.0_DP)) exit
+            l_top(i) = l
+         end do
+      end do
+      l_all = maxval(l_top(1:nb))
+      if (l_all == 0) return
+
+      ! The phase of each point relative to the central body's
+      do i = 1, nb
+         cpb(i) = cphi(i) * cpc + sphi(i) * spc
+         spb(i) = sphi(i) * cpc - cphi(i) * spc
+         cm(i, 0) = 1.0_DP
+         sm(i, 0) = 0.0_DP
+      end do
+      do m = 1, l_all
+         do i = 1, nb
+            cm(i, m) = cm(i, m-1) * cpb(i) - sm(i, m-1) * spb(i)
+            sm(i, m) = sm(i, m-1) * cpb(i) + cm(i, m-1) * spb(i)
+         end do
       end do
 
       ! A cos_theta too small underflows in the recurrence
-      z = cos_theta
-      if (abs(z) < epsilon(0.0_DP)) z = 0.0_DP
-      call shgrav_plmbar(p, pd, l_max, z, sin_theta, f1, f2, sqr)
+      do i = 1, nb
+         z(i) = cos_theta(i)
+         if (abs(z(i)) < epsilon(0.0_DP)) z(i) = 0.0_DP
+      end do
+      call shgrav_plmbar(nb, nlm, p, pd, l_all, z, sin_theta, f1, f2, sqr)
 
-      q = r_0 / r_mag
-      r_fac = -GMcb / r_mag**2
-      do l = 1, l_max ! skipping the l = 0 term; It is the spherical body term
-         r_fac = r_fac * q  ! -GMcb * r_0**l / r_mag**(l + 2)
+      do i = 1, nb
+         r_fac(i) = -GMcb / r_mag(i)**2
+      end do
+      do l = 1, l_all ! skipping the l = 0 term; It is the spherical body term
+         do i = 1, nb
+            r_fac(i) = r_fac(i) * q(i)  ! -GMcb * r_0**l / r_mag**(l + 2)
+         end do
          do m = 0, l
             c = c_lm(m+1, l+1, 1)
             s = c_lm(m+1, l+1, 2)
@@ -231,26 +328,108 @@ contains
             if (abs(c) < epsilon(0.0_DP) .and. abs(s) < epsilon(0.0_DP)) cycle
 
             k = l * (l + 1) / 2 + m + 1
-            plm = p(k)
-            ccss = c * cm(m) + s * sm(m)    ! C_lm * cos(m * phi_bar) + S_lm * sin(m * phi_bar)
-            cssc = -c * sm(m) + s * cm(m)   ! - C_lm * sin(m * phi_bar) + S_lm * cos(m * phi_bar), the phi derivative / m
-            if (m < l) then
-               plm1 = p(k+1) * rn(k)        ! p_l,m+1, renormalized to the norm of p_l,m
-            else
-               plm1 = 0.0_DP
-            end if
+            do i = 1, nb
+               plm = p(i, k)
+               ccss = c * cm(i, m) + s * sm(i, m)    ! C_lm * cos(m * phi_bar) + S_lm * sin(m * phi_bar)
+               cssc = -c * sm(i, m) + s * cm(i, m)   ! - C_lm * sin(m * phi_bar) + S_lm * cos(m * phi_bar), d/dphi / m
+               if (m < l) then
+                  plm1 = p(i, k+1) * rn(k)           ! p_l,m+1, renormalized to the norm of p_l,m
+               else
+                  plm1 = 0.0_DP
+               end if
 
-            fac1 = m * pd(k)                ! m * p_l,m / sin(theta), which stays finite on the pole for m = 1
-            fac2 = plm * (l + m + 1) * sin_theta + plm1 * cos_theta
+               fac1 = m * pd(i, k)                   ! m * p_l,m / sin(theta), which stays finite on the pole for m = 1
+               fac2 = plm * (l + m + 1) * sin_theta(i) + plm1 * cos_theta(i)
 
-            g(1) = g(1) + r_fac * (cssc * fac1 * sphi + ccss * (fac2 - fac1) * cphi)
-            g(2) = g(2) + r_fac * (-cssc * fac1 * cphi + ccss * (fac2 - fac1) * sphi)
-            g(3) = g(3) + r_fac * ccss * (plm * (l + m + 1) * cos_theta - plm1 * sin_theta)
+               ! Zero beyond the point's own degrees
+               rf = merge(r_fac(i), 0.0_DP, l <= l_top(i))
+               g(i, 1) = g(i, 1) + rf * (cssc * fac1 * sphi(i) + ccss * (fac2 - fac1) * cphi(i))
+               g(i, 2) = g(i, 2) + rf * (-cssc * fac1 * cphi(i) + ccss * (fac2 - fac1) * sphi(i))
+               g(i, 3) = g(i, 3) + rf * ccss * (plm * (l + m + 1) * cos_theta(i) - plm1 * sin_theta(i))
+            end do
          end do
       end do
 
       return
-   end subroutine shgrav_g_body
+   end subroutine shgrav_g_batch
+
+
+   module subroutine shgrav_acc_points(GMcb, r_0, phase, rot, c_lm, r, acc, lmask)
+      !! author: David A. Minton
+      !!
+      !! Acceleration from the spherical harmonic terms (degree 1 and up) of the central body's field at a set of points.
+      !! The frame and the rotation phase are set up once for all of the points, and the recurrence tables once for every
+      !! field of the same or a lower degree. The points are taken NLANE at a time, one per SIMD lane, and the batches are
+      !! spread over the OpenMP threads when there are enough of them.
+      use omp_tuning, only: omp_tuning_nthreads
+      implicit none
+      real(DP), intent(in) :: GMcb, r_0
+         !! G * mass and radius of the central body
+      real(DP), intent(in) :: phase
+         !! Rotation phase of the central body (radians)
+      real(DP), dimension(:), intent(in) :: rot
+         !! Spin vector of the central body, which sets its pole (zero: the pole is the z axis)
+      real(DP), dimension(:,:,:), intent(in) :: c_lm
+         !! Spherical harmonic coefficients
+      real(DP), dimension(:,:), intent(in) :: r
+         !! Positions relative to the central body (NDIM, n)
+      real(DP), dimension(:,:), intent(inout) :: acc
+         !! Accelerations (NDIM, n); left alone at masked points
+      logical, dimension(:), intent(in), optional :: lmask
+         !! The points to compute (default: all)
+      ! Internals
+      integer(I4B) :: i, j, n, na, nbatch, ib, nb, l_max, nlm, nth
+      real(DP) :: cpc, spc
+      real(DP), dimension(NDIM, NDIM) :: E
+      real(DP), dimension(NLANE, NDIM) :: rl, g
+      integer(I4B), dimension(:), allocatable :: idx
+      real(DP), dimension(:,:), allocatable :: p, pd, cm, sm
+      type(shgrav_table), pointer :: tab
+
+      n = size(r, 2)
+      if (n == 0) return
+      if (present(lmask)) then
+         idx = pack([(j, j = 1, n)], lmask(1:n))
+      else
+         idx = [(j, j = 1, n)]
+      end if
+      na = size(idx)
+      if (na == 0) return
+      l_max = size(c_lm, 2) - 1
+      nlm = (l_max + 1) * (l_max + 2) / 2
+      tab => shgrav_table_for(l_max)
+      cpc = cos(phase)
+      spc = sin(phase)
+      E = shgrav_body_frame(rot(1:NDIM))
+      nbatch = (na + NLANE - 1) / NLANE
+
+      nth = 1
+      !$ nth = omp_tuning_nthreads(int(na, I8B) * int(nlm, I8B))
+      !$omp parallel num_threads(nth) default(private) if(nth > 1) &
+      !$omp shared(na, nbatch, idx, r, acc, E, GMcb, r_0, cpc, spc, c_lm, l_max, nlm, tab)
+      ! Work space for each thread, set up once
+      allocate(p(NLANE, nlm), pd(NLANE, nlm), cm(NLANE, 0:l_max), sm(NLANE, 0:l_max))
+      !$omp do schedule(static)
+      do ib = 1, nbatch
+         nb = min(NLANE, na - (ib - 1) * NLANE)
+         do i = 1, nb
+            j = idx((ib - 1) * NLANE + i)
+            rl(i, :) = E(:, 1) * r(1, j) + E(:, 2) * r(2, j) + E(:, 3) * r(3, j)
+         end do
+         call shgrav_g_batch(nb, GMcb, r_0, cpc, spc, rl, c_lm, l_max, nlm, tab%f1, tab%f2, tab%sqr, tab%rn, p, pd, cm, &
+                             sm, g)
+         do i = 1, nb
+            j = idx((ib - 1) * NLANE + i)
+            ! Back to the reference frame with the transpose of E
+            acc(1:NDIM, j) = E(1, :) * g(i, 1) + E(2, :) * g(i, 2) + E(3, :) * g(i, 3)
+         end do
+      end do
+      !$omp end do
+      deallocate(p, pd, cm, sm)
+      !$omp end parallel
+
+      return
+   end subroutine shgrav_acc_points
 
 
    module subroutine shgrav_g_acc_one(GMcb, r_0, phi_cb, rh, c_lm, g_sph, GMpl, aoblcb, rot)
@@ -258,7 +437,7 @@ contains
       !!
       !! Calculate the acceleration terms for one pair of bodies given c_lm, theta, phi, r. The coefficients are in the
       !! central body's frame (see shgrav_body_frame), whose pole is the spin axis rot; without rot the pole is the z axis.
-      !! Many points in one field go through shgrav_acc, which builds the tables once.
+      !! A set of points in one field goes through shgrav_acc_points, which sets up the tables once.
       implicit none
       ! Arguments
       real(DP), intent(in) :: GMcb
@@ -280,24 +459,14 @@ contains
       real(DP), dimension(:), intent(in), optional :: rot
          !! Spin vector of the central body, which sets its pole
       ! Internals
-      real(DP), dimension(NDIM, NDIM) :: E
-      real(DP), dimension(NDIM) :: rl
-      real(DP), dimension(:), allocatable :: f1, f2, sqr, rn
-      integer(I4B) :: l_max, n
+      real(DP), dimension(NDIM, 1) :: r1, g1
+      real(DP), dimension(NDIM) :: pole
 
-      l_max = size(c_lm, 2) - 1
-      n = (l_max + 1) * (l_max + 2) / 2
-      allocate(f1(n), f2(n), rn(n), sqr(2 * l_max + 3))
-      call shgrav_tables(l_max, f1, f2, sqr, rn)
-      if (present(rot)) then
-         E = shgrav_body_frame(rot)
-         rl(:) = matmul(E, rh(1:NDIM))
-      else
-         rl(:) = rh(1:NDIM)
-      end if
-      call shgrav_g_body(GMcb, r_0, cos(phi_cb), sin(phi_cb), rl, c_lm, l_max, f1, f2, sqr, rn, g_sph)
-      ! Back to the reference frame
-      if (present(rot)) g_sph(:) = matmul(transpose(E), g_sph(:))
+      r1(:, 1) = rh(1:NDIM)
+      pole(:) = 0.0_DP
+      if (present(rot)) pole(:) = rot(1:NDIM)
+      call shgrav_acc_points(GMcb, r_0, phi_cb, pole, c_lm, r1, g1)
+      g_sph(:) = g1(:, 1)
 
       if (present(GMpl) .and. present(aoblcb)) then
          aoblcb(:) = aoblcb(:) - GMpl * g_sph(:) / GMcb
@@ -310,9 +479,7 @@ contains
    module subroutine shgrav_acc(body, nbody_system, t)
       !! author: Kaustub P. Anand and David A. Minton
       !!
-      !! Calculate the acceleration terms for bodies given c_lm values for the central body. The tables, the frame and the
-      !! rotation phase are set up once for all the bodies, and the bodies are spread over the OpenMP threads.
-      use omp_tuning, only: omp_tuning_nthreads
+      !! Calculate the acceleration terms for bodies given c_lm values for the central body (see shgrav_acc_points)
       implicit none
       ! Arguments
       class(swiftest_body), intent(inout) :: body
@@ -322,71 +489,31 @@ contains
       real(DP),             intent(in)    :: t
          !! Time of the accelerations, which sets the central body's rotation phase
       ! Internals
-      integer(I4B) :: i, n, l_max, nlm
-      real(DP) :: phase, cpc, spc, GMcb, r_0
-      real(DP), dimension(NDIM, NDIM) :: E, Et
-      real(DP), dimension(:), allocatable :: f1, f2, sqr, rn
-      real(DP), dimension(:,:,:), allocatable :: c_lm
+      integer(I4B) :: i, n
 
       associate(cb => nbody_system%cb)
          cb%aobl(:) = 0.0_DP
          n = body%nbody
          if (n == 0) return
-         phase = cb%rotphase_at(t) * DEG2RAD
-         cpc = cos(phase)
-         spc = sin(phase)
-         GMcb = cb%Gmass
-         r_0 = cb%radius
-         E = shgrav_body_frame(cb%rot)
-         Et = transpose(E)
-         l_max = size(cb%c_lm, 2) - 1
-         nlm = (l_max + 1) * (l_max + 2) / 2
-         allocate(f1(nlm), f2(nlm), rn(nlm), sqr(2 * l_max + 3))
-         call shgrav_tables(l_max, f1, f2, sqr, rn)
-         c_lm = cb%c_lm
-         call field_acc(n, body%rh, body%lmask, body%aobl)
+         ! Test particles take the axis of the massive bodies' kick at time t, if there was one (see swiftest_obl_cb_rot_at)
+         select type(body)
+         class is (swiftest_tp)
+            call shgrav_acc_points(cb%Gmass, cb%radius, cb%rotphase_at(t) * DEG2RAD, cb%rot_at(t), cb%c_lm, &
+                                   body%rh(:, 1:n), body%aobl(:, 1:n), body%lmask(1:n))
+         class default
+            call shgrav_acc_points(cb%Gmass, cb%radius, cb%rotphase_at(t) * DEG2RAD, cb%rot, cb%c_lm, body%rh(:, 1:n), &
+                                   body%aobl(:, 1:n), body%lmask(1:n))
+         end select
 
          ! The reaction on the central body, summed in body order so that it does not depend on the threads
          select type(body)
          class is (swiftest_pl)
             do i = 1, n
-               if (body%lmask(i)) cb%aobl(:) = cb%aobl(:) - body%Gmass(i) * body%aobl(:, i) / GMcb
+               if (body%lmask(i)) cb%aobl(:) = cb%aobl(:) - body%Gmass(i) * body%aobl(:, i) / cb%Gmass
             end do
          end select
       end associate
       return
-
-   contains
-
-      subroutine field_acc(n, rh, lmask, aobl)
-         !! The field's acceleration at each unmasked body, over the OpenMP threads when there are enough of them
-         implicit none
-         integer(I4B), intent(in) :: n
-            !! Number of bodies
-         real(DP), dimension(:,:), intent(in) :: rh
-            !! Positions relative to the central body
-         logical, dimension(:), intent(in) :: lmask
-            !! The bodies to compute
-         real(DP), dimension(:,:), intent(inout) :: aobl
-            !! Accelerations
-         integer(I4B) :: j, nth
-         real(DP), dimension(NDIM) :: rl, g
-
-         nth = 1
-         !$ nth = omp_tuning_nthreads(int(count(lmask(1:n)), I8B) * int(nlm, I8B))
-         !$omp parallel do num_threads(nth) default(private) schedule(static) if(nth > 1) &
-         !$omp shared(n, rh, lmask, aobl, E, Et, GMcb, r_0, cpc, spc, c_lm, l_max, f1, f2, sqr, rn)
-         do j = 1, n
-            if (.not. lmask(j)) cycle
-            rl(:) = matmul(E, rh(:, j))
-            call shgrav_g_body(GMcb, r_0, cpc, spc, rl, c_lm, l_max, f1, f2, sqr, rn, g)
-            aobl(:, j) = matmul(Et, g)
-         end do
-         !$omp end parallel do
-
-         return
-      end subroutine field_acc
-
    end subroutine shgrav_acc
 
 end submodule s_shgrav_accel

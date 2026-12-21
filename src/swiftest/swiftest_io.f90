@@ -8,6 +8,7 @@
 ! If not, see: https://www.gnu.org/licenses.
 
 submodule (swiftest) s_swiftest_io
+   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
    use param_yaml
    use symba
    use ringmoons
@@ -933,6 +934,49 @@ contains
    end subroutine swiftest_io_log_one_message
 
 
+   module subroutine swiftest_io_check_backward(param, unit)
+      !! author: David A. Minton
+      !!
+      !! A run with a negative step integrates backward in time. Only the integrators whose steps are time-symmetric, and
+      !! only conservative forces, can be run that way: dissipation (tides, drag, migration, damping), thermal forces and
+      !! collisions cannot be reversed, so a backward run with any of them stops here.
+      implicit none
+      ! Arguments
+      class(swiftest_parameters), intent(in) :: param
+         !! Current run configuration parameters
+      integer(I4B),               intent(in) :: unit
+         !! Unit to write the error to
+      ! Internals
+      character(STRMAX) :: what
+
+      if (param%dt >= 0.0_DP) return
+      what = ""
+      if ((param%integrator /= INT_WHM) .and. (param%integrator /= INT_HELIO) .and. (param%integrator /= INT_TU4)) then
+         what = "the " // trim(param%integrator) // " integrator (only WHM, HELIO and TU4 can run backward)"
+      else if (param%ltides) then
+         what = "tides"
+      else if (param%lradiation) then
+         what = "radiation forces"
+      else if (param%lyarkovsky .or. param%lyarkovsky_pl .or. param%lyarkovsky_schach) then
+         what = "the Yarkovsky effect"
+      else if (param%lyorp) then
+         what = "YORP"
+      else if (param%ltp_migration) then
+         what = "test particle migration (tau_a)"
+      else if (param%ltp_damping) then
+         what = "test particle damping"
+      end if
+      if (what /= "") then
+         ! An explicit format, so that no compiler wraps the line (Flang breaks list-directed output at 80 columns)
+         write(unit, '(A)') "A backward run (negative DT) cannot include " // trim(what) // &
+                            ": it is not reversible in time"
+         call base_util_exit(FAILURE, unit)
+      end if
+
+      return
+   end subroutine swiftest_io_check_backward
+
+
    module subroutine swiftest_io_log_start(param, file, header)
       !! author: David A. Minton
       !!
@@ -1122,6 +1166,13 @@ contains
                   param%out_stat = param_value
                case ("DUMP_CADENCE")
                   read(param_value, *, err = 667, iomsg = iomsg) param%dump_cadence
+                  if (param%dump_cadence < 0) then
+                     write(iomsg, *) 'Invalid DUMP_CADENCE. Must be a positive integer or 0.'
+                     iostat = -1
+                     return
+                  end if
+               case ("DUMP_INTERVAL")
+                  read(param_value, *, err = 667, iomsg = iomsg) param%dump_interval
                case ("CHK_CLOSE")
                   call swiftest_io_toupper(param_value)
                   call set_flag(param%lclose)
@@ -1380,8 +1431,14 @@ contains
             return
          end if
          if (.not. tstart_set) param%tstart = param%t0 ! A new run starts at T0
-         if (param%dt <= 0.0_DP) then
+         if (.not. ieee_is_finite(param%dt) .or. (param%dt == 0.0_DP)) then
             write(iomsg, *) 'Invalid timestep: '
+            iostat = -1
+            return
+         end if
+         ! A negative DT integrates backward in time, from T0 down to TSTOP
+         if ((param%tstop - param%t0) * param%dt < 0.0_DP) then
+            write(iomsg, *) 'Invalid TSTOP: it must lie on the side of T0 that the sign of DT runs toward'
             iostat = -1
             return
          end if
@@ -1420,8 +1477,8 @@ contains
                call solve_roots(time_stretcher, param%fstep_out)
             end if
          end if
-         if (param%dump_cadence < 0) then
-            write(iomsg, *) 'Invalid DUMP_CADENCE. Must be a positive integer or 0.'
+         if (.not. (param%dump_interval >= 0.0_DP)) then
+            write(iomsg, *) 'Invalid DUMP_INTERVAL. Must be a number of seconds >= 0.'
             iostat = -1
             return
          end if
@@ -1440,7 +1497,8 @@ contains
             param%in_form = merge("EL", "XV", param%out_form == "EL")
             if ((param%integrator == INT_RINGMOONS) .or. (param%integrator == INT_RINGMOONS_SYMBA)) &
                param%ring_file = param%outfile
-            if (param%tstart <= param%t0) then
+            ! TSTART at T0 (or on the far side of T0 from TSTOP) means the last frame
+            if ((param%tstart - param%t0) * param%dt <= 0.0_DP) then
                call swiftest_arrow_last_frame_time(param%outfile, tlast, lfound_last)
                if (.not. lfound_last) then
                   write(iomsg, *) 'RESTART: there is no output in ' // trim(adjustl(param%outfile)) // ' to restart from'
@@ -1938,7 +1996,8 @@ contains
          end if
 
          call io_param_writer_one("IN_FORM", param%in_form, unit)
-         if (param%dump_cadence > 0) call io_param_writer_one("DUMP_CADENCE", param%dump_cadence, unit)
+         if (param%dump_cadence >= 0) call io_param_writer_one("DUMP_CADENCE", param%dump_cadence, unit)
+         call io_param_writer_one("DUMP_INTERVAL", param%dump_interval, unit)
          if (param%istep_out > 0) then
             call io_param_writer_one("ISTEP_OUT", param%istep_out, unit)
             call io_param_writer_one("BIN_OUT", param%outfile, unit)

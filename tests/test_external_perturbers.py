@@ -13,6 +13,7 @@ Tests of nested simulations: a satellite system (Mars, Phobos, Deimos, and a tes
 Jupiter, which are integrated in an external perturber simulation with a longer step.
 """
 
+import shutil
 from contextlib import chdir
 from decimal import Decimal, getcontext
 from pathlib import Path
@@ -299,7 +300,9 @@ def test_ledger_closes_with_oblate_spinning_central_body(tmp_path, integrator):
     cons = sim.conservation
     E_led, L_led = _total_ledger(sim)
     TE = np.asarray(cons["TE"])
-    assert np.max(np.abs(TE - TE[0] - E_led)) / abs(TE[0]) < 1e-12
+    # The integrators' own error is about 1e-12 here (SyMBA's sits right at it), and builds that round differently, such
+    # as the x86-64-v3 one with fused multiply-adds, move it either way of 1e-12
+    assert np.max(np.abs(TE - TE[0] - E_led)) / abs(TE[0]) < 2e-12
     L = np.array([[v.x, v.y, v.z] for v in cons["L_orbit"]]) + np.array([[v.x, v.y, v.z] for v in cons["L_rot"]])
     L0 = np.linalg.norm(L[0])
     assert np.linalg.norm(L[-1] - L[0]) / L0 > 1e-8
@@ -486,3 +489,119 @@ def test_restart_is_bit_identical(tmp_path):
     part_c = swiftest.Simulation(simdir=child_part, read_data=True, verbose=False).to_xarray("data")
     np.testing.assert_array_equal(full_c.time.values, part_c.time.values)
     np.testing.assert_array_equal(full_c.rh.values, part_c.rh.values)
+
+
+def test_saved_setup_reads_back_and_saves_again(tmp_path):
+    """A nested setup that was saved but not run reads back with its perturbers, saves again, and then runs."""
+    sim = _make_simulation(tmp_path / "sim", tstop=2.0)
+    sim.save()
+    reloaded = swiftest.Simulation(simdir=sim.simdir, read_data=True, verbose=False)
+    names = [str(n) for n in reloaded.external_perturbers.init_cond.name.values]
+    assert {"Sun", "Jupiter"} <= set(names)
+    reloaded.set_parameter(istep_out=50, verbose=False)
+    reloaded.save()
+    reloaded.run()
+    ds = swiftest.Simulation(simdir=sim.simdir, read_data=True, verbose=False).to_xarray("data")
+    assert ds.time.values[-1] == pytest.approx(2.0)
+
+
+def test_frame_by_frame_dumps_match_buffered(tmp_path):
+    """
+    Dumping every frame as it comes (DUMP_CADENCE 1) writes the same streams as buffering them, for the run and for its
+    perturber simulation, which writes streams of the same names from its own directory. Each dump reopens the streams
+    to append to them, from where they ended the last time without reading them again.
+    """
+    ds = {}
+    for cadence in (1, 10):
+        sim = _make_simulation(tmp_path / f"cadence{cadence}", tstop=6.0, step_multiplier=5)
+        sim.set_parameter(tstep_out=0.1, dump_cadence=cadence, verbose=False)
+        sim.run()
+        main = swiftest.Simulation(simdir=sim.simdir, read_data=True, verbose=False).to_xarray("data")
+        child = swiftest.Simulation(simdir=Path(sim.simdir) / "external_perturbers", read_data=True,
+                                    verbose=False).to_xarray("data")  # fmt: skip
+        ds[cadence] = (main, child)
+    for one, buffered in zip(ds[1], ds[10], strict=True):
+        assert one.time.size > 20
+        np.testing.assert_array_equal(one.time.values, buffered.time.values)
+        np.testing.assert_array_equal(one.rh.values, buffered.rh.values)
+        np.testing.assert_array_equal(one.vh.values, buffered.vh.values)
+
+
+def _restart_from(src: Path, dst: Path, tstart: float, integrator: str) -> None:
+    """Copy a finished nested run and run it again from its frame at tstart, to the same end."""
+    shutil.copytree(src, dst)
+    param_file = dst / "param.yaml"
+    param = swiftest.io.read_yaml_param(param_file, {}, verbose=False)
+    swiftest.io.write_yaml_param(dict(param, TSTART=float(tstart), RESTART=True), param_file)
+    with chdir(dst):
+        driver(integrator, "param.yaml", "QUIET")
+
+
+def test_restart_from_any_frame_is_bit_identical(tmp_path):
+    """
+    A nested run restarts from any of its frames, not only its last, and matches the uninterrupted run bit for bit. The
+    frames fall inside the perturber simulation's steps (every 25 steps, against 30 per perturber step) and at their
+    ends: the perturber simulation restarts from its own frame at the start of the step that holds the restart time,
+    which the run had it take for that frame, and takes that step again.
+    """
+    full = _make_simulation(tmp_path / "full", integrator="symba", tstop=1.2, step_multiplier=30, child_integrator="helio")
+    full.set_parameter(tstep_out=0.1, verbose=False)
+    full.run()
+    full_ds = swiftest.Simulation(simdir=full.simdir, read_data=True, verbose=False).to_xarray("data")
+    child_dir = Path(full.simdir) / "external_perturbers"
+    full_c = swiftest.Simulation(simdir=child_dir, read_data=True, verbose=False).to_xarray("data")
+    times = full_ds.time.values
+    child_dt = 30 * DT
+    # The perturber simulation has its own frames at the start of each of its steps that holds a frame of the run
+    for t in times[:-1]:
+        tfloor = np.floor(t / child_dt + 1e-6) * child_dt
+        assert np.min(np.abs(full_c.time.values - tfloor)) < 1e-9
+
+    for k in (5, 6):  # 0.5 lies inside a perturber step (0.48 to 0.6), 0.6 at the end of one
+        part = tmp_path / f"from{k}"
+        _restart_from(Path(full.simdir), part, times[k], "symba")
+        part_ds = swiftest.Simulation(simdir=part, read_data=True, verbose=False).to_xarray("data")
+        np.testing.assert_array_equal(full_ds.time.values, part_ds.time.values)
+        for name in ["Phobos", "Deimos", "Tp"]:
+            np.testing.assert_array_equal(full_ds.rh.sel(name=name).values, part_ds.rh.sel(name=name).values)
+            np.testing.assert_array_equal(full_ds.vh.sel(name=name).values, part_ds.vh.sel(name=name).values)
+        part_c = swiftest.Simulation(simdir=part / "external_perturbers", read_data=True, verbose=False).to_xarray("data")
+        np.testing.assert_array_equal(full_c.time.values, part_c.time.values)
+        np.testing.assert_array_equal(full_c.rh.values, part_c.rh.values)
+        full_p = swiftest.Simulation(simdir=full.simdir, read_data=True, verbose=False).to_xarray("perturbers")
+        part_p = swiftest.Simulation(simdir=part, read_data=True, verbose=False).to_xarray("perturbers")
+        np.testing.assert_array_equal(full_p.rh.values, part_p.rh.values)
+
+
+def test_perturber_states_recorded_with_each_frame(tmp_path):
+    """
+    Each frame of a nested run records the perturbers' states relative to its central body at the frame's time,
+    interpolated across the perturber step, as the dataset "perturbers". Where a frame falls at the end of a perturber
+    step, they are the perturber simulation's own states relative to the host, shifted to the central body.
+    """
+    sim = _make_simulation(tmp_path / "sim", tstop=1.2, step_multiplier=30)
+    sim.set_parameter(tstep_out=0.1, verbose=False)
+    sim.run()
+    out = swiftest.Simulation(simdir=sim.simdir, read_data=True, verbose=False)
+    ds = out.to_xarray("data")
+    pert = out.to_xarray("perturbers")
+    assert set(pert.name.values) == {"Sun", "Jupiter"}
+    np.testing.assert_array_equal(pert.time.values, ds.time.values)
+    assert pert.Gmass.sel(name="Sun").values == pytest.approx(GMSUN)
+    child = swiftest.Simulation(simdir=Path(sim.simdir) / "external_perturbers", read_data=True,
+                                verbose=False).to_xarray("data")  # fmt: skip
+    host = str(child.name.values[child.id.values == int(out.param["EXT_PERT_HOST_ID"])][0])
+    for t in (0.0, 0.6, 1.2):
+        c = child.sel(time=t, method="nearest")
+        assert float(c.time) == pytest.approx(t)
+        p = pert.sel(time=t, method="nearest")
+        for name in ("Sun", "Jupiter"):
+            # The perturber simulation's central body (the Sun) sits at its origin
+            r = np.nan_to_num(c.rh.sel(name=name).values) - c.rh.sel(name=host).values
+            v = np.nan_to_num(c.vh.sel(name=name).values) - c.vh.sel(name=host).values
+            # The central body sits about 1e-8 of Phobos's distance from the barycenter the host stands for
+            np.testing.assert_allclose(p.rh.sel(name=name).values, r, rtol=0, atol=1e-10)
+            np.testing.assert_allclose(p.vh.sel(name=name).values, v, rtol=0, atol=1e-10)
+    # Between the ends the states move smoothly: the Sun's distance changes little from frame to frame
+    dist = np.linalg.norm(pert.rh.sel(name="Sun").values, axis=1)
+    assert np.all(np.abs(np.diff(dist)) < 1e-4)

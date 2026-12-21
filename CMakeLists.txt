@@ -41,7 +41,7 @@ IF(DEFINED ENV{FC})
 ELSEIF(NOT CMAKE_Fortran_COMPILER)
     # If FC is not set, search for the Fortran compilers in the specified order.
     FIND_PROGRAM(Fortran_COMPILER
-               NAMES gfortran gfortran-16 gfortran-15 gfortran-14 gfortran-13 gfortran-12 ifx ifort flang flang-new mpiifort
+               NAMES gfortran gfortran-16 gfortran-15 gfortran-14 gfortran-13 ifx ifort flang flang-new mpiifort
                DOC "Fortran compiler")
 
     # If a compiler is found, set it as the Fortran compiler.
@@ -215,6 +215,11 @@ LIST(APPEND CMAKE_MODULE_PATH ${LOCAL_MODULE_PATH})
 IF (CMAKE_Fortran_COMPILER_ID MATCHES "^Intel")
     SET(COMPILER_OPTIONS "Intel" CACHE STRING "Compiler identified as Intel")
 ELSEIF (CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+    # gfortran 12 and older stop with internal compiler errors on Swiftest's object-oriented code
+    IF (CMAKE_Fortran_COMPILER_VERSION VERSION_LESS 13)
+        MESSAGE(FATAL_ERROR "gfortran ${CMAKE_Fortran_COMPILER_VERSION} is too old: Swiftest needs gfortran 13 or newer. "
+                            "Point FC at a newer gfortran (for example FC=gfortran-14) and use a new build directory.")
+    ENDIF ()
     SET(COMPILER_OPTIONS "GNU" CACHE STRING "Compiler identified as gfortran")
 ELSEIF (CMAKE_Fortran_COMPILER_ID STREQUAL "LLVMFlang" OR CMAKE_Fortran_COMPILER_ID STREQUAL "Flang")
     SET(COMPILER_OPTIONS "LLVMFlang" CACHE STRING "Compiler identified as LLVM Flang")
@@ -257,8 +262,25 @@ ENDIF()
 # Set the name of the swiftest library
 SET(SWIFTEST_LIBRARY ${PROJECT_NAME})
 IF (USE_COARRAY)
-    SET(SWIFTEST_LIBRARY_CAF ${SWIFTEST_LIBRARY}_caf) 
+    SET(SWIFTEST_LIBRARY_CAF ${SWIFTEST_LIBRARY}_caf)
 ENDIF()
+
+# Wheels are built for any CPU of their architecture (MACHINE_CODE_VALUE=generic). On x86-64 they also carry a copy of
+# the library and executable built for x86-64-v3 (AVX2, FMA and BMI2, which Intel CPUs have had since Haswell and AMD
+# CPUs since Excavator), which the Python package runs instead on CPUs that have those instructions (swiftest/_cpu.py).
+OPTION(SWIFTEST_X86_64_V3 "Also build an x86-64-v3 copy of the library and executable (x86-64 Linux and Windows)" OFF)
+SET(SWIFTEST_BUILD_V3 FALSE)
+IF (SWIFTEST_X86_64_V3)
+    IF (APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        MESSAGE(STATUS "SWIFTEST_X86_64_V3 is for x86-64 Linux and Windows: no x86-64-v3 copy is built")
+    ELSEIF (NOT COMPILER_OPTIONS MATCHES "^(GNU|LLVMFlang)$")
+        MESSAGE(STATUS "SWIFTEST_X86_64_V3 needs gfortran or LLVM Flang: no x86-64-v3 copy is built")
+    ELSE ()
+        SET(SWIFTEST_BUILD_V3 TRUE)
+        SET(SWIFTEST_LIBRARY_V3 ${SWIFTEST_LIBRARY}_x86_64_v3)
+        MESSAGE(STATUS "Also building an x86-64-v3 copy of the library and executable")
+    ENDIF ()
+ENDIF ()
 
 INCLUDE(SetParallelizationLibrary)
 
