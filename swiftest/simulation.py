@@ -139,7 +139,7 @@ _RUN_OUTPUT_NAMES = (
     "collisions.log",
     "collisions.nc",
     "encounters.nc",
-    "ext_pert.restart.bin",
+    "ext_pert.restart.bin",  # written by older versions; restarts now read the child's own frames
 )
 
 # Leftovers of interrupted writes (see _fsutil.staging_dir_for and replace_dir) and of migrations
@@ -798,12 +798,20 @@ class Simulation:
                 raise ValueError("YORP requires close_encounter_check to retain body radii")
             if not self.param["YORP_FILE"]:
                 raise ValueError("YORP requires yorp_file")
+            if not self._has_light_source():
+                raise ValueError(
+                    "YORP needs a light source: the torques are computed from every body with a luminosity. Add the "
+                    "Sun with add_solar_system_body('Sun'), here or in the external perturber simulation, or give a "
+                    "body a luminosity with add_body or modify_body."
+                )
             table_path = self.simdir / self.param["YORP_FILE"]
             if not table_path.is_file():
                 raise FileNotFoundError(f"YORP table file does not exist at {table_path}")
 
         if "DT" not in self.param or self.param["DT"] is None:
             dt = self.suggest_dt()
+            if self.param.get("TSTOP") is not None and self.param["TSTOP"] < self.param.get("TSTART", self.param.get("T0", 0.0)):
+                dt = -dt  # A tstop before tstart runs backward
             _log.info(f"No step size was set: using dt = {dt:.6g} {self.TU_name}, 1/20 of the shortest orbital period", verbose)
             self.set_parameter(dt=dt, verbose=False, _verbose_call_only=True)
         if getattr(self, "_pending_tstep_out", None) is not None:
@@ -826,7 +834,7 @@ class Simulation:
         if self._has_ring and not self._is_ringmoons_integrator:
             _warn.warn(f"The simulation has a ring, but the {self.integrator} integrator ignores it (Ringmoons is not active)")
 
-        if self.param["DT"] > (self.param["TSTOP"] - self.param["TSTART"]):
+        if abs(self.param["DT"]) > abs(self.param["TSTOP"] - self.param["TSTART"]):
             _warn.warn(
                 f"dt ({self.param['DT']}) is longer than the run (tstop - tstart = {self.param['TSTOP'] - self.param['TSTART']})"
             )
@@ -931,6 +939,18 @@ class Simulation:
 
         child = self.external_perturbers if self.param.get("EXT_PERT_DIR") else None
         return shines(self, central=False) or (child is not None and shines(child, central=True))
+
+    def _has_light_source(self) -> bool:
+        """Whether any body shines: the central body or a massive body here, or a body of the external perturbers."""
+
+        def shines(sim: Simulation) -> bool:
+            if len(sim.init_cond) == 0 or "luminosity" not in sim.init_cond:
+                return False
+            lum = np.nan_to_num(np.asarray(sim._first_frame()["luminosity"].values, dtype=np.float64))
+            return bool(np.any(lum > 0.0))
+
+        child = self.external_perturbers if self.param.get("EXT_PERT_DIR") else None
+        return shines(self) or (child is not None and shines(child))
 
     def _first_frame(self) -> xr.Dataset:
         """The bodies of the initial conditions, without the time dimension."""
@@ -1054,7 +1074,10 @@ class Simulation:
         if "particle_type" not in ds or CB_TYPE_NAME not in ds.particle_type:
             raise ValueError("Add the central body and its satellites before the external perturbers")
         if "DT" not in self.param or self.param["DT"] is None:
-            self.set_parameter(dt=self.suggest_dt(), verbose=False, _verbose_call_only=True)
+            dt = self.suggest_dt()
+            if self.param.get("TSTOP") is not None and self.param["TSTOP"] < self.param.get("TSTART", self.param.get("T0", 0.0)):
+                dt = -dt  # A tstop before tstart runs backward
+            self.set_parameter(dt=dt, verbose=False, _verbose_call_only=True)
         dt = float(self.param["DT"])
         if host_name is None:
             host_name = str(ds.name.values[(ds.particle_type == CB_TYPE_NAME).values][0])
@@ -1143,7 +1166,7 @@ class Simulation:
 
         nsub = self._external_perturbers_nsub
         if nsub is None:
-            nsub = max(1, int(np.floor(child.suggest_dt() / float(self.param["DT"]))))
+            nsub = max(1, int(np.floor(child.suggest_dt() / abs(float(self.param["DT"])))))
         self.param["EXT_PERT_NSUB"] = nsub
         self._sync_external_perturbers()
         _log.info(
@@ -1162,13 +1185,17 @@ class Simulation:
         if self._external_perturbers is None and self.param.get("EXT_PERT_DIR"):
             childdir = self.simdir / self.param["EXT_PERT_DIR"]
             if (childdir / "param.yaml").exists() or (childdir / "param.in").exists():
-                self._external_perturbers = Simulation(
+                child = Simulation(
                     simdir=childdir,
                     integrator=str(self.param.get("EXT_PERT_INTEGRATOR", "whm")).lower(),
                     read_param=True,
                     read_data=(childdir / "data.swiftest").exists(),
                     verbose=False,
                 )
+                # A child that has not run yet still has its initial conditions, which saving the parent writes again
+                if not (childdir / "data.swiftest").exists() and (childdir / child.param["NC_IN"]).exists():
+                    child.read_init_cond()
+                self._external_perturbers = child
         return self._external_perturbers
 
     def _sync_external_perturbers(self) -> None:
@@ -1186,14 +1213,15 @@ class Simulation:
         tstep_out = getattr(self, "_external_perturbers_tstep_out", None)
         if tstep_out is None:
             tstep_out = float(self.param.get("ISTEP_OUT", 1)) * float(self.param["DT"])
-        istep_out = max(1, int(round(tstep_out / dt)))
+        istep_out = max(1, int(round(abs(tstep_out / dt))))
         child.set_parameter(
             t0=self.param["T0"],
             tstart=self.param["TSTART"],
             tstop=tstop,
             dt=dt,
             istep_out=istep_out,
-            dump_cadence=self.param.get("DUMP_CADENCE", 1),
+            dump_cadence=self.param.get("DUMP_CADENCE"),
+            dump_interval=self.param.get("DUMP_INTERVAL", 60.0),
             compute_conservation_values=self.param.get("ENERGY", False),
             verbose=False,
         )
@@ -1296,6 +1324,7 @@ class Simulation:
         tstep_out: float | None = None,
         nstep_out: int | None = None,
         dump_cadence: int | None = None,
+        dump_interval: float | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """
@@ -1309,15 +1338,18 @@ class Simulation:
             For a restart, the time of the output frame to restart from; left at t0, a restart continues from the last
             frame. For a new simulation, tstart will be set to t0 automatically.
         tstop : float, optional
-            The stopping time for a simulation. `tstop` must not be less than `tstart`.
+            The stopping time for a simulation. A run goes forward in time to a `tstop` after `tstart`, with a positive
+            `dt`, or backward to a `tstop` before it, with a negative `dt`.
         dt : float, optional
-            The step size of the simulation, a positive number.
+            The step size of the simulation. A negative step integrates backward in time, which the WHM, HELIO and TU4
+            integrators can do for conservative forces (no tides, radiation, Yarkovsky, YORP, or test particle
+            migration and damping).
         istep_out : int, optional
             The number of time steps between output saves to file. Only `istep_out` or `tstep_out` can be set.
             Parameter input file equivalent is `ISTEP_OUT`
         tstep_out : float, optional
             The time between outputs written to file. It is converted to the nearest whole number of steps,
-            ``istep_out = round(tstep_out / dt)``, with a warning if it is not a whole number of steps.
+            ``istep_out = round(|tstep_out / dt|)``, with a warning if it is not a whole number of steps.
 
             Only `istep_out` or `tstep_out` can be set.
             Parameter input file equivalent is None
@@ -1333,9 +1365,15 @@ class Simulation:
             is equivalent to the standard linear output (i.e. `f==1`) and is the same as not passing anything for this argument.
             Passing `nstep_out` requires passing either `istep_out` or `tstep_out` as well.
         dump_cadence : int, optional
-            The number of output steps (given by `istep_out`) between when the saved data is dumped to a file. Setting it to 0
-            is equivalent to only dumping data to file at the end of the simulation. Default value is 1.
+            When the output frames, kept in memory as they are taken, are written to file: 1 writes each frame as it is
+            taken, n > 1 every n frames, and 0 only at the end of the run. The frames are the same whichever is chosen.
+            Unset (the default), Swiftest chooses: it writes them on the wall-clock interval `dump_interval`.
             Parameter input file equivalent is `DUMP_CADENCE`
+        dump_interval : float, optional
+            With `dump_cadence` unset, the wall time in seconds after which the buffered frames are written to file, or
+            sooner if the buffer grows large: a run with cheap frames writes them in batches, and one whose frames take
+            longer than this writes each as it is taken. Default is 60 s.
+            Parameter input file equivalent is `DUMP_INTERVAL`
         **kwargs
             A dictionary of additional keyword argument. This allows this method to be called by the more general
             set_parameter method, which takes all possible Simulation parameters as arguments, so these are ignored.
@@ -1346,7 +1384,7 @@ class Simulation:
            A dictionary containing the requested parameters
         """
         verbose = kwargs.pop("verbose", self.verbose)
-        if all(v is None for v in (t0, tstart, tstop, dt, istep_out, tstep_out, nstep_out, dump_cadence)):
+        if all(v is None for v in (t0, tstart, tstop, dt, istep_out, tstep_out, nstep_out, dump_cadence, dump_interval)):
             return {}
         if istep_out is not None and tstep_out is not None:
             raise ValueError("Give istep_out or tstep_out, not both")
@@ -1371,25 +1409,29 @@ class Simulation:
             tstop = self.param.get("TSTOP")
         else:
             update_list.append("tstop")
-        if tstop is not None and tstop < tstart:
-            raise ValueError(f"tstop ({tstop}) must not be less than tstart ({tstart})")
 
         if dt is None:
             dt = self.param.get("DT")
         else:
-            if not np.isfinite(dt) or dt <= 0:
-                raise ValueError(f"dt must be a positive number, not {dt}")
+            if not np.isfinite(dt) or dt == 0:
+                raise ValueError(f"dt must be a nonzero number, not {dt}")
             update_list.append("dt")
+        # The sign of dt is the direction of time: a run goes from tstart toward tstop
+        if tstop is not None and dt is not None and (tstop - tstart) * dt < 0:
+            raise ValueError(
+                f"tstop ({tstop}) is {'before' if tstop < tstart else 'after'} tstart ({tstart}), but dt ({dt}) runs the "
+                f"other way: a backward run needs a negative dt, and a forward run a positive one"
+            )
 
         if istep_out is not None:
             if int(istep_out) != istep_out or istep_out < 1:
                 raise ValueError(f"istep_out must be a positive whole number of steps, not {istep_out}")
             update_list.append("istep_out")
         elif tstep_out is not None:
-            if not np.isfinite(tstep_out) or tstep_out <= 0:
-                raise ValueError(f"tstep_out must be a positive number, not {tstep_out}")
+            if not np.isfinite(tstep_out) or tstep_out == 0:
+                raise ValueError(f"tstep_out must be a nonzero number, not {tstep_out}")
             update_list.append("istep_out")
-            if tstop is not None and tstep_out > tstop - tstart:
+            if tstop is not None and tstop != tstart and abs(tstep_out) > abs(tstop - tstart):
                 _warn.warn(f"tstep_out ({tstep_out}) is longer than the run ({tstop - tstart}); using tstop - tstart")
                 tstep_out = tstop - tstart
         else:
@@ -1409,12 +1451,17 @@ class Simulation:
                 raise ValueError(f"nstep_out must be a positive whole number, not {nstep_out}")
             update_list.append("nstep_out")
 
-        if dump_cadence is None:
-            dump_cadence = self.param.get("DUMP_CADENCE", 1)
-        else:
+        if dump_cadence is not None:
             if int(dump_cadence) != dump_cadence or dump_cadence < 0:
                 raise ValueError(f"dump_cadence must be a whole number >= 0, not {dump_cadence}")
             update_list.append("dump_cadence")
+
+        if dump_interval is None:
+            dump_interval = self.param.get("DUMP_INTERVAL", 60.0)
+        else:
+            if not np.isfinite(dump_interval) or dump_interval < 0:
+                raise ValueError(f"dump_interval must be a number of seconds >= 0, not {dump_interval}")
+            update_list.append("dump_interval")
 
         # Everything is valid: store it
         self.param["T0"] = t0
@@ -1427,7 +1474,9 @@ class Simulation:
             self.param["ISTEP_OUT"] = int(istep_out)
         if nstep_out is not None:
             self.param["NSTEP_OUT"] = int(nstep_out)
-        self.param["DUMP_CADENCE"] = int(dump_cadence)
+        if dump_cadence is not None:
+            self.param["DUMP_CADENCE"] = int(dump_cadence)
+        self.param["DUMP_INTERVAL"] = float(dump_interval)
 
         time_dict = self.get_simulation_time(update_list, verbose=verbose)
 
@@ -1436,12 +1485,13 @@ class Simulation:
     @staticmethod
     def _steps_per_output(tstep_out: float, dt: float) -> int:
         """
-        The whole number of steps closest to ``tstep_out / dt``.
+        The whole number of steps closest to ``|tstep_out / dt|`` (the signs do not matter: a backward run has a negative
+        dt).
 
         Raises ``ValueError`` if that is less than one step, and warns when ``tstep_out`` is not a whole number of steps,
         stating the interval used.
         """
-        ratio = tstep_out / dt
+        ratio = abs(tstep_out / dt)
         istep_out = round(ratio)
         if istep_out < 1:
             raise ValueError(f"tstep_out ({tstep_out}) is shorter than the step size dt ({dt})")
@@ -1460,7 +1510,7 @@ class Simulation:
         arg_list : str | List[str], optional
             A single string or list of strings containing the names of the simulation time parameters to extract.
             Default is all of:
-            ["t0", "tstart", "tstop", "dt", "istep_out", "tstep_out", "dump_cadence"]
+            ["t0", "tstart", "tstop", "dt", "istep_out", "tstep_out", "dump_cadence", "dump_interval"]
         **kwargs : Any
             A dictionary of additional keyword argument. This allows this method to be called by the more general
             get_parameter method, which takes all possible Simulation parameters as arguments, so these are ignored.
@@ -1479,6 +1529,7 @@ class Simulation:
             "tstep_out",
             "nstep_out",
             "dump_cadence",
+            "dump_interval",
         ]
         valid_var = self._create_valid_var(valid_arg)
         verbose = kwargs.pop("verbose", self.verbose)
@@ -1492,6 +1543,7 @@ class Simulation:
             "istep_out": "",
             "nstep_out": "",
             "dump_cadence": "",
+            "dump_interval": "s",
         }
 
         tstep_out = None
@@ -1575,9 +1627,15 @@ class Simulation:
             is equivalent to the standard linear output (i.e. `f==1`) and is the same as not passing anything for this argument.
             Passing `nstep_out` requires passing either `istep_out` or `tstep_out` as well.
         dump_cadence : int, optional
-            The number of output steps (given by `istep_out`) between when the saved data is dumped to a file. Setting it to 0
-            is equivalent to only dumping data to file at the end of the simulation. Default value is 1.
+            When the output frames, kept in memory as they are taken, are written to file: 1 writes each frame as it is
+            taken, n > 1 every n frames, and 0 only at the end of the run. The frames are the same whichever is chosen.
+            Unset (the default), Swiftest chooses: it writes them on the wall-clock interval `dump_interval`.
             Parameter input file equivalent is `DUMP_CADENCE`
+        dump_interval : float, optional
+            With `dump_cadence` unset, the wall time in seconds after which the buffered frames are written to file, or
+            sooner if the buffer grows large: a run with cheap frames writes them in batches, and one whose frames take
+            longer than this writes each as it is taken. Default is 60 s.
+            Parameter input file equivalent is `DUMP_INTERVAL`
         init_cond_file_type : {"ARROW", "ARROW_DOUBLE", "ARROW_FLOAT", "ASCII"}, optional
             The file type containing initial conditions for the simulation. See :meth:`set_init_cond_files`.
             Parameter input file equivalent is `IN_TYPE`
@@ -1948,7 +2006,7 @@ class Simulation:
         return self.set_parameter(_verbose_call_only=True, **own)
 
     def set_simulation_time(self, **kwargs: Any) -> dict[str, Any]:
-        """Deprecated: use :meth:`set_parameter` with ``t0``, ``tstart``, ``tstop``, ``dt``, ``istep_out``, ``tstep_out``, ``nstep_out`` or ``dump_cadence``."""
+        """Deprecated: use :meth:`set_parameter` with ``t0``, ``tstart``, ``tstop``, ``dt``, ``istep_out``, ``tstep_out``, ``nstep_out``, ``dump_cadence`` or ``dump_interval``."""
         return self._deprecated_setter("set_simulation_time", kwargs)
 
     def set_integrator(self, **kwargs: Any) -> dict[str, Any]:
@@ -2206,10 +2264,12 @@ class Simulation:
         Parameters
         ----------
         tables : mapping of str to array-like
-            Each body name maps to an array with columns for obliquity in degrees,
-            axial rate, and obliquity torque divided by the polar moment of inertia.
-            The last two columns are in rad/s² for a body at 2.5 au with radius
-            1 km and bulk density 2500 kg/m³. Each table must have at least two
+            Each body name maps to an array with columns for obliquity in degrees and the dimensionless axial and
+            obliquity torque coefficients: the torques in units of :math:`F R^3 / c`, where :math:`F` is the flux of a
+            light source averaged over the orbit, :math:`R` the body's radius and :math:`c` the speed of light. The
+            torques come from every body with a luminosity, and the body's polar moment of inertia turns them into
+            angular accelerations (see :ref:`tabulated-yorp`). :func:`swiftest.tool.yorp_torque_coefficients` converts
+            published angular accelerations of a reference body into coefficients. Each table must have at least two
             rows with strictly increasing obliquities from 0 to 180 degrees.
         efficiency : float or mapping of str to float, optional
             Nonnegative torque multiplier. A scalar applies to every table.
@@ -4802,8 +4862,8 @@ class Simulation:
             Thermal inertia of the ring particles, in simulation units (MU / TU**(5/2))
         source_distance : float
             Distance of the planet from the light source, in DU. Required.
-        luminosity : float, optional
-            Luminosity of the source in simulation units (MU DU**2 / TU**3). Default: the Sun's.
+        luminosity : float
+            Luminosity of the source in simulation units (MU DU**2 / TU**3). Required.
 
         Returns
         -------
@@ -4813,8 +4873,13 @@ class Simulation:
         Raises
         ------
         ValueError
-            If ``source_distance`` is not given.
+            If ``source_distance`` or ``luminosity`` is not given.
         """
+        if luminosity is None:
+            raise ValueError(
+                "Y_21 depends on the luminosity of the light source: pass luminosity in simulation units (the solver "
+                "takes it from the luminous bodies of the simulation)"
+            )
         if source_distance is None:
             raise ValueError(
                 "Y_21 depends on the distance from the light source: pass source_distance (the solver takes it from the "
@@ -4822,8 +4887,6 @@ class Simulation:
             )
         si = units.UnitSystem(1.0, 1.0, 1.0)
         sim_units = units.UnitSystem(self.MU2KG, self.DU2M, self.TU2S)
-        if luminosity is None:
-            luminosity = constants.L_SUN * si.factor_to(units.DATA_UNITS["luminosity"], sim_units)
         sigma = constants.SB_SIGMA * si.factor_to("MU / TU**3", sim_units)  # W m**-2 K**-4, with K kept as is
         r = np.atleast_1d(np.asarray(rmag, dtype=np.float64))
         gm = float(self._first_frame()["Gmass"].isel(name=0).values)
@@ -6858,7 +6921,7 @@ class Simulation:
 
     def to_xarray(
         self,
-        kind: Literal["data", "collisions", "encounters", "ring"] = "data",
+        kind: Literal["data", "collisions", "encounters", "ring", "perturbers"] = "data",
         *,
         compute_elements: bool = True,
         frames: slice | None = None,
@@ -6872,8 +6935,11 @@ class Simulation:
 
         Parameters
         ----------
-        kind : {"data", "collisions", "encounters", "ring"}, default "data"
-            Which dataset to convert.
+        kind : {"data", "collisions", "encounters", "ring", "perturbers"}, default "data"
+            Which dataset to convert. "perturbers" gives, for a run with external perturbers
+            (:meth:`add_external_perturbers`), the perturbers' masses, radii, and positions and velocities relative to
+            this simulation's central body at each of its output frames, interpolated across the perturber simulation's
+            step as the forces are, with the perturbers named as the perturber simulation names them.
         compute_elements : bool, default True
             For "data", compute the orbital elements that the output does not hold.
         frames : slice, optional
@@ -6886,7 +6952,11 @@ class Simulation:
         """
         if self._arrow_store is not None:
             out = _held(self._arrow_store.to_xarray(kind=kind, compute_elements=compute_elements, frames=frames))
+            if kind == "perturbers":
+                return self._name_perturbers(out)
             return self._annotate_units(out) if kind == "data" else out
+        if kind == "perturbers":
+            return xr.Dataset()
         if kind == "data":
             if len(self._data) > 0:
                 return self._data if frames is None else self._data.isel(time=frames)
@@ -6897,7 +6967,24 @@ class Simulation:
             return self._encounters
         if kind == "ring":
             return self._ring
-        raise ValueError(f"Unknown dataset kind {kind!r}; expected 'data', 'collisions', 'encounters', or 'ring'.")
+        raise ValueError(
+            f"Unknown dataset kind {kind!r}; expected 'data', 'collisions', 'encounters', 'ring', or 'perturbers'."
+        )
+
+    def _name_perturbers(self, ds: xr.Dataset) -> xr.Dataset:
+        """Name the external perturbers in ``ds`` as the perturber simulation names them, where it can be read."""
+        if "id" not in ds:
+            return ds
+        child = self.external_perturbers
+        store = getattr(child, "_arrow_store", None) if child is not None else None
+        if store is None:
+            return ds
+        bodies = store.bodies
+        if len(bodies) == 0:
+            return ds
+        lookup = {int(i): str(n).strip() for i, n in zip(ak.to_list(bodies["id"]), ak.to_list(bodies["name"]), strict=True)}
+        names = [lookup.get(int(i), str(n)) for i, n in zip(ds["id"].values, ds["name"].values, strict=True)]
+        return ds.assign_coords(name=np.asarray(names, dtype=str))
 
     def _output_frame_count(self) -> int:
         """The number of output frames."""
@@ -6923,8 +7010,8 @@ class Simulation:
         """
         Make an output frame the initial conditions of the next run, to continue a run from it.
 
-        :attr:`init_cond` becomes the bodies of that frame, and ``tstart`` becomes its time; set a later ``tstop``
-        before running again. The next :meth:`run` replaces the current output, so keep a copy of it if it is needed.
+        :attr:`init_cond` becomes the bodies of that frame, and ``tstart`` becomes its time; set a new ``tstop`` before
+        running again (with a ``dt`` of the other sign to turn a backward run around). The next :meth:`run` replaces the current output, so keep a copy of it if it is needed.
         Bodies can be edited after this, as before any run.
 
         Parameters
@@ -6951,8 +7038,12 @@ class Simulation:
         tstart = float(ds["time"].values[0])
         self.set_parameter(tstart=tstart, verbose=False, _verbose_call_only=True)
         _log.info(f"The initial conditions are now output frame {frame}, at t = {tstart:.6g} {self.TU_name}", verbose)
-        if self.param.get("TSTOP") is not None and self.param["TSTOP"] <= tstart:
-            _warn.warn(f"tstop ({self.param['TSTOP']}) is not after the new tstart ({tstart}): set a later tstop")
+        dt = self.param.get("DT")
+        if self.param.get("TSTOP") is not None and (self.param["TSTOP"] - tstart) * (dt if dt else 1.0) <= 0:
+            _warn.warn(
+                f"tstop ({self.param['TSTOP']}) is not after the new tstart ({tstart}) in the direction of the run: set a new "
+                f"tstop (and dt, to change direction)"
+            )
 
     @property
     def is_legacy_format(self) -> bool:

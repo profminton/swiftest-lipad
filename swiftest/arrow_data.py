@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import sys
+import warnings
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -636,6 +637,30 @@ def ledger_names(fields) -> list[str]:
     return [f[3:] for f in fields if f.startswith("GM_") and f"E_{f[3:]}" in present and f"L_{f[3:]}" in present]
 
 
+def _read_complete_batches(source: Any, fpath: Path) -> Any | None:
+    """
+    The complete record batches of the Arrow IPC stream ``source``, as a table.
+
+    A run that is still going may be writing the last batch of a stream: reading stops at it, with a warning, and the
+    batches before it are returned. ``None`` if the stream has not got its schema yet.
+    """
+    try:
+        reader = pa_ipc.open_stream(source)
+    except (pa.ArrowInvalid, OSError):
+        warnings.warn(f"{fpath} has no complete schema yet (is the run still going?): it is read as missing", stacklevel=2)
+        return None
+    batches = []
+    while True:
+        try:
+            batches.append(reader.read_next_batch())
+        except StopIteration:
+            break
+        except (pa.ArrowInvalid, OSError):
+            warnings.warn(f"{fpath} ends in an incomplete record batch, which is left out (is the run still going?)", stacklevel=2)
+            break
+    return pa.Table.from_batches(batches, schema=reader.schema)
+
+
 class SwiftestArrowStore:
     """
     Zero-copy Arrow IPC + Scikit-HEP Awkward/Vector reader for Swiftest dataset directories.
@@ -692,7 +717,14 @@ class SwiftestArrowStore:
         self.close()
 
     def _read_stream_table(self, filename: str) -> Any | None:
-        """Read an ``.arrows`` IPC stream from ``dataset_dir`` (cached)."""
+        """
+        Read an ``.arrows`` IPC stream from ``dataset_dir`` (cached).
+
+        The output of a run that is still going can be read: the solver appends record batches to its streams as it
+        writes its frames. A stream may end in a batch it is still writing, and that batch is left out (see
+        :func:`_read_complete_batches`). ``frames.arrows`` is also cut back to the frames whose rows in the state
+        streams are all written (:meth:`_complete_frames`), since the solver writes a frame's row there first.
+        """
         if filename in self._tables:
             return self._tables[filename]
 
@@ -703,15 +735,49 @@ class SwiftestArrowStore:
         if self.use_mmap:
             mm = pa.memory_map(str(fpath), "r")
             self._mmaps.append(mm)
-            reader = pa_ipc.open_stream(mm)
-            table = reader.read_all()
+            table = _read_complete_batches(mm, fpath)
         else:
             with pa.OSFile(str(fpath), "rb") as fh:
-                reader = pa_ipc.open_stream(fh)
-                table = reader.read_all()
+                table = _read_complete_batches(fh, fpath)
+        if table is None:
+            return None
+        if filename == "frames.arrows":
+            table = self._complete_frames(table)
 
         self._tables[filename] = table
         return table
+
+    def _complete_frames(self, frames_tbl: Any) -> Any:
+        """
+        The leading frames of ``frames_tbl`` whose rows in ``pl_states.arrows``, ``tp_states.arrows`` and
+        ``seed_states.arrows`` are all written. All of them, for a run that has finished.
+        """
+        nkeep = frames_tbl.num_rows
+        if nkeep == 0:
+            return frames_tbl
+        names = frames_tbl.schema.names
+        streams = [("pl_states.arrows", "pl_offset", "npl"), ("seed_states.arrows", "seed_offset", "nseed")]
+        if not self._discover_shards("tp_frames"):
+            streams.append(("tp_states.arrows", "tp_offset", "ntp"))
+        for stream, off_col, n_col in streams:
+            if off_col not in names or n_col not in names:
+                continue
+            state_tbl = self._read_stream_table(stream)
+            nrows = 0 if state_tbl is None else state_tbl.num_rows
+            ends = frames_tbl[off_col].to_numpy(zero_copy_only=False).astype(np.int64) + frames_tbl[n_col].to_numpy(
+                zero_copy_only=False
+            ).astype(np.int64)
+            bad = np.flatnonzero(ends > nrows)
+            if len(bad) > 0:
+                nkeep = min(nkeep, int(bad[0]))
+        if nkeep < frames_tbl.num_rows:
+            warnings.warn(
+                f"{self.dataset_dir}: {frames_tbl.num_rows - nkeep} of {frames_tbl.num_rows} frames are left out: "
+                "their bodies are not all written yet (is the run still going?)",
+                stacklevel=2,
+            )
+            return frames_tbl.slice(0, nkeep)
+        return frames_tbl
 
     def addon_stream(self, filename: str) -> Any | None:
         """
@@ -1795,7 +1861,7 @@ class SwiftestArrowStore:
 
     def to_xarray(
         self,
-        kind: Literal["data", "collisions", "encounters", "ring"] = "data",
+        kind: Literal["data", "collisions", "encounters", "ring", "perturbers"] = "data",
         *,
         compute_elements: bool = True,
         frames: slice | None = None,
@@ -1805,8 +1871,9 @@ class SwiftestArrowStore:
 
         Parameters
         ----------
-        kind : {"data", "collisions", "encounters", "ring"}, default "data"
-            Which dataset view to construct.
+        kind : {"data", "collisions", "encounters", "ring", "perturbers"}, default "data"
+            Which dataset view to construct. "perturbers" gives the states of the external perturbers recorded with
+            each output frame (see :meth:`_perturbers_to_xarray`).
         compute_elements : bool, default True
             For ``kind="data"``, lazily compute missing orbital elements (``a, e, inc, ...``) via ``core.xv2el``.
         frames : slice, optional
@@ -1822,6 +1889,9 @@ class SwiftestArrowStore:
 
         if kind == "encounters":
             return self._encounters_to_xarray()
+
+        if kind == "perturbers":
+            return self._perturbers_to_xarray()
 
         if frames is not None and not isinstance(frames, slice):
             raise TypeError(f"frames must be a slice, not {type(frames).__name__}")
@@ -2116,6 +2186,52 @@ class SwiftestArrowStore:
                 data_vars[f"L_{name}"] = (("time", "space"), l_arr)
                 data_vars[f"GM_{name}"] = ("time", gm_arr)
         return data_vars
+
+    def _perturbers_to_xarray(self) -> xr.Dataset:
+        """
+        The external perturbers' states recorded with each output frame of a run with external perturbers
+        (``ext_pert_states.arrows``), as a dataset with dimensions ``(name, time[, space])``: ``Gmass``, ``radius``, and
+        ``rh`` and ``vh``, the position and velocity relative to this run's central body at the frame's time,
+        interpolated across the perturber simulation's step as the forces are. Bodies are named ``Body<id>`` by their
+        id in the perturber simulation (``id``); :meth:`Simulation.to_xarray` names them as that simulation does.
+        A perturber that the perturber simulation has discarded has NaN states from then on. The perturber
+        simulation's own output, not this record, is what a restart reads.
+        """
+        tbl = self._read_stream_table("ext_pert_states.arrows")
+        if tbl is None or tbl.num_rows == 0:
+            return xr.Dataset()
+        fid = np.asarray(tbl.column("frame_id").to_numpy(), dtype=np.int64)
+        tcol = np.asarray(tbl.column("time").to_numpy(), dtype=np.float64)
+        ids = np.asarray(tbl.column("id").to_numpy(), dtype=np.int64)
+        frame_ids, first = np.unique(fid, return_index=True)
+        times = tcol[first]
+        all_ids = np.unique(ids)
+        it = np.searchsorted(frame_ids, fid)
+        ib = np.searchsorted(all_ids, ids)
+        nb, nt = len(all_ids), len(frame_ids)
+
+        def vec(col: str) -> np.ndarray:
+            return np.asarray(tbl.column(col).combine_chunks().flatten().to_numpy(), dtype=np.float64).reshape(-1, 3)
+
+        Gmass = np.full((nb, nt), np.nan)
+        radius = np.full((nb, nt), np.nan)
+        rh = np.full((nb, nt, 3), np.nan)
+        vh = np.full((nb, nt, 3), np.nan)
+        Gmass[ib, it] = np.asarray(tbl.column("Gmass").to_numpy(), dtype=np.float64)
+        radius[ib, it] = np.asarray(tbl.column("radius").to_numpy(), dtype=np.float64)
+        rh[ib, it, :] = vec("rh")
+        vh[ib, it, :] = vec("vh")
+        names = np.asarray([f"Body{i}" for i in all_ids], dtype=str)
+        return xr.Dataset(
+            data_vars={
+                "id": ("name", all_ids),
+                "Gmass": (("name", "time"), Gmass),
+                "radius": (("name", "time"), radius),
+                "rh": (("name", "time", "space"), rh),
+                "vh": (("name", "time", "space"), vh),
+            },
+            coords={"name": names, "time": times, "space": np.asarray(["x", "y", "z"], dtype=str)},
+        )
 
     def _collisions_to_xarray(self) -> xr.Dataset:
         ctree = self.collision_tree

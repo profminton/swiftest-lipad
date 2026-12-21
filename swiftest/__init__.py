@@ -10,6 +10,11 @@ You should have received a copy of the GNU General Public License along with Swi
 If not, see: https://www.gnu.org/licenses.
 """
 
+from ._cpu import install_core_finder
+
+# Before anything imports swiftest.core: load the copy of the extension built for this CPU (see swiftest._cpu)
+install_core_finder()
+
 from . import extensions, lipad  # lipad registers the SyMBA-LIPAD integrator (swiftest.extensions)
 from ._solver import SolverError, SolverWarning
 from ._version import version as __version__
@@ -33,6 +38,7 @@ from .migrate import (
 from .physical_properties import CatalogueState, PhysicalProperties, get_catalogue_state, get_physical_properties
 from .shgrav import clm_from_ellipsoid, clm_from_relief
 from .simulation import Simulation
+from .tool import yorp_torque_coefficients
 
 
 def __getattr__(name: str):

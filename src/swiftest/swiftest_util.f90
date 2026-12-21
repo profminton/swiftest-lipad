@@ -813,6 +813,12 @@ contains
       self%aobl     = 0.0_DP
       self%aoblbeg  = 0.0_DP
       self%aoblend  = 0.0_DP
+      self%rotkbeg  = 0.0_DP
+      self%rotkend  = 0.0_DP
+      self%tkbeg    = 0.0_DP
+      self%tkend    = 0.0_DP
+      self%lkbeg    = .false.
+      self%lkend    = .false.
       self%rb       = 0.0_DP
       self%vb       = 0.0_DP
       self%agr      = 0.0_DP
@@ -1374,7 +1380,6 @@ contains
       real(DP), dimension(NDIM, self%pl%nbody) :: Lplorbit
       real(DP), dimension(NDIM, self%pl%nbody) :: Lplrot
       real(DP), dimension(NDIM) :: Lcborbit, Lcbrot
-      real(DP), dimension(NDIM) :: h
       logical, dimension(size(IEEE_ALL))      :: fpe_halting_modes
 
       ! Guard against underflow errors when rings mass gets too small
@@ -1408,17 +1413,16 @@ contains
          if (npl > 0) then
 
 #ifdef DOCONLOC
-            do concurrent (i = 1:npl) shared(pl, Lplorbit, kepl) local(h)
+            ! No local arrays: LLVM Flang allocates them on the heap in every iteration
+            do concurrent (i = 1:npl) shared(pl, Lplorbit, kepl)
 #else
             do concurrent (i = 1:npl)
 #endif
                if (pl%lmask(i)) then
-                  h(1) = pl%rb(2, i) * pl%vb(3, i) - pl%rb(3, i) * pl%vb(2, i)
-                  h(2) = pl%rb(3, i) * pl%vb(1, i) - pl%rb(1, i) * pl%vb(3, i)
-                  h(3) = pl%rb(1, i) * pl%vb(2, i) - pl%rb(2, i) * pl%vb(1, i)
-
-               ! Angular momentum from orbit
-                  Lplorbit(:, i) = pl%mass(i) * h(:)
+                  ! Angular momentum from orbit
+                  Lplorbit(1, i) = pl%mass(i) * (pl%rb(2, i) * pl%vb(3, i) - pl%rb(3, i) * pl%vb(2, i))
+                  Lplorbit(2, i) = pl%mass(i) * (pl%rb(3, i) * pl%vb(1, i) - pl%rb(1, i) * pl%vb(3, i))
+                  Lplorbit(3, i) = pl%mass(i) * (pl%rb(1, i) * pl%vb(2, i) - pl%rb(2, i) * pl%vb(1, i))
 
                   ! Kinetic energy from orbit
                   kepl(i) = pl%mass(i) * dot_product(pl%vb(:, i), pl%vb(:, i))
@@ -1486,7 +1490,8 @@ contains
                nbody_system%pe_pairs = pe_pairs
                nbody_system%pe = pe_pairs
                do i = 1, npl
-                  if (pl%lmask(i)) nbody_system%pe = nbody_system%pe - cb%Gmass * pl%mass(i) / norm2(pl%rh(:, i))
+                  if (pl%lmask(i)) nbody_system%pe = nbody_system%pe &
+                                                     - cb%Gmass * pl%mass(i) / sqrt(dot_product(pl%rh(:, i), pl%rh(:, i)))
                end do
             else if (param%lflatten_interactions) then
                call swiftest_util_get_potential_energy(npl, pl%nplpl, pl%k_plpl, pl%lmask, cb%Gmass, pl%Gmass, pl%mass, pl%rh, &
@@ -1587,7 +1592,8 @@ contains
             if ((j == i) .or. (.not. lmask(j))) cycle
             if ((Gmass(j) >= GMt) .and. (j < i)) cycle ! A pair of fully interacting bodies is counted once
             if ((min(Gmass(i), Gmass(j)) < GMt) .and. (max(Gmass(i), Gmass(j)) < GMf)) cycle
-            pe = pe - Gmass(min(i, j)) * mass(max(i, j)) / norm2(rb(:, i) - rb(:, j))
+            pe = pe - Gmass(min(i, j)) * mass(max(i, j)) &
+                    / sqrt((rb(1, i) - rb(1, j))**2 + (rb(2, i) - rb(2, j))**2 + (rb(3, i) - rb(3, j))**2)
          end do
       end do
       !$omp end parallel do
@@ -1653,7 +1659,7 @@ contains
       do concurrent(i = 1:npl)
 #endif
          if (lmask(i)) then
-            pecb(i) = -GMcb * mass(i) / norm2(rb(:, i))
+            pecb(i) = -GMcb * mass(i) / sqrt(dot_product(rb(:, i), rb(:, i)))
          end if
       end do
 
@@ -1680,7 +1686,8 @@ contains
          lstatpl(k) = (lmask(i) .and. lmask(j)) .and. &
                       .not. ((min(Gmass(i), Gmass(j)) < GMt) .and. (max(Gmass(i), Gmass(j)) < GMf))
          if (lstatpl(k)) then
-            pepl(k) = -(Gmass(i) * mass(j)) / norm2(rb(:, i) - rb(:, j))
+            pepl(k) = -(Gmass(i) * mass(j)) &
+                      / sqrt((rb(1, i) - rb(1, j))**2 + (rb(2, i) - rb(2, j))**2 + (rb(3, i) - rb(3, j))**2)
          else
             pepl(k) = 0.0_DP
          end if
@@ -1745,7 +1752,7 @@ contains
       do concurrent(i = 1:npl)
 #endif
          if (lmask(i)) then
-            pecb(i) = -GMcb * mass(i) / norm2(rb(:, i))
+            pecb(i) = -GMcb * mass(i) / sqrt(dot_product(rb(:, i), rb(:, i)))
          end if
       end do
 
@@ -1779,7 +1786,8 @@ contains
                   if ((min(Gmass(i), Gmass(j)) < GMt) .and. (max(Gmass(i), Gmass(j)) < GMf)) then
                      pepl(j) = 0.0_DP
                   else
-                     pepl(j) = - (Gmass(i) * mass(j)) / norm2(rb(:, i) - rb(:, j))
+                     pepl(j) = - (Gmass(i) * mass(j)) &
+                               / sqrt((rb(1, i) - rb(1, j))**2 + (rb(2, i) - rb(2, j))**2 + (rb(3, i) - rb(3, j))**2)
                   end if
                end if
             end do
@@ -1958,7 +1966,7 @@ contains
    end subroutine swiftest_util_make_impactors_pl
 
 
-   module subroutine swiftest_util_peri(n, m, r, v, atp, q, isperi)
+   module subroutine swiftest_util_peri(n, m, r, v, atp, q, isperi, tdir)
       !! author: David A. Minton
       !!
       !! Helper function that does the pericenter passage computation for any body
@@ -1974,13 +1982,15 @@ contains
       real(DP),     dimension(:),   intent(out)   :: atp    !! Semimajor axis
       real(DP),     dimension(:),   intent(out)   :: q      !! Periapsis
       integer(I4B), dimension(:),   intent(inout) :: isperi !! Periapsis passage flag
+      real(DP),                     intent(in)    :: tdir   !! Direction of time: the sign of the step (-1 for a backward run)
       ! Internals
       integer(I4B) :: i
       real(DP), dimension(n) :: e !! Temporary, just to make use of the xv2aeq subroutine
       real(DP) :: vdotr
 
       do i = 1, n
-         vdotr = dot_product(r(:, i), v(:, i))
+         ! r.v along the direction of time: negative while the body approaches pericenter, whichever way time runs
+         vdotr = tdir * dot_product(r(:, i), v(:, i))
          if (isperi(i) == -1) then
             if (vdotr >= 0.0) then
                isperi(i) = 0
@@ -2022,10 +2032,11 @@ contains
       end select
 
       if (.not. param%lqmin_bary) then
-         call swiftest_util_peri(self%nbody, self%mu, self%rh, self%vh, self%atp, self%peri, self%isperi)
+         call swiftest_util_peri(self%nbody, self%mu, self%rh, self%vh, self%atp, self%peri, self%isperi, &
+                                 sign(1.0_DP, param%dt))
       else
          call swiftest_util_peri(self%nbody, [(nbody_system%Gmtot, i=1, self%nbody)], self%rb, self%vb, self%atp, self%peri, &
-                                 self%isperi)
+                                 self%isperi, sign(1.0_DP, param%dt))
       end if
 
       return
@@ -3486,7 +3497,8 @@ contains
          deallocate(system_history)
       end if
       allocate(swiftest_storage :: system_history)
-      call system_history%setup(param%dump_cadence)
+      ! It grows as frames are buffered (see swiftest_driver_dump_due)
+      call system_history%setup(max(param%dump_cadence, 64))
 
       ! Ledger entries must exist before restart values are read and before the output schema is built
       call self%register_ledger_entries(param)
@@ -3916,6 +3928,8 @@ contains
       snapshot%E_collisions      = nbody_system%E_collisions
       snapshot%E_untracked       = nbody_system%E_untracked
       if (allocated(nbody_system%ledger)) snapshot%ledger = nbody_system%ledger
+      ! The external perturbers' states at the frame's time, kept with the frame for looking at the run
+      if (allocated(nbody_system%ext_pert)) call swiftest_ext_pert_snapshot(nbody_system, snapshot)
       snapshot%ke_orbit_error    = nbody_system%ke_orbit_error
       snapshot%ke_rot_error      = nbody_system%ke_rot_error
       snapshot%pe_error          = nbody_system%pe_error
@@ -3939,8 +3953,24 @@ contains
       if (allocated(nbody_system%pl)) self%nid = self%nid + nbody_system%pl%nbody
       if (allocated(nbody_system%tp)) self%nid = self%nid + nbody_system%tp%nbody
 
+      ! The run can restart from this frame, whenever it is written to file
+      call nbody_system%frame_taken()
+
       return
    end subroutine swiftest_util_snapshot_system
+
+
+   module subroutine swiftest_util_frame_taken_system(self)
+      !! author: David A. Minton
+      !!
+      !! Called as each output frame is taken. The integrators that carry no state between steps beyond what a frame holds
+      !! have nothing to do.
+      implicit none
+      ! Arguments
+      class(swiftest_nbody_system), intent(inout) :: self !! Swiftest nbody system object
+
+      return
+   end subroutine swiftest_util_frame_taken_system
 
 
    module subroutine swiftest_util_sort_body(self, sortby, ascending)

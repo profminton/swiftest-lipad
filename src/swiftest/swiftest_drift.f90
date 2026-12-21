@@ -178,7 +178,7 @@ contains
             crx(m) = x(1, i); cry(m) = x(2, i); crz(m) = x(3, i)
             cvx(m) = v(1, i); cvy(m) = v(2, i); cvz(m) = v(3, i)
             if (param%lgr) then
-               rmag = norm2(x(:, i))
+               rmag = sqrt(dot_product(x(:, i), x(:, i)))
                vmag2 = dot_product(v(:, i), v(:, i))
                energy = 0.5_DP * vmag2 - mu(i) / rmag
                cdt(m) = dt * (1.0_DP + 3 * param%inv_c2 * energy)
@@ -528,7 +528,7 @@ contains
          !! Stepsize
 
       ! The phase at the end of the step, for the kicks at its end; the step stores it in rotphase when it is done
-      self%rotphase_end = MOD(self%rotphase + (.mag. self%rot(:)) * dt, 360.0_DP) ! phase angle calculated in degrees
+      self%rotphase_end = modulo(self%rotphase + (.mag. self%rot(:)) * dt, 360.0_DP) ! phase angle calculated in degrees
       self%rotphase_t = t
       self%rotphase_end_t = t + dt
 
@@ -557,7 +557,7 @@ contains
       else if (t == self%rotphase_end_t) then
          phase = self%rotphase_end
       else
-         phase = mod(self%rotphase + (.mag. self%rot(:)) * (t - self%rotphase_t), 360.0_DP)
+         phase = modulo(self%rotphase + (.mag. self%rot(:)) * (t - self%rotphase_t), 360.0_DP)
       end if
       phase = phase + self%phase_twist()
 
@@ -646,7 +646,7 @@ contains
       real(DP) :: nmag
 
       n(:) = [-s(2), s(1), 0.0_DP] ! z x s
-      nmag = norm2(n)
+      nmag = sqrt(dot_product(n, n))
       if (nmag > 10 * epsilon(1.0_DP)) then
          n(:) = n(:) / nmag
       else

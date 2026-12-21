@@ -37,7 +37,7 @@ module swiftest_arrow_store
    public :: swiftest_arrow_find_time_row, swiftest_arrow_truncate_by_frame_id, swiftest_arrow_truncate_by_time
    public :: swiftest_arrow_time_tol
    public :: swiftest_arrow_read_run_state
-   public :: swiftest_arrow_last_frame_time
+   public :: swiftest_arrow_last_frame_time, swiftest_arrow_has_frame
 
    real(DP), parameter :: TIME_REL_TOL = 1.0e-11_DP
 
@@ -163,15 +163,30 @@ contains
       real(DP), intent(in) :: t_ref
          !! Reference time
       real(DP), intent(in), optional :: dt_opt
-         !! Step size; ignored when not positive
+         !! Step size (of either sign); ignored when zero
       real(DP) :: tol
          !! Time-matching tolerance
 
       tol = TIME_REL_TOL * max(1.0_DP, abs(t_ref))
       if (present(dt_opt)) then
-         if (dt_opt > 0.0_DP) tol = max(tol, 1.0e-7_DP * dt_opt)
+         if (dt_opt /= 0.0_DP) tol = max(tol, 1.0e-7_DP * abs(dt_opt))
       end if
    end function time_tol
+
+
+   pure function time_dir(dt) result(tdir)
+      !! author: David A. Minton
+      !!
+      !! Returns the direction in which a run's time advances, the sign of its step: +1 forward, -1 for a backward run. The
+      !! streams are written in the order of the run, so a time t comes after a time t0 in them when tdir * (t - t0) > 0.
+      implicit none
+      real(DP), intent(in) :: dt
+         !! Step size (zero is taken as forward)
+      real(DP) :: tdir
+         !! +1 or -1
+
+      tdir = merge(-1.0_DP, 1.0_DP, dt < 0.0_DP)
+   end function time_dir
 
 
    pure function bool_json(lflag) result(s)
@@ -434,6 +449,107 @@ contains
    end subroutine build_run_state_schema
 
 
+   subroutine build_ext_pert_schema(schema, param)
+      !! author: David A. Minton
+      !!
+      !! Schema of ext_pert_states.arrows: for each output frame of a run with external perturbers, one row per
+      !! perturber with its id in the external perturber simulation, G*mass, radius, and position and velocity relative
+      !! to this run's central body at the frame's time, interpolated across the child's step as the forces are. The
+      !! time is always double precision, as in run_state.arrows.
+      implicit none
+      type(arrow_schema),         intent(inout) :: schema
+         !! Schema to build
+      class(swiftest_parameters), intent(in)    :: param
+         !! Current run configuration parameters
+      integer(I4B) :: s_type, v3_type, c
+
+      call arrow_float_types(param%out_type, s_type, v3_type)
+      call schema%init(7_I4B, "build_ext_pert_schema")
+      c = 0
+      c = c + 1; call schema%set_col(c, "frame_id", ARROW_INT64)
+      c = c + 1; call schema%set_col(c, "time",     ARROW_FLOAT64)
+      c = c + 1; call schema%set_col(c, "id",       ARROW_INT32)
+      c = c + 1; call schema%set_col(c, "Gmass",    s_type)
+      c = c + 1; call schema%set_col(c, "radius",   s_type)
+      c = c + 1; call schema%set_col(c, "rh",       v3_type, NDIM)
+      c = c + 1; call schema%set_col(c, "vh",       v3_type, NDIM)
+   end subroutine build_ext_pert_schema
+
+
+   subroutine dump_ext_pert_states(system_history, nf, frame0, outdir, param)
+      !! author: David A. Minton
+      !!
+      !! Appends the external perturbers' states recorded with each buffered frame to ext_pert_states.arrows
+      implicit none
+      class(swiftest_storage),    intent(in) :: system_history
+         !! Stored snapshot history of the nbody system
+      integer(I4B),               intent(in) :: nf
+         !! Number of buffered frames
+      integer(I8B),               intent(in) :: frame0
+         !! Frame id of the first buffered frame
+      character(len=*),           intent(in) :: outdir
+         !! Output directory
+      class(swiftest_parameters), intent(in) :: param
+         !! Current run configuration parameters
+      type(arrow_schema) :: schema
+      type(arrow_writer) :: writer
+      character(len=:), allocatable :: rpath
+      integer(I4B) :: iframe, n, k, j
+      integer(I8B), dimension(:), allocatable :: e_fid
+      integer(I4B), dimension(:), allocatable :: e_id
+      real(DP), dimension(:), allocatable :: e_time, e_Gmass, e_radius
+      real(DP), dimension(:,:), allocatable :: e_rh, e_vh
+      logical :: lexists
+
+      n = 0
+      do iframe = 1, nf
+         select type(snap => system_history%frame(iframe)%item)
+         class is (swiftest_nbody_system)
+            if (allocated(snap%ext_pert)) n = n + snap%ext_pert%npert
+         end select
+      end do
+      if (n == 0) return
+
+      allocate(e_fid(n), e_id(n), e_time(n), e_Gmass(n), e_radius(n), e_rh(NDIM, n), e_vh(NDIM, n))
+      j = 0
+      do iframe = 1, nf
+         select type(snap => system_history%frame(iframe)%item)
+         class is (swiftest_nbody_system)
+            if (.not. allocated(snap%ext_pert)) cycle
+            associate(ep => snap%ext_pert)
+               do k = 1, ep%npert
+                  j = j + 1
+                  e_fid(j) = frame0 + int(iframe - 1, I8B)
+                  e_time(j) = snap%t
+                  e_id(j) = ep%id(k)
+                  e_Gmass(j) = ep%Gmass(k)
+                  e_radius(j) = ep%radius(k)
+                  e_rh(:, j) = ep%rbeg(:, k)
+                  e_vh(:, j) = ep%vbeg(:, k)
+               end do
+            end associate
+         end select
+      end do
+
+      rpath = join_path(outdir, "ext_pert_states.arrows")
+      inquire(file=rpath, exist=lexists)
+      call build_ext_pert_schema(schema, param)
+      call writer%open(rpath, schema, lappend=lexists, call_identifier="dump ext_pert_states.arrows")
+      call writer%begin_batch(int(n, I8B), "dump ext_pert_states.arrows")
+      call writer%set_col(1, e_fid,    "dump ext_pert_states.arrows")
+      call writer%set_col(2, e_time,   "dump ext_pert_states.arrows")
+      call writer%set_col(3, e_id,     "dump ext_pert_states.arrows")
+      call writer%set_col(4, e_Gmass,  "dump ext_pert_states.arrows")
+      call writer%set_col(5, e_radius, "dump ext_pert_states.arrows")
+      call writer%set_col(6, e_rh,     "dump ext_pert_states.arrows")
+      call writer%set_col(7, e_vh,     "dump ext_pert_states.arrows")
+      call writer%write_batch("dump ext_pert_states.arrows")
+      call writer%close("dump ext_pert_states.arrows")
+
+      return
+   end subroutine dump_ext_pert_states
+
+
    subroutine read_conservation_row(reader, nbody_system, row, call_identifier)
       !! author: David A. Minton
       !!
@@ -574,7 +690,7 @@ contains
          allocate(t_col(nrows))
          call reader%get_col("time", t_col, call_identifier // " ledger time")
          if (all(abs(t_col(:) - t) > tol)) then
-            if (t_col(nrows) < t - tol) then
+            if (time_dir(dt) * (t_col(nrows) - t) < -tol) then
                deallocate(t_col)
                exit
             end if
@@ -601,24 +717,29 @@ contains
    end subroutine read_ledger_at
 
 
-   subroutine truncate_by_time(fpath, tcut, tol, call_identifier)
+   subroutine truncate_by_time(fpath, tcut, tol, call_identifier, dt)
       !! author: David A. Minton
       !!
       !! Removes the rows of a stream with a time column from the first one at or after tcut - tol to the end. The rows
-      !! must be in time order.
+      !! must be in the order of the run: of decreasing time in a backward run, where "after" means earlier.
       implicit none
       character(len=*), intent(in) :: fpath, call_identifier
          !! Path of the stream file (nothing is done if it does not exist), and identifier of the caller for error messages
       real(DP),         intent(in) :: tcut, tol
          !! Cut time and time-matching tolerance
+      real(DP),         intent(in), optional :: dt
+         !! Step size of the run, whose sign gives the direction of time (default: forward)
       type(arrow_reader) :: reader
       integer(I8B) :: nbatches, nrows, b, r, keep
       integer(I4B) :: ncols
+      real(DP) :: tdir
       real(DP), dimension(:), allocatable :: t_col
       logical :: lexists
 
       inquire(file=fpath, exist=lexists)
       if (.not. lexists) return
+      tdir = 1.0_DP
+      if (present(dt)) tdir = time_dir(dt)
       keep = 0_I8B
       call reader%open(fpath, nbatches, ncols, call_identifier)
       outer: do b = 1_I8B, nbatches
@@ -627,7 +748,7 @@ contains
          allocate(t_col(nrows))
          call reader%get_col("time", t_col, call_identifier)
          do r = 1_I8B, nrows
-            if (t_col(r) >= tcut - tol) then
+            if (tdir * (t_col(r) - tcut) >= -tol) then
                deallocate(t_col)
                exit outer
             end if
@@ -1508,8 +1629,10 @@ contains
 
          do r = 1_I8B, nrows
             if (present(t_cut_opt)) then
-               if (otime_col(r) > t_cut_opt + tol) cycle
-               if (dtime_col(r) > t_cut_opt + tol) then
+               ! Bodies made after the cut time (in the direction of the run) do not exist yet; those discarded after it
+               ! are active again. huge marks a body never discarded
+               if (time_dir(param%dt) * (otime_col(r) - t_cut_opt) > tol) cycle
+               if ((dtime_col(r) == huge(1.0_DP)) .or. (time_dir(param%dt) * (dtime_col(r) - t_cut_opt) > tol)) then
                   stat_col(r)     = "ACTIVE"
                   dtime_col(r)    = huge(1.0_DP)
                   drh_col(:, r)   = 0.0_DP
@@ -1538,7 +1661,7 @@ contains
    end subroutine read_bodies_into_registry
 
 
-   subroutine truncate_collision_streams(coll_path, bodies_path, tcut, tol, keep_bodies, max_cid)
+   subroutine truncate_collision_streams(coll_path, bodies_path, tcut, tol, tdir, keep_bodies, max_cid)
       !! author: David A. Minton
       !!
       !! Cuts a collisions stream and its collision_bodies stream back to the collisions at or before a cut time, and returns
@@ -1548,6 +1671,8 @@ contains
          !! Paths of the collisions and collision_bodies streams
       real(DP), intent(in) :: tcut, tol
          !! Cut time and the tolerance for matching it
+      real(DP), intent(in) :: tdir
+         !! Direction of time of the run (see time_dir)
       integer(I8B), intent(out) :: keep_bodies
          !! Rows of collision_bodies kept
       integer(I4B), intent(out) :: max_cid
@@ -1575,7 +1700,7 @@ contains
          call reader%get_col("n_after",      nafter_col,    "prepare_restart collisions")
          call reader%get_col("after_offset", after_off_col, "prepare_restart collisions")
          do r = 1_I8B, nrows
-            if (t_col(r) <= tcut + tol) then
+            if (tdir * (t_col(r) - tcut) <= tol) then
                keep_coll   = keep_coll + 1_I8B
                keep_bodies = after_off_col(r) + int(nafter_col(r), I8B)
                max_cid     = max(max_cid, cid_col(r))
@@ -1643,7 +1768,7 @@ contains
             call reader%get_col("collision_id", cid_col, "read_max_collision_id")
             call reader%get_col("time",         t_col,   "read_max_collision_id")
             do r = 1_I8B, nrows
-               if (t_col(r) <= t_cut + tol) max_cid = max(max_cid, cid_col(r))
+               if (time_dir(dt) * (t_col(r) - t_cut) <= tol) max_cid = max(max_cid, cid_col(r))
             end do
             deallocate(cid_col, t_col)
          end do
@@ -1756,8 +1881,8 @@ contains
          !! Where to write the warning
       character(len=*), dimension(*), parameter :: IGNORED = [character(len=16) :: &
          "RESTART", "TSTART", "TSTOP", "IN_TYPE", "NC_IN", "IN_FORM", "CB_IN", "PL_IN", "TP_IN", "OUT_STAT", &
-         "DUMP_CADENCE", "ISTEP_OUT", "SEED", "FIRSTKICK", "FIRSTENERGY", "EORBIT_ORIG", "GMTOT_ORIG", "LTOT_ORIG", &
-         "LORBIT_ORIG", "LROT_ORIG", "LESCAPE", "GMESCAPE", "ECOLLISIONS", "EUNTRACKED"]
+         "DUMP_CADENCE", "DUMP_INTERVAL", "ISTEP_OUT", "SEED", "FIRSTKICK", "FIRSTENERGY", "EORBIT_ORIG", "GMTOT_ORIG", &
+         "LTOT_ORIG", "LORBIT_ORIG", "LROT_ORIG", "LESCAPE", "GMESCAPE", "ECOLLISIONS", "EUNTRACKED"]
       character(len=NAMELEN), dimension(:), allocatable :: nkeys
       character(len=STRMAX), dimension(:), allocatable :: nvals
       character(len=STRMAX) :: oval, nval
@@ -1874,6 +1999,10 @@ contains
             call init_empty_stream(frames_path, schema, "init frames.arrows")
             call build_run_state_schema(schema)
             call init_empty_stream(join_path(outdir, "run_state.arrows"), schema, "init run_state.arrows")
+            if (param%lext_pert) then
+               call build_ext_pert_schema(schema, param)
+               call init_empty_stream(join_path(outdir, "ext_pert_states.arrows"), schema, "init ext_pert_states.arrows")
+            end if
 
             if (param%lenergy) then
                call build_conservation_schema(schema, param)
@@ -1974,7 +2103,7 @@ contains
       integer(I8B) :: nbatches, nrows, b, r, keep_frames, keep_pl, keep_tp
       integer(I8B) :: keep_coll_bodies, keep_closest, keep_ef, keep_epl, keep_etp
       integer(I4B) :: ncols, max_cid
-      real(DP) :: tol, tcut
+      real(DP) :: tol, tcut, tdir
       real(DP), dimension(:), allocatable :: t_col
       integer(I4B), dimension(:), allocatable :: npl_col, ntp_col
       integer(I8B), dimension(:), allocatable :: pl_off_col, tp_off_col
@@ -1991,6 +2120,7 @@ contains
       outdir = trim(adjustl(param%outfile))
       tcut = param%tstart
       tol = time_tol(tcut, param%dt)
+      tdir = time_dir(param%dt) ! In a backward run the rows kept are those later than tcut
 
 #ifdef COARRAY
       if (this_image() == 1 .or. .not. param%lcoarray) then
@@ -2017,7 +2147,7 @@ contains
                call reader%get_col("pl_offset", pl_off_col, "prepare_restart frames")
                call reader%get_col("tp_offset", tp_off_col, "prepare_restart frames")
                do r = 1_I8B, nrows
-                  if (t_col(r) < tcut - tol) then
+                  if (tdir * (t_col(r) - tcut) < -tol) then
                      keep_frames = keep_frames + 1_I8B
                      keep_pl     = pl_off_col(r) + int(npl_col(r), I8B)
                      keep_tp     = tp_off_col(r) + int(ntp_col(r), I8B)
@@ -2032,9 +2162,10 @@ contains
 
             call arrow_io_truncate_rows(fpath, keep_frames, "truncate frames.arrows")
          end if
-         call truncate_by_time(join_path(outdir, "conservation.arrows"), tcut, tol, "truncate conservation.arrows")
-         call truncate_by_time(join_path(outdir, "ledger.arrows"), tcut, tol, "truncate ledger.arrows")
-         call truncate_by_time(join_path(outdir, "run_state.arrows"), tcut, tol, "truncate run_state.arrows")
+         call truncate_by_time(join_path(outdir, "conservation.arrows"), tcut, tol, "truncate conservation.arrows", param%dt)
+         call truncate_by_time(join_path(outdir, "ledger.arrows"), tcut, tol, "truncate ledger.arrows", param%dt)
+         call truncate_by_time(join_path(outdir, "run_state.arrows"), tcut, tol, "truncate run_state.arrows", param%dt)
+         call truncate_by_time(join_path(outdir, "ext_pert_states.arrows"), tcut, tol, "truncate ext_pert_states.arrows", param%dt)
 
          system_history%arrow_frame_count = keep_frames
          system_history%arrow_pl_offset   = keep_pl
@@ -2059,7 +2190,7 @@ contains
 
          ! 2. Truncate collisions.arrows & collision_bodies.arrows to time <= tstart + tol
          call truncate_collision_streams(join_path(outdir, "collisions.arrows"), join_path(outdir, "collision_bodies.arrows"), &
-                                         tcut, tol, keep_coll_bodies, max_cid)
+                                         tcut, tol, tdir, keep_coll_bodies, max_cid)
          if (allocated(nbody_system%collision_history)) then
             nbody_system%collision_history%arrow_coll_body_offset = keep_coll_bodies
          end if
@@ -2079,7 +2210,7 @@ contains
                allocate(t_col(nrows))
                call reader%get_col("time", t_col, "prepare_restart closest")
                do r = 1_I8B, nrows
-                  if (t_col(r) <= tcut + tol) then
+                  if (tdir * (t_col(r) - tcut) <= tol) then
                      keep_closest = keep_closest + 1_I8B
                   else
                      deallocate(t_col)
@@ -2110,7 +2241,7 @@ contains
                call reader%get_col("pl_offset", pl_off_col, "prepare_restart enc_frames")
                call reader%get_col("tp_offset", tp_off_col, "prepare_restart enc_frames")
                do r = 1_I8B, nrows
-                  if (t_col(r) <= tcut + tol) then
+                  if (tdir * (t_col(r) - tcut) <= tol) then
                      keep_ef  = keep_ef + 1_I8B
                      keep_epl = pl_off_col(r) + int(npl_col(r), I8B)
                      keep_etp = tp_off_col(r) + int(ntp_col(r), I8B)
@@ -2153,7 +2284,7 @@ contains
                call reader%get_col("ntp",       ntp_col,    "prepare_restart tp_frames shard")
                call reader%get_col("tp_offset", tp_off_col, "prepare_restart tp_frames shard")
                do r = 1_I8B, nrows
-                  if (t_col(r) < tcut - tol) then
+                  if (tdir * (t_col(r) - tcut) < -tol) then
                      keep_tp_frames = keep_tp_frames + 1_I8B
                      keep_tp_local  = tp_off_col(r) + int(ntp_col(r), I8B)
                   else
@@ -2177,7 +2308,7 @@ contains
          if (this_image() /= 1) then
             call truncate_collision_streams(join_path(outdir, "collisions" // trim(part_suffix)), &
                                             join_path(outdir, "collision_bodies" // trim(part_suffix)), tcut, tol, &
-                                            keep_shard_bodies, max_cid)
+                                            tdir, keep_shard_bodies, max_cid)
             if (allocated(nbody_system%collision_history)) then
                nbody_system%collision_history%arrow_coll_body_offset = keep_shard_bodies
             end if
@@ -2190,7 +2321,7 @@ contains
                if (.not. lexists) exit
                call truncate_collision_streams(join_path(outdir, "collisions" // trim(part_suffix)), &
                                                join_path(outdir, "collision_bodies" // trim(part_suffix)), tcut, tol, &
-                                               keep_shard_bodies, max_cid_shard)
+                                               tdir, keep_shard_bodies, max_cid_shard)
                max_cid = max(max_cid, max_cid_shard)
             end do
          end if
@@ -2410,6 +2541,10 @@ contains
          end if
          ka = ka + size(slot_cols)
       end do
+
+      ! The external perturbers' states at each frame, for looking at the run (a restart reads the child's own frames)
+      if (param%lext_pert .and. ladd_writer) call dump_ext_pert_states(system_history, nf, &
+                                                                        system_history%arrow_frame_count, outdir, param)
 
       ! Pack all frames
       pos_pl = 0_I8B
@@ -3590,12 +3725,13 @@ contains
       !! author: David A. Minton
       !!
       !! Finds the first row of a time-ordered stream with time at or after `target_t` (within tolerance), or the last
-      !! row if there is none, and leaves its batch loaded in the reader.
+      !! row if there is none, and leaves its batch loaded in the reader. The stream is in the order of the run: "after"
+      !! is in the direction of time given by the sign of dt, so earlier in a backward run.
       implicit none
       type(arrow_reader), intent(inout) :: reader
          !! Open reader of a stream with a time column
       real(DP),           intent(in)    :: target_t, dt
-         !! Time to find and step size (sets the time-matching tolerance)
+         !! Time to find and step size (sets the time-matching tolerance, and with its sign the direction of time)
       integer(I8B),       intent(out)   :: out_batch, out_row
          !! Batch index and row index within that batch of the row found
       real(DP),           intent(out)   :: out_time
@@ -3605,7 +3741,7 @@ contains
       logical,            intent(out)   :: lfound
          !! .true. if a row was found (.false. only when the stream has no rows)
       integer(I8B) :: b, r, nrows, last_b, last_r
-      real(DP) :: tol, last_t
+      real(DP) :: tol, last_t, tdir, st
       real(DP), dimension(:), allocatable :: t_col
 
       lfound    = .false.
@@ -3615,6 +3751,9 @@ contains
       if (reader%nbatches <= 0_I8B) return
 
       tol = time_tol(target_t, dt)
+      ! Times are compared along the direction of the run, as st = tdir * t, which increases down the stream
+      tdir = time_dir(dt)
+      st = tdir * target_t
 
       if (lfrom_end) then
          do b = reader%nbatches, 1_I8B, -1_I8B
@@ -3622,22 +3761,23 @@ contains
             if (nrows <= 0_I8B) cycle
             allocate(t_col(nrows))
             call reader%get_col("time", t_col, "find_time_row")
-            if (b == reader%nbatches .and. target_t > t_col(nrows) + tol) then
+            t_col(:) = tdir * t_col(:)
+            if (b == reader%nbatches .and. st > t_col(nrows) + tol) then
                out_batch = b
                out_row   = nrows
-               out_time  = t_col(nrows)
+               out_time  = tdir * t_col(nrows)
                lfound    = .true.
                deallocate(t_col)
                return
             end if
-            if (t_col(1) <= target_t + tol .or. b == 1_I8B) then
+            if (t_col(1) <= st + tol .or. b == 1_I8B) then
                out_batch = b
                out_row   = nrows
-               out_time  = t_col(nrows)
+               out_time  = tdir * t_col(nrows)
                do r = 1_I8B, nrows
-                  if (t_col(r) >= target_t - tol) then
+                  if (t_col(r) >= st - tol) then
                      out_row  = r
-                     out_time = t_col(r)
+                     out_time = tdir * t_col(r)
                      exit
                   end if
                end do
@@ -3656,17 +3796,18 @@ contains
             if (nrows <= 0_I8B) cycle
             allocate(t_col(nrows))
             call reader%get_col("time", t_col, "find_time_row")
+            t_col(:) = tdir * t_col(:)
             last_b = b
             last_r = nrows
-            last_t = t_col(nrows)
-            if (t_col(nrows) >= target_t - tol) then
+            last_t = tdir * t_col(nrows)
+            if (t_col(nrows) >= st - tol) then
                out_batch = b
                out_row   = nrows
-               out_time  = t_col(nrows)
+               out_time  = tdir * t_col(nrows)
                do r = 1_I8B, nrows
-                  if (t_col(r) >= target_t - tol) then
+                  if (t_col(r) >= st - tol) then
                      out_row  = r
-                     out_time = t_col(r)
+                     out_time = tdir * t_col(r)
                      exit
                   end if
                end do
@@ -4651,6 +4792,42 @@ contains
          if (lfound) return
       end do
    end subroutine swiftest_arrow_last_frame_time
+
+
+   function swiftest_arrow_has_frame(dataset_dir, t, dt) result(lfound)
+      !! author: David A. Minton
+      !!
+      !! Whether a dataset has an output frame at time t, from run_state.arrows (whose time is always double precision),
+      !! or from frames.arrows for output written before it existed
+      implicit none
+      character(len=*), intent(in) :: dataset_dir
+         !! Arrow dataset directory
+      real(DP),         intent(in) :: t, dt
+         !! Time of the frame, and the step size (sets the time-matching tolerance)
+      logical                      :: lfound
+         !! .true. if the dataset has a frame at t
+      type(arrow_reader) :: reader
+      character(len=:), allocatable :: fpath
+      integer(I8B) :: nbatches, b, r
+      integer(I4B) :: ncols, k
+      real(DP) :: tfound
+      logical :: lexists
+      character(len=*), dimension(2), parameter :: STREAMS = [character(len=16) :: "run_state.arrows", "frames.arrows"]
+
+      lfound = .false.
+      do k = 1, size(STREAMS)
+         fpath = join_path(dataset_dir, trim(STREAMS(k)))
+         inquire(file=fpath, exist=lexists)
+         if (.not. lexists) cycle
+         call reader%open(fpath, nbatches, ncols, "has_frame")
+         if (nbatches > 0_I8B) then
+            call find_time_row(reader, t, dt, b, r, tfound, .true., lfound)
+            lfound = lfound .and. (abs(tfound - t) <= time_tol(t, dt))
+         end if
+         call reader%close()
+         return
+      end do
+   end function swiftest_arrow_has_frame
 
 
    subroutine swiftest_arrow_read_run_state(dataset_dir, param)
