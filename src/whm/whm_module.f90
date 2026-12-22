@@ -111,6 +111,8 @@ module whm
          !! Recomputes the Jacobi state and accelerations only when the changed state invalidates them
       procedure :: step_orbits => whm_step_orbits
          !! Advance the WHM nbody system forward in time by one step
+      procedure :: fast_steps  => whm_fast_steps
+         !! Take many steps of a system of a few massive bodies at once (the small-system fast path)
       final     ::                 whm_final_system
          !! Finalizes the WHM nbody_system object - deallocates all allocatables
    end type whm_nbody_system
@@ -324,6 +326,20 @@ module whm
             !! Current stepsize
       end subroutine whm_step_orbits
 
+      module subroutine whm_fast_steps(self, param, nmax, ndone, lnever)
+         implicit none
+         class(whm_nbody_system),    target, intent(inout) :: self
+            !! WHM nbody system object
+         class(swiftest_parameters),         intent(inout) :: param
+            !! Current run configuration parameters
+         integer(I8B),                       intent(in)    :: nmax
+            !! The most steps to take
+         integer(I8B),                       intent(out)   :: ndone
+            !! The number of steps taken
+         logical,                            intent(out)   :: lnever
+            !! True if this system can never take the fast path
+      end subroutine whm_fast_steps
+
       module subroutine whm_step_tp(self, nbody_system, param, t, dt)
          implicit none
          class(whm_tp),                intent(inout) :: self
@@ -520,7 +536,9 @@ module whm
       call coclone(tp%emissivity)
       call coclone(tp%rot_k)
       call coclone(tp%gamma)
+      call coclone(tp%heat_capacity)
       call coclone(tp%rot)
+      call coclone(tp%thermal)
       call coclone(tp%tau_a)
       call coclone(tp%nplenc)
 
@@ -570,7 +588,9 @@ module whm
       call cocollect(tp%emissivity)
       call cocollect(tp%rot_k)
       call cocollect(tp%gamma)
+      call cocollect(tp%heat_capacity)
       call cocollect(tp%rot)
+      call cocollect(tp%thermal)
       call cocollect(tp%tau_a)
 
       return

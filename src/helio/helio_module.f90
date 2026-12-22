@@ -24,6 +24,8 @@ module helio
          !! Performs Helio-specific initilization steps, including converting to DH coordinates
       procedure :: mark_state_changed => helio_util_mark_state_changed_system
          !! Recomputes the barycentric velocities from the changed heliocentric ones
+      procedure :: fast_steps => helio_fast_steps
+         !! Take many steps of a system of a few massive bodies at once (the small-system fast path)
    end type helio_nbody_system
 
 
@@ -269,6 +271,20 @@ module helio
             !! True if the positions changed as well as the velocities
       end subroutine helio_util_mark_state_changed_system
 
+      module subroutine helio_fast_steps(self, param, nmax, ndone, lnever)
+         implicit none
+         class(helio_nbody_system),  target, intent(inout) :: self
+            !! Helio nbody system object
+         class(swiftest_parameters),         intent(inout) :: param
+            !! Current run configuration parameters
+         integer(I8B),                       intent(in)    :: nmax
+            !! The most steps to take
+         integer(I8B),                       intent(out)   :: ndone
+            !! The number of steps taken
+         logical,                            intent(out)   :: lnever
+            !! True if this system can never take the fast path
+      end subroutine helio_fast_steps
+
       module subroutine helio_util_setup_initialize_system(self, system_history, param)
          implicit none
          class(helio_nbody_system),               target, intent(inout) :: self
@@ -415,7 +431,9 @@ contains
       call coclone(tp%emissivity)
       call coclone(tp%rot_k)
       call coclone(tp%gamma)
+      call coclone(tp%heat_capacity)
       call coclone(tp%rot)
+      call coclone(tp%thermal)
       call coclone(tp%tau_a)
       call coclone(tp%nplenc)
       return
@@ -462,7 +480,9 @@ contains
       call cocollect(tp%emissivity)
       call cocollect(tp%rot_k)
       call cocollect(tp%gamma)
+      call cocollect(tp%heat_capacity)
       call cocollect(tp%rot)
+      call cocollect(tp%thermal)
       call cocollect(tp%tau_a)
       return
    end subroutine helio_coarray_cocollect_tp

@@ -13,6 +13,7 @@ Tests of nested simulations: a satellite system (Mars, Phobos, Deimos, and a tes
 Jupiter, which are integrated in an external perturber simulation with a longer step.
 """
 
+import re
 import shutil
 from contextlib import chdir
 from decimal import Decimal, getcontext
@@ -53,7 +54,7 @@ def _mars_heliocentric():
 def _make_simulation(simdir: Path, integrator: str = "whm", tstop: float = 20.0, perturbers: bool = True,
                      interpolation: str = "hermite", step_multiplier: int | None = None,
                      child_integrator: str = "whm", oblate: bool = False, dt: float = DT,
-                     **kwargs) -> swiftest.Simulation:  # fmt: skip
+                     direct: list[str] | None = None, **kwargs) -> swiftest.Simulation:  # fmt: skip
     """
     Mars, Phobos, Deimos, and a test particle; optionally with the Sun and Jupiter as external perturbers. An oblate Mars
     spins about an axis tilted by its obliquity, with its J2, and rotation is tracked.
@@ -76,7 +77,7 @@ def _make_simulation(simdir: Path, integrator: str = "whm", tstop: float = 20.0,
         host_rh, host_vh = _mars_heliocentric()
         child = sim.add_external_perturbers(host_rh=host_rh, host_vh=host_vh, integrator=child_integrator,
                                             interpolation=interpolation, step_multiplier=step_multiplier,
-                                            verbose=False)  # fmt: skip
+                                            direct=direct, verbose=False)  # fmt: skip
         child.add_body(name="Sun", mass=1.0, radius=6.957e8 / AU, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
         child.add_body(name="Jupiter", mass=JUPITER_M, radius=7e7 / AU, a=5.2, e=0.048, inc=1.3, capom=100, omega=273,
                        capm=20)  # fmt: skip
@@ -307,6 +308,45 @@ def test_ledger_closes_with_oblate_spinning_central_body(tmp_path, integrator):
     L0 = np.linalg.norm(L[0])
     assert np.linalg.norm(L[-1] - L[0]) / L0 > 1e-8
     assert np.max(np.linalg.norm(L - L[0] - L_led, axis=1)) / L0 < 1e-14
+
+
+@pytest.mark.parametrize("integrator", ["whm", "helio"])
+@pytest.mark.parametrize("lfast", [True, False], ids=["fast", "normal"])
+@pytest.mark.parametrize("oblate", [True, False], ids=["oblate", "point"])
+def test_ledger_does_not_drift(tmp_path, monkeypatch, integrator, lfast, oblate):
+    """
+    Over thousands of steps and many output frames, the ledger stays with the energy the perturbers put in, to the
+    integrator's own error, on the small-system fast path and on the normal path (#279). An oblate Mars spins upright on
+    an orbit in the reference plane, with Deimos in it too, so the Sun's torque on its figure is only rounding: booked as
+    a difference of rotational energies, that rounding added the same last bit at every step. A point-mass Mars that
+    does not rotate lets each step's first kick reuse the accelerations of the last step's end, so the fast path has to
+    carry the perturbers' part of them from one stretch of steps to the next.
+    """
+    monkeypatch.setenv("SWIFTEST_FAST_PATH", "1" if lfast else "0")
+    dt = 1.26244 / 20  # a twentieth of Deimos's period
+    sim = swiftest.Simulation(simdir=tmp_path / "sim", integrator=integrator, MU="Msun", DU="AU", TU="d", tstop=730.0,
+                              dt=dt, tstep_out=10.0, rotation=oblate, compute_conservation_values=True,
+                              verbose=False)  # fmt: skip
+    if oblate:
+        sim.add_body(name="Mars", mass=MARS_M, radius=R_MARS, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0],
+                     j2rp2=J2 * R_MARS**2, rot=[0.0, 0.0, 360.0 / P_ROT], Ip=[C_MARS, C_MARS, C_MARS])  # fmt: skip
+    else:
+        sim.add_body(name="Mars", mass=MARS_M, radius=R_MARS, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+    sim.add_body(name="Deimos", mass=DEIMOS_M, radius=6.2e3 / AU, a=23463e3 / AU, e=0.0003, inc=0.0, capom=0.0,
+                 omega=50, capm=60)  # fmt: skip
+    _add_sun(sim, step_multiplier=10)
+    sim.run()
+    cons = sim.conservation
+    E_led, L_led = _total_ledger(sim)
+    TE = np.asarray(cons["TE"])
+    e_orb = abs(float(np.asarray(cons["KE_orbit"])[0] + np.asarray(cons["PE"])[0]))
+    assert np.max(np.abs(TE - TE[0])) / e_orb > 1e-6, "the perturbers' work is too small to test the ledger"
+    assert np.max(np.abs(TE - TE[0] - E_led)) / e_orb < 1e-8
+    L = np.array([[v.x, v.y, v.z] for v in cons["L_orbit"]]) + np.array([[v.x, v.y, v.z] for v in cons["L_rot"]])
+    assert np.max(np.linalg.norm(L - L[0] - L_led, axis=1)) / np.linalg.norm(L[0]) < 1e-13
+    if lfast:
+        m = re.search(r"Small-system fast path:\s+(\d+) of (\d+) steps", (Path(sim.simdir) / "swiftest.log").read_text())
+        assert m and int(m.group(1)) > 0
 
 
 def _add_sun(sim: swiftest.Simulation, step_multiplier: int) -> swiftest.Simulation:
@@ -605,3 +645,65 @@ def test_perturber_states_recorded_with_each_frame(tmp_path):
     # Between the ends the states move smoothly: the Sun's distance changes little from frame to frame
     dist = np.linalg.norm(pert.rh.sel(name="Sun").values, axis=1)
     assert np.all(np.abs(np.diff(dist)) < 1e-4)
+
+
+def test_direct_perturbers(tmp_path):
+    """
+    Only the child's bodies named by ``direct`` act on the system, while the child still integrates them all: naming
+    every perturber changes nothing, bit for bit; naming only the Sun leaves the child as it was, records only the Sun
+    with each frame, and moves the satellites by about Jupiter's tidal field, far below the Sun's. A run restarted
+    from a frame takes the same steps, bit for bit.
+    """
+    kw = {"tstop": 1.2, "step_multiplier": 30}
+    every = _make_simulation(tmp_path / "every", **kw)
+    every.set_parameter(tstep_out=0.1, verbose=False)
+    every.run()
+    named = _make_simulation(tmp_path / "named", direct=["Sun", "Jupiter"], **kw)
+    named.set_parameter(tstep_out=0.1, verbose=False)
+    named.run()
+    sun = _make_simulation(tmp_path / "sun", direct=["Sun"], **kw)
+    sun.set_parameter(tstep_out=0.1, verbose=False)
+    sun.run()
+
+    def data(sim, product="data"):
+        return swiftest.Simulation(simdir=sim if isinstance(sim, Path) else sim.simdir, read_data=True,
+                                   verbose=False).to_xarray(product)  # fmt: skip
+
+    def child(sim):
+        return data(Path(sim.simdir) / "external_perturbers")
+
+    ds_every, ds_named, ds_sun = data(every), data(named), data(sun)
+    for name in ["Phobos", "Deimos", "Tp"]:
+        np.testing.assert_array_equal(ds_every.rh.sel(name=name).values, ds_named.rh.sel(name=name).values)
+    np.testing.assert_array_equal(child(every).rh.values, child(sun).rh.values)
+
+    out = swiftest.Simulation(simdir=sun.simdir, read_data=True, verbose=False)
+    ids = child(sun).id.sel(name="Sun").values
+    np.testing.assert_array_equal(np.atleast_1d(out.param["EXT_PERT_DIRECT"]), np.atleast_1d(ids))
+    assert set(data(sun, "perturbers").name.values) == {"Sun"}
+    assert set(data(every, "perturbers").name.values) == {"Sun", "Jupiter"}
+
+    # Jupiter's tidal acceleration on a satellite, relative to Mars's pull, is (GM_J / GM_Mars) (r / R_J)^3, about 2e-10
+    # for Deimos; over n t of about 6 radians in 1.2 days it moves Deimos by about 2e-10 (n t)^2 / 2 of its distance,
+    # and Phobos, closer in, by less
+    for name in ["Phobos", "Deimos"]:
+        d = np.max(np.abs(ds_sun.rh.sel(name=name).values - ds_every.rh.sel(name=name).values))
+        r = np.max(np.abs(ds_every.rh.sel(name=name).values))
+        assert 0.0 < d < 2e-8 * r
+
+    part = tmp_path / "from5"
+    _restart_from(Path(sun.simdir), part, ds_sun.time.values[5], "whm")
+    ds_part = data(part)
+    for name in ["Phobos", "Deimos", "Tp"]:
+        np.testing.assert_array_equal(ds_sun.rh.sel(name=name).values, ds_part.rh.sel(name=name).values)
+        np.testing.assert_array_equal(ds_sun.vh.sel(name=name).values, ds_part.vh.sel(name=name).values)
+
+
+def test_direct_perturbers_must_be_perturbers(tmp_path):
+    """``direct`` names bodies of the child other than the host; anything else is an error when the run is written."""
+    sim = _make_simulation(tmp_path / "bad", tstop=0.1, direct=["Saturn"])
+    with pytest.raises(ValueError, match="Saturn"):
+        sim.save()
+    sim = _make_simulation(tmp_path / "host", tstop=0.1, direct=["Mars"])
+    with pytest.raises(ValueError, match="host"):
+        sim.save()
