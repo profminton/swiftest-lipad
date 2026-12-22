@@ -391,6 +391,12 @@ parameters:
     default: 1020000.0
     section: physics
     description: The surface volumetric heat capacity for the Vokrouhlicky model, in J m^-3 K^-1
+  - key: YARKOVSKY_NLAYER
+    argument: yarkovsky_nlayer
+    type: int
+    default: 32
+    section: physics
+    description: Number of radial layers of each body's thermal state for the Vokrouhlicky model
   - key: YARKOVSKY_SCHACH
     argument: yarkovsky_schach
     type: bool
@@ -546,6 +552,13 @@ parameters:
     internal: true
     section: external_perturbers
     description: The number of this simulation's steps in one step of the external perturber simulation
+  - key: EXT_PERT_DIRECT
+    argument: null
+    type: int_list
+    default: null
+    internal: true
+    section: external_perturbers
+    description: The ids of the external perturber simulation's bodies that act on this system directly; all if not set
   - key: EXT_PERT_INTERP
     argument: null
     type: choice

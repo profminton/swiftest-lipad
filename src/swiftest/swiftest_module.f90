@@ -175,6 +175,7 @@ module swiftest
       real(DP),                     dimension(:),   allocatable :: emissivity
       real(DP),                     dimension(:),   allocatable :: rot_k
       real(DP),                     dimension(:),   allocatable :: gamma
+      real(DP),                     dimension(:),   allocatable :: heat_capacity
       real(DP),                     dimension(:),   allocatable :: k2
       real(DP),                     dimension(:),   allocatable :: Q
       real(DP),                     dimension(:),   allocatable :: tlag
@@ -418,6 +419,9 @@ module swiftest
          !! Constant based on rotation rate for yarkovsky calculations
       real(DP),                dimension(:),   allocatable :: gamma
          !! Thermal inertia for Yarkovsky calculations
+      real(DP),                dimension(:),   allocatable :: heat_capacity
+         !! Specific heat capacity for the Yarkovsky thermal model (units DU**2 / TU**2 per kelvin; 0 means the run's
+         !! YARKOVSKY_RHO_CP sets the volumetric heat capacity)
       real(DP),                dimension(:),   allocatable :: luminosity
          !! Luminosity (units MU DU**2 / TU**3); a body with a positive luminosity is a light source for the radiation forces
       real(DP),                dimension(:,:), allocatable :: rbeg
@@ -434,6 +438,9 @@ module swiftest
          !! Unitless principal moments of inertia (I1, I2, I3) / (MR**2). Principal axis rotation assumed.
       real(DP),                dimension(:,:), allocatable :: rot
          !! Body rotation vector in inertial coordinate frame (units deg / TU)
+      real(DP),                dimension(:,:), allocatable :: thermal
+         !! Thermal state for the Yarkovsky force, (YARKOVSKY_NTHERMAL, n): the layout is given by the THERMAL_* rows. Allocated
+         !! only for the VOKROUHLICKY model
       real(DP),                dimension(:),   allocatable :: k2
          !! Tidal Love number
       real(DP),                dimension(:),   allocatable :: Q
@@ -557,8 +564,12 @@ module swiftest
          !! Yarkovsky efficiency factor (as rot_k of swiftest_pl)
       real(DP),     dimension(:),   allocatable :: gamma
          !! Thermal inertia
+      real(DP),     dimension(:),   allocatable :: heat_capacity
+         !! Specific heat capacity (as heat_capacity of swiftest_body)
       real(DP),     dimension(:,:), allocatable :: rot
          !! Spin vector (degrees / time unit)
+      real(DP),     dimension(:,:), allocatable :: thermal
+         !! Thermal state for the Yarkovsky force, as thermal of swiftest_pl
       real(DP),     dimension(:),   allocatable :: tau_a
          !! Migration timescale: the e-folding time of the semimajor axis under the drag -v / (2 tau_a), inward when
          !! positive and outward when negative; zero for none. Allocated only when param%ltp_migration is set
@@ -880,6 +891,8 @@ module swiftest
          !! Work array that holds the other accelerations while a ledger process computes its own
       integer(I4B) :: ledger_id_yarkovsky = 0
          !! Cached ledger index of "yarkovsky" (0 until first looked up), so the step does not search names
+      real(DP) :: thermal_t = -huge(1.0_DP)
+         !! Time to which the thermal states of the bodies were last advanced (none until it is set)
       integer(I4B) :: ledger_id_user_force = 0
          !! Cached ledger index of "user_force"
       integer(I4B) :: ledger_id_radiation = 0
@@ -927,6 +940,8 @@ module swiftest
          !! Advance the orbits by one step (the integrator's own method)
       procedure, non_overridable  :: step => swiftest_step_system
          !! Advance the system by one step: spins, tides, the central body's rotation phase, the orbits and the time
+      procedure :: fast_steps => swiftest_step_fast_none
+         !! Take many steps of a small system at once, where the integrator has a fast path for it (none by default)
 
       ! Concrete classes that are common to the basic integrator (only test particles considered for discard)
       procedure :: discard                 => swiftest_discard_system
@@ -995,6 +1010,8 @@ module swiftest
          !! Sets aside the massive body accelerations so that a ledger process can compute its own on its own
       procedure :: end_ledger_accel        => swiftest_util_end_ledger_accel_system
          !! Records the acceleration of a ledger process and restores the total acceleration
+      procedure :: store_ledger_accel      => swiftest_util_store_ledger_accel_system
+         !! Records the acceleration of a ledger process, for the next kick to book
       procedure :: book_ledger_kick        => swiftest_util_book_ledger_kick_system
          !! Books the work and torque of each recorded ledger acceleration over one velocity kick
       procedure :: generate_collision      => swiftest_util_generate_collision_system
@@ -2361,7 +2378,7 @@ module swiftest
             !! body takes the reflex of that pull
       end subroutine swiftest_ext_pert_acc
 
-      module subroutine swiftest_ext_pert_spin_cb(nbody_system, param, dt)
+      module subroutine swiftest_ext_pert_spin_cb(nbody_system, param, dt, rpert)
          implicit none
          class(swiftest_nbody_system), target, intent(inout) :: nbody_system
             !! Swiftest nbody system object
@@ -2369,9 +2386,11 @@ module swiftest
             !! Current run configuration parameters
          real(DP),                     intent(in)    :: dt
             !! Time over which the torque acts
+         real(DP), dimension(:,:),     intent(in), optional :: rpert
+            !! The perturbers' positions relative to the central body now, if the caller has them
       end subroutine swiftest_ext_pert_spin_cb
 
-      module subroutine swiftest_ext_pert_torque_cb(nbody_system, param, t, rotphase, torque, lactive)
+      module subroutine swiftest_ext_pert_torque_cb(nbody_system, param, t, rotphase, torque, lactive, rpert)
          implicit none
          class(swiftest_nbody_system), target, intent(inout) :: nbody_system
             !! Swiftest nbody system object
@@ -2385,6 +2404,8 @@ module swiftest
             !! Torque on the central body's spin
          logical,                      intent(out)   :: lactive
             !! True if the central body's spin takes the torque
+         real(DP), dimension(:,:),     intent(in), optional :: rpert
+            !! The perturbers' positions relative to the central body at t, if the caller has them
       end subroutine swiftest_ext_pert_torque_cb
 
       module subroutine swiftest_ext_pert_apply_torque_cb(nbody_system, param, torque, dt)
@@ -2734,6 +2755,25 @@ module swiftest
          real(DP),                   intent(inout) :: heat                !! Accumulated tidal dissipation
       end subroutine swiftest_tides_pair
 
+      pure module subroutine swiftest_tides_time_lag_pair(rsource, rtarget, inv_source_mass, inv_target_mass, &
+                                                          target_mass2, inv_inertia, coefficient, dt, vsource, vtarget, &
+                                                          spin, delta_spin_momentum, heat)
+         implicit none
+         real(DP), dimension(NDIM), intent(in)    :: rsource             !! Position of the source
+         real(DP), dimension(NDIM), intent(in)    :: rtarget             !! Position of the target
+         real(DP),                  intent(in)    :: inv_source_mass     !! 1 / mass of the body the tide is raised on
+         real(DP),                  intent(in)    :: inv_target_mass     !! 1 / mass of the body that raises the tide
+         real(DP),                  intent(in)    :: target_mass2        !! Mass of the target, squared
+         real(DP),                  intent(in)    :: inv_inertia         !! 1 / polar moment of inertia of the source
+         real(DP),                  intent(in)    :: coefficient         !! $6 G k_2 \tau R^5$ of the source
+         real(DP),                  intent(in)    :: dt                  !! Time over which the tide acts
+         real(DP), dimension(NDIM), intent(inout) :: vsource             !! Velocity of the source
+         real(DP), dimension(NDIM), intent(inout) :: vtarget             !! Velocity of the target
+         real(DP), dimension(NDIM), intent(inout) :: spin                !! Spin vector of the source (rad / TU)
+         real(DP), dimension(NDIM), intent(inout) :: delta_spin_momentum !! Accumulated spin angular momentum change
+         real(DP),                  intent(inout) :: heat                !! Accumulated tidal dissipation
+      end subroutine swiftest_tides_time_lag_pair
+
       module subroutine swiftest_step_system(self, param, t, dt, lsync)
          implicit none
          class(swiftest_nbody_system), target, intent(inout) :: self
@@ -2748,6 +2788,20 @@ module swiftest
             !! Whether to finish the spin half-step that closes the step (default). False leaves it pending, to be
             !! combined with the opening half-step of the next one.
       end subroutine swiftest_step_system
+
+      module subroutine swiftest_step_fast_none(self, param, nmax, ndone, lnever)
+         implicit none
+         class(swiftest_nbody_system), target, intent(inout) :: self
+            !! Swiftest nbody system object
+         class(swiftest_parameters),           intent(inout) :: param
+            !! Current run configuration parameters
+         integer(I8B),                         intent(in)    :: nmax
+            !! The most steps to take
+         integer(I8B),                         intent(out)   :: ndone
+            !! The number of steps taken
+         logical,                              intent(out)   :: lnever
+            !! True if this system can never take the fast path
+      end subroutine swiftest_step_fast_none
 
       module subroutine swiftest_spin_step_system(self, param, dt)
          implicit none
@@ -2771,7 +2825,7 @@ module swiftest
       end subroutine swiftest_spin_finish_pending
 
       module subroutine swiftest_yarkovsky_accel(nbody_system, param, t, n, lmask, mass, radius, r, v, rot, emissivity, &
-                                                 gamma, albedo, rot_k, rpl, vpl, acc)
+                                                 gamma, heat_capacity, albedo, rot_k, rpl, vpl, thermal, acc)
          implicit none
          class(swiftest_nbody_system), intent(in)    :: nbody_system
             !! Swiftest nbody system object
@@ -2783,15 +2837,25 @@ module swiftest
             !! Number of bodies
          logical,  dimension(:),       intent(in)    :: lmask
             !! Bodies to include
-         real(DP), dimension(:),       intent(in)    :: mass, radius, emissivity, gamma, albedo, rot_k
+         real(DP), dimension(:),       intent(in)    :: mass, radius, emissivity, gamma, heat_capacity, albedo, rot_k
             !! Physical and thermal properties of each body
          real(DP), dimension(:,:),     intent(in)    :: r, v, rot
             !! Positions and velocities relative to the central body, and spin vectors (degrees per TU)
          real(DP), dimension(:,:),     intent(in)    :: rpl, vpl
             !! Positions and velocities of the massive bodies relative to the central body
+         real(DP), dimension(:,:), allocatable, intent(in) :: thermal
+            !! Thermal states of the bodies (not allocated for the VERAS model)
          real(DP), dimension(:,:),     intent(inout) :: acc
             !! Accelerations, to which the Yarkovsky accelerations are added
       end subroutine swiftest_yarkovsky_accel
+
+      module subroutine swiftest_yarkovsky_thermal_step(nbody_system, param)
+         implicit none
+         class(swiftest_nbody_system), intent(inout) :: nbody_system
+            !! Swiftest nbody system object
+         class(swiftest_parameters),   intent(in)    :: param
+            !! Current run configuration parameters
+      end subroutine swiftest_yarkovsky_thermal_step
 
       module subroutine swiftest_radiation_sources(nbody_system, t, lexclude_cb, nsrc, rsrc, lum, radius, rpl, vpl, vsrc, &
                                                    src_id, gm_src)
@@ -3627,6 +3691,16 @@ module swiftest
             !! Ledger entry of the process whose acceleration was just computed
       end subroutine swiftest_util_end_ledger_accel_system
 
+      module subroutine swiftest_util_store_ledger_accel_system(self, id, ah)
+         implicit none
+         class(swiftest_nbody_system), target, intent(inout) :: self
+            !! Swiftest nbody system object
+         integer(I4B),                 intent(in)    :: id
+            !! Ledger entry of the process
+         real(DP), dimension(:,:),     intent(in)    :: ah
+            !! The acceleration of the process on each body
+      end subroutine swiftest_util_store_ledger_accel_system
+
       module subroutine swiftest_util_book_ledger_kick_system(self, pl, v, dt, lbarycentric)
          implicit none
          class(swiftest_nbody_system), target, intent(inout) :: self
@@ -3911,7 +3985,7 @@ module swiftest
       end function swiftest_util_find_body_registry
 
       module subroutine swiftest_util_upsert_body_registry(self, id, info, albedo, emissivity, rot_k, gamma, k2, Q, tlag, &
-                                                           luminosity)
+                                                           luminosity, heat_capacity)
          implicit none
          class(swiftest_body_registry), intent(inout) :: self
             !! Body registry object
@@ -3935,6 +4009,8 @@ module swiftest
             !! Tidal time lag of the body in simulation time units (left unchanged if absent)
          real(DP), optional,            intent(in)    :: luminosity
             !! Luminosity of the body
+         real(DP), optional,            intent(in)    :: heat_capacity
+            !! Specific heat capacity of the body for the Yarkovsky thermal model (left unchanged if absent)
       end subroutine swiftest_util_upsert_body_registry
 
       module subroutine swiftest_util_record_cb_system(self, param)

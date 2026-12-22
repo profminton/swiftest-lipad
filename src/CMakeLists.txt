@@ -22,6 +22,7 @@ SET(STRICT_MATH_FILES
             ${SRC}/fraggle/fraggle_util.f90
             ${SRC}/fraggle/fraggle_module.f90
             ${SRC}/helio/helio_drift.f90
+            ${SRC}/helio/helio_fast.f90
             ${SRC}/helio/helio_gr.f90
             ${SRC}/helio/helio_kick.f90
             ${SRC}/helio/helio_step.f90
@@ -74,6 +75,7 @@ SET(STRICT_MATH_FILES
             ${SRC}/swiftest/swiftest_tides.f90
             ${SRC}/swiftest/swiftest_ext_pert.f90
             ${SRC}/symba/symba_drift.f90
+            ${SRC}/symba/symba_fast.f90
             ${SRC}/symba/symba_gr.f90
             ${SRC}/symba/symba_kick.f90
             ${SRC}/symba/symba_step.f90
@@ -83,6 +85,7 @@ SET(STRICT_MATH_FILES
             ${SRC}/ias15/ias15_step.f90
             ${SRC}/whm/whm_coord.f90
             ${SRC}/whm/whm_drift.f90
+            ${SRC}/whm/whm_fast.f90
             ${SRC}/whm/whm_gr.f90
             ${SRC}/whm/whm_kick.f90
             ${SRC}/whm/whm_step.f90
@@ -120,6 +123,7 @@ SET(FAST_MATH_FILES
             ${SRC}/helio/helio_util.f90
             ${SRC}/rmvs/rmvs_discard.f90
             ${SRC}/rmvs/rmvs_encounter_check.f90
+            ${SRC}/rmvs/rmvs_fast.f90
             ${SRC}/rmvs/rmvs_util.f90
             ${SRC}/swiftest/swiftest_discard.f90  
             ${SRC}/swiftest/swiftest_util.f90
@@ -222,6 +226,13 @@ SET_TARGET_PROPERTIES(swiftest_collresolve_c PROPERTIES
     C_STANDARD 99
     C_STANDARD_REQUIRED ON
 )
+# Apple Clang's SLP vectorizer pairs the two output divisions of the accretion efficiency into one two-lane divide whose
+# unused lane divides by zero. The result is discarded, but IEEE_DIVIDE_BY_ZERO stays raised and the solver reports it at
+# exit (#240). Turning that vectorizer off for this one file leaves the results bit-identical.
+IF (CMAKE_C_COMPILER_ID STREQUAL "AppleClang")
+    SET_PROPERTY(SOURCE ${SRC}/collision/vendor/collresolve/cambioni2019/accretion_efficiency.c
+                 APPEND PROPERTY COMPILE_OPTIONS -fno-slp-vectorize)
+ENDIF ()
 
 ADD_LIBRARY(swiftest_arrow_c OBJECT
     ${SRC}/arrow_io/swiftest_arrow_c.c

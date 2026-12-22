@@ -1257,6 +1257,8 @@ contains
                   read(param_value, *, err = 667, iomsg = iomsg) param%tp_damping_plane_steps
                case("YARKOVSKY_RHO_CP")
                   read(param_value, *, err = 667, iomsg = iomsg) param%yarkovsky_rho_cp
+               case("YARKOVSKY_NLAYER")
+                  read(param_value, *, err = 667, iomsg = iomsg) param%yarkovsky_nlayer
                case("YARKOVSKY_SCHACH")
                   call swiftest_io_toupper(param_value)
                   call set_flag(param%lyarkovsky_schach)
@@ -1358,6 +1360,18 @@ contains
                   read(param_value, *) param%ext_pert_host_id
                case("EXT_PERT_NSUB")
                   read(param_value, *) param%ext_pert_nsub
+               case("EXT_PERT_DIRECT")
+                  ! A list of ids, as many as the line holds
+                  if (allocated(param%ext_pert_direct)) deallocate(param%ext_pert_direct)
+                  allocate(param%ext_pert_direct(0))
+                  do
+                     read(param_value, *, err = 667, iomsg = iomsg) i
+                     param%ext_pert_direct = [param%ext_pert_direct, i]
+                     ifirst = ilast + 2
+                     param_value = swiftest_io_get_token(line, ifirst, ilast, iostat)
+                     if (iostat /= 0) exit
+                  end do
+                  iostat = 0
                case("EXT_PERT_INTERP")
                   call swiftest_io_toupper(param_value)
                   param%ext_pert_interp = trim(adjustl(param_value))
@@ -1581,6 +1595,11 @@ contains
          param%iyarkovsky_model = merge(YARKOVSKY_MODEL_VERAS, YARKOVSKY_MODEL_VOKROUHLICKY, param%yarkovsky_model == "VERAS")
          if (.not. (param%yarkovsky_rho_cp > 0.0_DP .and. param%yarkovsky_rho_cp <= huge(1.0_DP))) then
             write(iomsg, *) 'YARKOVSKY_RHO_CP must be finite and positive'
+            iostat = -1
+            return
+         end if
+         if (param%yarkovsky_nlayer < 2) then
+            write(iomsg, *) 'YARKOVSKY_NLAYER must be at least 2'
             iostat = -1
             return
          end if
@@ -2039,6 +2058,7 @@ contains
          call io_param_writer_one("YARKOVSKY", param%lyarkovsky, unit)
          call io_param_writer_one("YARKOVSKY_MODEL", param%yarkovsky_model, unit)
          call io_param_writer_one("YARKOVSKY_RHO_CP", param%yarkovsky_rho_cp, unit)
+         call io_param_writer_one("YARKOVSKY_NLAYER", param%yarkovsky_nlayer, unit)
          call io_param_writer_one("YARKOVSKY_SCHACH", param%lyarkovsky_schach, unit)
          call io_param_writer_one("INTERACTION_LOOPS", param%interaction_loops, unit)
          call io_param_writer_one("ENCOUNTER_CHECK_PLPL", param%encounter_check_plpl, unit)
@@ -2081,6 +2101,9 @@ contains
             call io_param_writer_one("EXT_PERT_INTEGRATOR", param%ext_pert_integrator, unit)
             call io_param_writer_one("EXT_PERT_HOST_ID", param%ext_pert_host_id, unit)
             call io_param_writer_one("EXT_PERT_NSUB", param%ext_pert_nsub, unit)
+            if (allocated(param%ext_pert_direct)) then
+               if (size(param%ext_pert_direct) > 0) call io_param_writer_one("EXT_PERT_DIRECT", param%ext_pert_direct, unit)
+            end if
             call io_param_writer_one("EXT_PERT_INTERP", param%ext_pert_interp, unit)
          end if
 
