@@ -609,8 +609,15 @@ CONSERVATION_COLUMNS = (
     "L_orbit",
     "L_rot",
     "L_escape",
+    "dE_numerical",
+    "dE_modeled",
+    "PE_external_perturbers",
 )
-"""Columns of ``conservation.arrows``, after ``frame_id`` and ``time``."""
+"""Columns of ``conservation.arrows``, after ``frame_id`` and ``time``. ``dE_numerical`` and ``dE_modeled`` split the change
+of the total energy since the start into numerical error and the change made by modeled sources and sinks; they are
+computed without the central body's spin energy at the start, so they keep a precision that ``TE`` loses when that energy
+is large. ``PE_external_perturbers``, the potential energy in the field of the external perturbers (part of ``TE``, not of
+``PE``), is there only in a run that has them."""
 
 
 def ledger_names(fields) -> list[str]:
@@ -1095,6 +1102,8 @@ class SwiftestArrowStore:
         - ``L_orbit``, ``L_rot`` (Vector3D): its angular momentum
         - ``GMbodies``: G times the mass of everything but the central body's initial mass
         - ``E_collisions``, ``E_untracked``, ``GMescape``, ``L_escape``: accumulated changes from collisions and escapes
+        - ``dE_numerical``, ``dE_modeled``: the change of ``TE`` since the start, split into numerical error and the change
+          made by modeled sources and sinks (collisions, escapes, the ledger processes), as the log reports them
 
         The changes made by other processes are in :attr:`ledger`. ``None`` if the run did not track energy.
         """
@@ -1275,6 +1284,78 @@ class SwiftestArrowStore:
         self._collision_tree_cache = ak.Array(ak.contents.RecordArray(contents, fields, length=nev))
         return self._collision_tree_cache
 
+    def _encounter_closest_table(self) -> Any | None:
+        """Merge ``closest_encounters.arrows`` and any Coarray ``closest_encounters.part_XXXX.arrows`` shards."""
+        base_tbl = self._read_stream_table("closest_encounters.arrows")
+        shards = self._discover_shards("closest_encounters")
+        if not shards:
+            return base_tbl
+
+        parts = [] if base_tbl is None else [base_tbl]
+        for name in shards:
+            st = self._read_stream_table(name)
+            if st is not None and st.num_rows > 0:
+                parts.append(st)
+        if not parts:
+            return base_tbl
+        merged = pa.concat_tables(parts)
+        if merged.num_rows > 0:
+            merged = merged.sort_by([("time", "ascending"), ("iloop", "ascending"), ("id1", "ascending"), ("id2", "ascending")])
+        return merged
+
+    def _encounter_trajectory_tables(self) -> tuple[Any | None, Any | None, Any | None]:
+        """Merge ``encounter_frames.arrows`` and state tables across Coarray shards, shifting offsets cleanly."""
+        ef_tbl = self._read_stream_table("encounter_frames.arrows")
+        epl_tbl = self._read_stream_table("encounter_pl_states.arrows")
+        etp_tbl = self._read_stream_table("encounter_tp_states.arrows")
+        shards = self._discover_shards("encounter_frames")
+        if not shards:
+            return ef_tbl, epl_tbl, etp_tbl
+
+        ef_parts = [] if ef_tbl is None else [ef_tbl]
+        epl_parts = [] if epl_tbl is None else [epl_tbl]
+        etp_parts = [] if etp_tbl is None else [etp_tbl]
+        npl_rows = 0 if epl_tbl is None else epl_tbl.num_rows
+        ntp_rows = 0 if etp_tbl is None else etp_tbl.num_rows
+
+        for name in shards:
+            shard_ef = self._read_stream_table(name)
+            if shard_ef is None or shard_ef.num_rows == 0:
+                continue
+            suffix = name[len("encounter_frames") :]
+            shard_epl = self._read_stream_table("encounter_pl_states" + suffix)
+            shard_etp = self._read_stream_table("encounter_tp_states" + suffix)
+
+            idx_pl = shard_ef.schema.get_field_index("pl_offset")
+            shifted_pl = pc.add(shard_ef["pl_offset"], pa.scalar(npl_rows, type=shard_ef.schema.field("pl_offset").type))
+            shard_ef = shard_ef.set_column(idx_pl, shard_ef.schema.field("pl_offset"), shifted_pl)
+
+            idx_tp = shard_ef.schema.get_field_index("tp_offset")
+            shifted_tp = pc.add(shard_ef["tp_offset"], pa.scalar(ntp_rows, type=shard_ef.schema.field("tp_offset").type))
+            shard_ef = shard_ef.set_column(idx_tp, shard_ef.schema.field("tp_offset"), shifted_tp)
+
+            ef_parts.append(shard_ef)
+            if shard_epl is not None and shard_epl.num_rows > 0:
+                epl_parts.append(shard_epl)
+                npl_rows += shard_epl.num_rows
+            if shard_etp is not None and shard_etp.num_rows > 0:
+                etp_parts.append(shard_etp)
+                ntp_rows += shard_etp.num_rows
+
+        if not ef_parts:
+            return ef_tbl, epl_tbl, etp_tbl
+
+        merged_ef = pa.concat_tables(ef_parts)
+        if merged_ef.num_rows > 0:
+            merged_ef = merged_ef.sort_by([("time", "ascending"), ("iloop", "ascending"), ("irec", "ascending")])
+            id_idx = merged_ef.schema.get_field_index("enc_frame_id")
+            if id_idx >= 0:
+                seq_ids = pa.array(np.arange(merged_ef.num_rows, dtype=np.int64), type=merged_ef.schema.field(id_idx).type)
+                merged_ef = merged_ef.set_column(id_idx, merged_ef.schema.field(id_idx), seq_ids)
+        merged_epl = pa.concat_tables(epl_parts) if epl_parts else epl_tbl
+        merged_etp = pa.concat_tables(etp_parts) if etp_parts else etp_tbl
+        return merged_ef, merged_epl, merged_etp
+
     @property
     def encounter_log(self) -> SwiftestEncounterLog:
         """
@@ -1288,7 +1369,7 @@ class SwiftestArrowStore:
         cb_param = self._get_cb_gmass_param(frames_tbl)
 
         # 1. Flat pairwise closest approaches
-        closest_tbl = self._read_stream_table("closest_encounters.arrows")
+        closest_tbl = self._encounter_closest_table()
         if closest_tbl is None:
             closest_tbl = pa.Table.from_pydict(
                 {
@@ -1302,7 +1383,7 @@ class SwiftestArrowStore:
         closest_arr = ak.Array(_table_to_record_layout(closest_tbl))
 
         # 2. Ragged active-only encounter trajectory snapshots
-        ef_tbl = self._read_stream_table("encounter_frames.arrows")
+        ef_tbl, epl_tbl, etp_tbl = self._encounter_trajectory_tables()
         if ef_tbl is None:
             empty_ef = pa.Table.from_pydict(
                 {
@@ -1326,9 +1407,6 @@ class SwiftestArrowStore:
             traj_arr = ak.Array(ak.contents.RecordArray(ef_contents, [*empty_ef.schema.names, "pl", "tp"], length=0))
         else:
             nef = ef_tbl.num_rows
-            epl_tbl = self._read_stream_table("encounter_pl_states.arrows")
-            etp_tbl = self._read_stream_table("encounter_tp_states.arrows")
-
             if epl_tbl is None:
                 epl_tbl = pa.Table.from_pydict({"id": pa.array([], type=pa.int32())})
             if etp_tbl is None:
@@ -1337,21 +1415,10 @@ class SwiftestArrowStore:
             epl_rec = _table_to_record_layout(epl_tbl, record_name="SwiftestBodyState", extra_params=cb_param)
             etp_rec = _table_to_record_layout(etp_tbl, record_name="SwiftestBodyState", extra_params=cb_param)
 
-            if nef == 0:
-                pl_offs = np.array([0], dtype=np.int64)
-                tp_offs = np.array([0], dtype=np.int64)
-            else:
-                pl_o = ef_tbl["pl_offset"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
-                npl = ef_tbl["npl"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
-                pl_offs = np.empty(nef + 1, dtype=np.int64)
-                pl_offs[:-1] = pl_o
-                pl_offs[-1] = pl_o[-1] + npl[-1]
-
-                tp_o = ef_tbl["tp_offset"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
-                ntp = ef_tbl["ntp"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
-                tp_offs = np.empty(nef + 1, dtype=np.int64)
-                tp_offs[:-1] = tp_o
-                tp_offs[-1] = tp_o[-1] + ntp[-1]
+            pl_o = ef_tbl["pl_offset"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+            npl = ef_tbl["npl"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+            tp_o = ef_tbl["tp_offset"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+            ntp = ef_tbl["ntp"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
 
             ef_contents = []
             ef_fields = []
@@ -1360,8 +1427,8 @@ class SwiftestArrowStore:
                     continue
                 ef_contents.append(_arrow_col_to_layout(ef_tbl[col_name]))
                 ef_fields.append(col_name)
-            ef_contents.append(ak.contents.ListOffsetArray(ak.index.Index64(pl_offs), epl_rec))
-            ef_contents.append(ak.contents.ListOffsetArray(ak.index.Index64(tp_offs), etp_rec))
+            ef_contents.append(ak.contents.ListArray(ak.index.Index64(pl_o), ak.index.Index64(pl_o + npl), epl_rec))
+            ef_contents.append(ak.contents.ListArray(ak.index.Index64(tp_o), ak.index.Index64(tp_o + ntp), etp_rec))
             ef_fields.extend(["pl", "tp"])
             traj_arr = ak.Array(ak.contents.RecordArray(ef_contents, ef_fields, length=nef))
 
@@ -1952,6 +2019,23 @@ class SwiftestArrowStore:
         rot = np.full((nb, nt, 3), np.nan, dtype=np.float64) if has_rot else None
         Ip = np.full((nb, nt, 3), np.nan, dtype=np.float64) if has_rot else None
         tau_a = np.full((nb, nt), np.nan, dtype=np.float64) if "tau_a" in frames["tp"].fields else None
+        # The attitude quaternions of the bodies that rotate as rigid bodies (#291)
+        has_attitude = "attitude" in frames["pl"].fields or "attitude" in frames["cb"].fields
+        attitude = np.full((nb, nt, 4), np.nan, dtype=np.float64) if has_attitude else None
+        # The deformation of the figures that respond (#291): the equilibrium response and then each relaxation mode, as
+        # xx, yy, zz, xy, xz, yz each, then the angular velocity the equilibrium was taken at and last the spin angular
+        # momentum of the mantle when the modes last relaxed, which initial conditions taken from a frame carry on
+        has_deformation = "deformation" in frames["pl"].fields or "deformation" in frames["cb"].fields
+        # The angular velocity of the fluid cores of the figures that respond (#291), in the inertial frame
+        has_core = "core_rot" in frames["pl"].fields or "core_rot" in frames["cb"].fields
+        core_rot = np.full((nb, nt, 3), np.nan, dtype=np.float64) if has_core else None
+        deformation = None
+        if has_deformation:
+            if "deformation" in frames["cb"].fields:
+                width = ak.to_numpy(frames["cb"]["deformation"]).shape[-1]
+            else:
+                width = len(ak.flatten(frames["pl"], axis=1)["deformation"][0])
+            deformation = np.full((nb, nt, width), np.nan, dtype=np.float64)
         # The thermal state of the Yarkovsky force (VOKROUHLICKY model), which the solver saves for restarts
         thermal = None
         for kind in ("pl", "tp"):
@@ -1973,6 +2057,12 @@ class SwiftestArrowStore:
             rot[cb_slot, :, :] = _vector3d_to_numpy(cb["rot"])
         if Ip is not None and "Ip" in cb.fields:
             Ip[cb_slot, :, :] = _vector3d_to_numpy(cb["Ip"])
+        if attitude is not None and "attitude" in cb.fields:
+            attitude[cb_slot, :, :] = ak.to_numpy(cb["attitude"]).astype(np.float64)
+        if deformation is not None and "deformation" in cb.fields:
+            deformation[cb_slot, :, :] = ak.to_numpy(cb["deformation"]).astype(np.float64)
+        if core_rot is not None and "core_rot" in cb.fields:
+            core_rot[cb_slot, :, :] = _vector3d_to_numpy(cb["core_rot"])
 
         # Extra per-body columns of registered integrators, read only where the file has them
         extra_pl = {
@@ -2008,6 +2098,12 @@ class SwiftestArrowStore:
                 rot[pl_slots, pl_t_idx, :] = _vector3d_to_numpy(pl_flat["rot"])
             if Ip is not None and "Ip" in pl_flat.fields:
                 Ip[pl_slots, pl_t_idx, :] = _vector3d_to_numpy(pl_flat["Ip"])
+            if attitude is not None and len(pl_flat) > 0 and "attitude" in pl_flat.fields:
+                attitude[pl_slots, pl_t_idx, :] = ak.to_numpy(pl_flat["attitude"]).astype(np.float64)
+            if deformation is not None and len(pl_flat) > 0 and "deformation" in pl_flat.fields:
+                deformation[pl_slots, pl_t_idx, :] = ak.to_numpy(pl_flat["deformation"]).astype(np.float64)
+            if core_rot is not None and len(pl_flat) > 0:
+                core_rot[pl_slots, pl_t_idx, :] = _vector3d_to_numpy(pl_flat["core_rot"])
             for col, arr in extra_pl.items():
                 arr[pl_slots, pl_t_idx] = np.asarray(pl_flat[col], dtype=np.float64)
             if thermal is not None and "thermal_state" in pl_flat.fields:
@@ -2066,8 +2162,14 @@ class SwiftestArrowStore:
             data_vars["Ip"] = (("name", "time", "space"), Ip)
         if tau_a is not None:
             data_vars["tau_a"] = (("name", "time"), tau_a)
+        if attitude is not None:
+            data_vars["attitude"] = (("name", "time", "quaternion"), attitude)
         if thermal is not None:
             data_vars["thermal_state"] = (("name", "time", "thermal"), thermal)
+        if deformation is not None:
+            data_vars["deformation"] = (("name", "time", "deformation_component"), deformation)
+        if core_rot is not None:
+            data_vars["core_rot"] = (("name", "time", "space"), core_rot)
         for col, arr in extra_pl.items():
             data_vars[col] = (("name", "time"), arr)
 
@@ -2135,6 +2237,8 @@ class SwiftestArrowStore:
 
         # Optional central body c_lm
         coords: dict[str, Any] = {"name": names_arr, "time": times, "space": space_coords}
+        if attitude is not None:
+            coords["quaternion"] = np.array(["q0", "q1", "q2", "q3"])
         clm = self.c_lm
         if clm is not None:
             data_vars["c_lm"] = (("sign", "l", "m"), clm)
@@ -2144,6 +2248,66 @@ class SwiftestArrowStore:
 
         ds = xr.Dataset(data_vars=data_vars, coords=coords)
         ds = _restore_body_gravity(ds, self.dataset_dir / BODY_GRAVITY_FILENAME, cb_slot)
+        ds = self._restore_figures(ds, cb_slot)
+        return ds
+
+    def _restore_figures(self, ds: xr.Dataset, central_slot: int) -> xr.Dataset:
+        """
+        Add the fields of the massive bodies with an attitude (``pl_c_lm.arrows``) and the parameters of the figures that
+        respond (``figures.arrows``), as the solver saved them (#291). A saved field replaces a dormant one of the same
+        body, and the frozen inertia is the one the solver worked out at the start, so initial conditions taken from a
+        frame continue the same figures.
+        """
+        slots = {int(body_id): i for i, body_id in enumerate(ds.id.values)}
+        tbl = self._read_stream_table("pl_c_lm.arrows")
+        if tbl is not None and tbl.num_rows > 0:
+            ids = tbl["id"].to_numpy(zero_copy_only=False)
+            sign_idx = tbl["sign_idx"].to_numpy(zero_copy_only=False)
+            l_arr = tbl["l"].to_numpy(zero_copy_only=False)
+            m_arr = tbl["m"].to_numpy(zero_copy_only=False)
+            vals = tbl["c_lm"].to_numpy(zero_copy_only=False)
+            size = int(max(l_arr.max(), m_arr.max())) + 1
+            coefficients = {}
+            for body_id in np.unique(ids):
+                if int(body_id) not in slots:
+                    continue
+                rows = ids == body_id
+                coeff = np.zeros((2, size, size))
+                coeff[sign_idx[rows] - 1, l_arr[rows], m_arr[rows]] = vals[rows]
+                coefficients[slots[int(body_id)]] = coeff
+            ds = _merge_c_lm(ds, coefficients, central_slot)
+        tbl = self._read_stream_table("figures.arrows")
+        if tbl is not None and tbl.num_rows > 0:
+            nb = ds.sizes["name"]
+            index = [slots.get(int(body_id), -1) for body_id in tbl["id"].to_numpy(zero_copy_only=False)]
+            keep = np.array([i >= 0 for i in index])
+            index = np.array(index)[keep]
+            values = np.full(nb, np.nan)
+            values[index] = tbl["k2_elastic"].to_numpy(zero_copy_only=False)[keep]
+            ds["k2_elastic"] = ("name", values)
+            for col in ("k2_mode", "relaxation_time", "friction_yield"):
+                if col not in tbl.column_names:
+                    continue
+                modes = np.asarray(ak.to_numpy(ak.from_arrow(tbl[col])), dtype=np.float64)[keep]
+                values = np.full((nb, modes.shape[1]), np.nan)
+                values[index] = modes
+                ds[col] = (("name", "relaxation_mode"), values)
+            k2_mode = ds["k2_mode"].values
+            ds["k2_fluid"] = (
+                "name",
+                np.where(np.isnan(k2_mode).all(axis=1), np.nan, ds["k2_elastic"].values + np.nansum(k2_mode, axis=1)),
+            )
+            ds = ds.assign_coords(relaxation_mode=np.arange(ds.sizes["relaxation_mode"]))
+            if "core_inertia" in tbl.column_names:
+                for col in ("core_inertia", "core_friction"):
+                    values = np.full(nb, np.nan)
+                    values[index] = tbl[col].to_numpy(zero_copy_only=False)[keep]
+                    ds[col] = ("name", values)
+            six = np.asarray(ak.to_numpy(ak.from_arrow(tbl["frozen_inertia"])), dtype=np.float64)[keep]
+            frozen = np.full((nb, 3, 3), np.nan)
+            frozen[index] = _tensor_from_six(six)
+            ds["frozen_inertia"] = (("name", "inertia_row", "inertia_col"), frozen)
+            ds = ds.assign_coords(inertia_row=["x", "y", "z"], inertia_col=["x", "y", "z"])
         return ds
 
     def _bookkeeping_data_vars(self, frame_ids: np.ndarray) -> dict[str, Any]:
@@ -2205,8 +2369,10 @@ class SwiftestArrowStore:
         The external perturbers' states recorded with each output frame of a run with external perturbers
         (``ext_pert_states.arrows``), as a dataset with dimensions ``(name, time[, space])``: ``Gmass``, ``radius``, and
         ``rh`` and ``vh``, the position and velocity relative to this run's central body at the frame's time,
-        interpolated across the perturber simulation's step as the forces are. Bodies are named ``Body<id>`` by their
-        id in the perturber simulation (``id``); :meth:`Simulation.to_xarray` names them as that simulation does.
+        interpolated across the perturber simulation's step as the forces are. Bodies are named ``Body<id>``.
+        Immediate bodies keep their local ids. A direct body inherited from a more distant level has id
+        ``-(local_id * nouter + depth)``, where nouter counts levels beyond the immediate child and depth
+        counts steps outward from that child. :meth:`Simulation.to_xarray` resolves these ids to body names.
         A perturber that the perturber simulation has discarded has NaN states from then on. The perturber
         simulation's own output, not this record, is what a restart reads.
         """
@@ -2520,18 +2686,53 @@ def _restore_body_gravity(ds: xr.Dataset, path: Path, central_slot: int) -> xr.D
         ds[key] = (("name", "time"), values)
 
     coefficients = {indices[i]: np.asarray(record["c_lm"]) for i, record in stored.items() if i in indices and "c_lm" in record}
-    if coefficients:
-        if "c_lm" in ds:
+    return _merge_c_lm(ds, coefficients, central_slot)
+
+
+def _merge_c_lm(ds: xr.Dataset, coefficients: dict[int, np.ndarray], central_slot: int) -> xr.Dataset:
+    """
+    Give the bodies in the slots of ``coefficients`` those fields ``(2, l_max+1, l_max+1)``, keeping the fields the
+    dataset has already: the central field alone ``(sign, l, m)``, or one per body ``(name, sign, l, m)``.
+    """
+    if not coefficients:
+        return ds
+    if "c_lm" in ds:
+        if "name" in ds["c_lm"].dims:
+            existing = ds["c_lm"].transpose("name", "sign", "l", "m").values
+            for index in range(existing.shape[0]):
+                if index not in coefficients and np.isfinite(existing[index]).any():
+                    coefficients[index] = existing[index]
+        elif central_slot not in coefficients:
             coefficients[central_slot] = ds["c_lm"].values
-            ds = ds.drop_vars(["c_lm", "sign", "l", "m"])
-        size = max(v.shape[1] for v in coefficients.values())
-        values = np.full((ds.sizes["name"], 2, size, size), np.nan)
-        for index, coeff in coefficients.items():
-            values[index] = 0.0
-            values[index, :, : coeff.shape[1], : coeff.shape[2]] = coeff
-        ds["c_lm"] = (("name", "sign", "l", "m"), values)
-        ds = ds.assign_coords(sign=[1, -1], l=np.arange(size), m=np.arange(size))
-    return ds
+        ds = ds.drop_vars(["c_lm", "sign", "l", "m"])
+    size = max(v.shape[1] for v in coefficients.values())
+    values = np.full((ds.sizes["name"], 2, size, size), np.nan)
+    for index, coeff in coefficients.items():
+        values[index] = 0.0
+        values[index, :, : coeff.shape[1], : coeff.shape[2]] = np.nan_to_num(coeff)
+    ds["c_lm"] = (("name", "sign", "l", "m"), values)
+    return ds.assign_coords(sign=[1, -1], l=np.arange(size), m=np.arange(size))
+
+
+def _tensor_from_six(six: np.ndarray) -> np.ndarray:
+    """Symmetric tensors ``(n, 3, 3)`` from their components ``(n, 6)`` as xx, yy, zz, xy, xz, yz."""
+    xx, yy, zz, xy, xz, yz = np.moveaxis(np.asarray(six, dtype=np.float64), -1, 0)
+    return np.stack([np.stack([xx, xy, xz], -1), np.stack([xy, yy, yz], -1), np.stack([xz, yz, zz], -1)], -2)
+
+
+def _c_lm_columns(coeff: Any, body_id: int | None = None) -> dict[str, pa.Array]:
+    """The rows of a ``c_lm`` stream for one set of coefficients ``(2, l_max+1, l_max+1)``, with the body's id if given."""
+    values = np.asarray(coeff, dtype=float)
+    sign, deg, order = np.meshgrid(*(np.arange(n) for n in values.shape), indexing="ij")
+    columns = {
+        "sign_idx": pa.array(sign.ravel() + 1, type=pa.int32()),
+        "l": pa.array(deg.ravel(), type=pa.int32()),
+        "m": pa.array(order.ravel(), type=pa.int32()),
+        "c_lm": pa.array(values.ravel(), type=pa.float64()),
+    }
+    if body_id is not None:
+        columns["id"] = pa.array(np.full(values.size, body_id), type=pa.int32())
+    return columns
 
 
 def write_arrow_init_cond(
@@ -2672,6 +2873,13 @@ def _write_arrow_init_cond_into(
     vh_all = _extract_vec3_body_var(frame, "vh", default=0.0)
     rot_all = _extract_vec3_body_var(frame, "rot", default=0.0)
     Ip_all = _extract_vec3_body_var(frame, "Ip", default=0.0)
+    lrigid = bool(param.get("RIGID_ROTATION", False))
+    att_all = np.full((frame.sizes["name"], 4), np.nan)
+    if lrigid and "attitude" in frame:
+        att = frame["attitude"]
+        if "time" in att.dims:
+            att = att.isel(time=0)
+        att_all = np.asarray(att.transpose("name", "quaternion").values, dtype=np.float64)
     has_pvh = lgr and ("gr_pseudo_vh" in frame)
     pvh_all = _extract_vec3_body_var(frame, "gr_pseudo_vh", default=0.0) if has_pvh else None
 
@@ -2713,6 +2921,8 @@ def _write_arrow_init_cond_into(
         "lyarkovsky_schach": lyark_schach,
         "lc_lm_exists": has_clm,
     }
+    if param.get("COMPOSITION"):
+        meta["composition"] = param["COMPOSITION"]
     with (out_path / "metadata.json").open("w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
 
@@ -2755,6 +2965,14 @@ def _write_arrow_init_cond_into(
                 ("cb_rotphase", pa.array([np_ftype(_central_rotphase(frame, cb_idx))], type=ftype)),
             ]
         )
+    if lrigid:
+        f_cols.append(("cb_attitude", _pa_fixed_list_array(att_all[cb_idx : cb_idx + 1, :], ftype)))
+        if "deformation" in frame:
+            f_cols.append(("cb_deformation", _pa_fixed_list_array(_body_deformation(frame)[cb_idx : cb_idx + 1], ftype)))
+        if "core_rot" in frame:
+            # The angular velocity of the central body's fluid core (NaN: it starts with the mantle)
+            cb_core = _extract_vec3_body_var(frame, "core_rot", default=np.nan)[cb_idx : cb_idx + 1]
+            f_cols.append(("cb_core_rot", _pa_fixed_list_array(cb_core, ftype)))
     frames_tbl = pa.table(dict(f_cols))
     _write_arrow_stream(out_path / "frames.arrows", frames_tbl)
 
@@ -2783,6 +3001,16 @@ def _write_arrow_init_cond_into(
     if lrot:
         pl_cols.append(("Ip", _pa_fixed_list_array(Ip_all[pl_idx_arr], ftype)))
         pl_cols.append(("rot", _pa_fixed_list_array(rot_all[pl_idx_arr], ftype)))
+    if lrigid:
+        pl_cols.append(("attitude", _pa_fixed_list_array(att_all[pl_idx_arr].reshape(-1, 4), ftype)))
+        if "deformation" in frame:
+            # The deformation of the figures that respond, from an output frame, which the solver continues
+            deform = _body_deformation(frame)
+            pl_cols.append(("deformation", _pa_fixed_list_array(deform[pl_idx_arr].reshape(-1, deform.shape[1]), ftype)))
+        if "core_rot" in frame:
+            # The angular velocity of the fluid cores, which a run from a frame continues (NaN: it starts with the mantle)
+            core_rot = _extract_vec3_body_var(frame, "core_rot", default=np.nan)
+            pl_cols.append(("core_rot", _pa_fixed_list_array(core_rot[pl_idx_arr], ftype)))
     # Extra per-body columns of registered integrators, after the standard ones as the Fortran writer puts them
     for col in extensions.pl_state_columns():
         if col in frame:
@@ -2881,33 +3109,118 @@ def _write_arrow_init_cond_into(
     b_cols.append(("luminosity", pa.array(_extract_1d_body_var(frame, "luminosity", 0.0).astype(np_ftype), type=ftype)))
     _write_arrow_stream(out_path / "bodies.arrows", pa.table(dict(b_cols)))
 
-    # 6. Write optional c_lm.arrows
+    # 6. Write optional c_lm.arrows, and pl_c_lm.arrows for the massive bodies whose fields act: those with an attitude
     if has_clm:
-        clm_vals = np.asarray(central_gravity["c_lm"], dtype=float)
-        nsign, l_max, m_max = clm_vals.shape
-        sign_list, l_list, m_list, v_list = [], [], [], []
-        for s_i in range(nsign):
-            for l_i in range(l_max):
-                for m_i in range(m_max):
-                    sign_list.append(s_i + 1)
-                    l_list.append(l_i)
-                    m_list.append(m_i)
-                    v_list.append(float(clm_vals[s_i, l_i, m_i]))
-        clm_tbl = pa.table(
-            {
-                "sign_idx": pa.array(sign_list, type=pa.int32()),
-                "l": pa.array(l_list, type=pa.int32()),
-                "m": pa.array(m_list, type=pa.int32()),
-                "c_lm": pa.array(v_list, type=pa.float64()),
-            }
-        )
-        _write_arrow_stream(out_path / "c_lm.arrows", clm_tbl)
+        _write_arrow_stream(out_path / "c_lm.arrows", pa.table(_c_lm_columns(central_gravity["c_lm"])))
+    if lrigid:
+        oriented = [
+            (int(ids[index]), dormant_fields[str(ids[index])]["c_lm"])
+            for index in pl_indices
+            if np.all(np.isfinite(att_all[index]))
+            and np.any(att_all[index] != 0.0)
+            and "c_lm" in dormant_fields.get(str(ids[index]), {})
+        ]
+        if oriented:
+            columns = [_c_lm_columns(coeff, body_id) for body_id, coeff in oriented]
+            _write_arrow_stream(
+                out_path / "pl_c_lm.arrows",
+                pa.table({key: pa.concat_arrays([c[key] for c in columns]) for key in columns[0]}),
+            )
+    _write_figures_init_arrow(out_path, frame, ids, [cb_idx, *pl_indices], att_all if lrigid else None)
 
     # 7. Write optional Ringmoons ring_states.arrows & empty seed_states.arrows
     if is_ringmoons and ring_ds is not None:
         _write_ring_init_arrow(out_path, ring_ds, ftype, np_ftype, lyark_schach, t0)
 
     return
+
+
+def _body_deformation(frame: xr.Dataset) -> np.ndarray:
+    """The deformation of each body's figure ``(name, 6 (nmode + 1) + 6)`` in a frame, NaN for none."""
+    deform = frame["deformation"]
+    if "time" in deform.dims:
+        deform = deform.isel(time=0)
+    return np.asarray(deform.transpose("name", "deformation_component").values, dtype=np.float64)
+
+
+def _write_figures_init_arrow(
+    out_path: Path, frame: xr.Dataset, ids: np.ndarray, indices: Any, att_all: np.ndarray | None
+) -> None:
+    """
+    Write ``figures.arrows``: the response (#291) of each body with an attitude and relaxation modes (``k2_mode``,
+    ``relaxation_time`` and ``friction_yield``), the central body (id 0) included, padded with NaN to the most modes of
+    any. The frozen inertia
+    tensor (xx, yy, zz, xy, xz, yz) is NaN where it is not given, so the solver works it out.
+    """
+    if "k2_mode" not in frame:
+        if "core_inertia" in frame and np.any(np.nan_to_num(_extract_1d_body_var(frame, "core_inertia", default=0.0)) > 0):
+            raise ValueError("A body has a core_inertia, but only a body whose figure responds can have a core")
+        return
+
+    def per_mode(var: str) -> np.ndarray:
+        values = frame[var]
+        if "time" in values.dims:
+            values = values.isel(time=0)
+        return np.asarray(values.transpose("name", "relaxation_mode").values, dtype=np.float64)
+
+    k2_mode = per_mode("k2_mode")
+    tau = per_mode("relaxation_time") if "relaxation_time" in frame else np.zeros_like(k2_mode)
+    yields = per_mode("friction_yield") if "friction_yield" in frame else np.zeros_like(k2_mode)
+    k2_elastic = _extract_1d_body_var(frame, "k2_elastic", default=0.0) if "k2_elastic" in frame else None
+    core = _extract_1d_body_var(frame, "core_inertia", default=0.0) if "core_inertia" in frame else None
+    friction = _extract_1d_body_var(frame, "core_friction", default=0.0) if "core_friction" in frame else None
+    frozen = None
+    if "frozen_inertia" in frame:
+        values = frame["frozen_inertia"]
+        if "time" in values.dims:
+            values = values.isel(time=0)
+        frozen = np.asarray(values.transpose("name", "inertia_row", "inertia_col").values, dtype=np.float64)
+    rows = []
+    for index in indices:
+        modes = np.isfinite(k2_mode[index])
+        has_core = core is not None and np.nan_to_num(core[index]) > 0
+        if has_core and not modes.any():
+            raise ValueError(f"Body {ids[index]} has a core_inertia, but only a body whose figure responds can have a core")
+        if not modes.any():
+            continue
+        if att_all is None or not np.all(np.isfinite(att_all[index])):
+            raise ValueError(f"Body {ids[index]} has a k2_fluid, but a figure responds only for a body with an attitude")
+        t = frozen[index] if frozen is not None else np.full((3, 3), np.nan)
+        rows.append(
+            (
+                int(ids[index]),
+                0.0 if k2_elastic is None or not np.isfinite(k2_elastic[index]) else float(k2_elastic[index]),
+                k2_mode[index][modes],
+                np.nan_to_num(tau[index][modes]),
+                [t[0, 0], t[1, 1], t[2, 2], t[0, 1], t[0, 2], t[1, 2]],
+                0.0 if core is None else float(np.nan_to_num(core[index])),
+                0.0 if friction is None else float(np.nan_to_num(friction[index])),
+                np.nan_to_num(yields[index][modes]),
+            )
+        )
+    if not rows:
+        return
+    body_id, ke_col, love, time, frozen_col, core_col, kc_col, yield_col = zip(*rows, strict=True)
+    nmode = max(len(m) for m in love)
+
+    def padded(values: tuple[np.ndarray, ...]) -> list[list[float]]:
+        return [list(v) + [np.nan] * (nmode - len(v)) for v in values]
+
+    _write_arrow_stream(
+        out_path / "figures.arrows",
+        pa.table(
+            {
+                "id": pa.array(body_id, type=pa.int32()),
+                "k2_elastic": pa.array(ke_col, type=pa.float64()),
+                "k2_mode": pa.array(padded(love), type=pa.list_(pa.float64(), nmode)),
+                "relaxation_time": pa.array(padded(time), type=pa.list_(pa.float64(), nmode)),
+                "frozen_inertia": pa.array(frozen_col, type=pa.list_(pa.float64(), 6)),
+                "core_inertia": pa.array(core_col, type=pa.float64()),
+                "core_friction": pa.array(kc_col, type=pa.float64()),
+                "friction_yield": pa.array(padded(yield_col), type=pa.list_(pa.float64(), nmode)),
+            }
+        ),
+    )
 
 
 def _write_ring_init_arrow(

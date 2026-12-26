@@ -151,6 +151,15 @@ contains
                response(0) = cb%k2 * cb%tlag
                response(1:npl) = pl%k2(1:npl) * pl%tlag(1:npl)
             end if
+            ! A body whose figure responds (#291) raises its tides through its figure instead
+            if (param%lfigure_response) then
+               if (self%figure_cb > 0) response(0) = 0.0_DP
+               do i = 1, npl
+                  j = self%figure_index(pl%id(i))
+                  if (j == 0) cycle
+                  if (self%figures(j)%lresponse) response(i) = 0.0_DP
+               end do
+            end if
 
             mass(0) = cb%mass
             mass(1:npl) = pl%mass(1:npl)
@@ -186,12 +195,11 @@ contains
                                            position(:, i), position(:, j), velocity(:, i), velocity(:, j), spin, &
                                            delta_spin_momentum, heat)
                end do
-               ! The central body's spin is kept as its value at the start plus the change since then (see
-               ! swiftest_obl_set_cb_rot). For a body only the change is converted back to degrees: rot * DEG2RAD * RAD2DEG
-               ! is not rot, and the round trip raises it by about 2e-17 of itself on average.
+               ! The central body's spin is kept as its value at the start plus the change since then, with its length
+               ! (see swiftest_obl_keep_cb_spin_length). For a body only the change is converted back to degrees:
+               ! rot * DEG2RAD * RAD2DEG is not rot, and the round trip raises it by about 2e-17 of itself on average.
                if (i == 0) then
-                  cb%dL(:) = cb%dL(:) + delta_spin_momentum(:)
-                  call swiftest_obl_set_cb_rot(cb)
+                  call swiftest_obl_add_cb_spin(cb, delta_spin_momentum)
                else
                   pl%rot(:, i) = pl%rot(:, i) + (spin(:) - spin0(:)) * RAD2DEG
                end if

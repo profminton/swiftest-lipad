@@ -205,6 +205,24 @@ parameters:
     default: 31557600.0
     section: units
     description: The time unit in seconds
+  - key: MU_NAME
+    argument: MU_name
+    type: str
+    default: null
+    section: units
+    description: The display name of the mass unit, a standard one (MSun, kg) or one of the user's own (MMars)
+  - key: DU_NAME
+    argument: DU_name
+    type: str
+    default: null
+    section: units
+    description: The display name of the distance unit
+  - key: TU_NAME
+    argument: TU_name
+    type: str
+    default: null
+    section: units
+    description: The display name of the time unit
 
   # checks
   - key: CHK_CLOSE
@@ -214,6 +232,13 @@ parameters:
     default: true
     section: checks
     description: Check for close encounters between bodies; massive bodies then need radii
+  - key: CHK_PLPL
+    argument: plpl_encounter_check
+    type: bool
+    default: true
+    section: checks
+    integrators: [symba]
+    description: Check for close encounters and collisions between massive bodies in SyMBA; disable for test-particle-only encounter runs (required false with COARRAY)
   - key: CHK_RMIN
     swifter: true
     argument: rmin
@@ -270,7 +295,7 @@ parameters:
     choices: [MERGE, BOUNCE, FRAGGLE]
     default: FRAGGLE
     section: collisions
-    integrators: [symba, ringmoons-symba, ias15]
+    integrators: [symba, ias15]
     description: How collisions between bodies are resolved
   - key: GMTINY
     swifter: true
@@ -279,7 +304,7 @@ parameters:
     default: 0.0
     units: DU**3 / TU**2
     section: collisions
-    integrators: [symba, ringmoons-symba]
+    integrators: [symba]
     description: Bodies with G*mass below this interact with larger bodies but not with each other
   - key: MIN_GMFRAG
     argument: minimum_fragment_gmass
@@ -287,35 +312,35 @@ parameters:
     default: -1.0
     units: DU**3 / TU**2
     section: collisions
-    integrators: [symba, ringmoons-symba, ias15]
+    integrators: [symba, ias15]
     description: The smallest G*mass of a collisional fragment; a negative value means GMTINY
   - key: NFRAG_REDUCTION
     argument: nfrag_reduction
     type: float
     default: 30.0
     section: collisions
-    integrators: [symba, ringmoons-symba, ias15]
+    integrators: [symba, ias15]
     description: The factor by which Fraggle reduces the number of fragments of a collision
   - key: COEFFICIENT_OF_RESTITUTION
     argument: coefficient_of_restitution
     type: float
     default: 1.0
     section: collisions
-    integrators: [symba, ringmoons-symba, ias15]
+    integrators: [symba, ias15]
     description: The ratio of separation to approach speed of a bounce, from 0 to 1
   - key: BOUNCE_MASS_RATIO
     argument: bounce_mass_ratio
     type: float
     default: 0.0
     section: collisions
-    integrators: [symba, ringmoons-symba, ias15]
+    integrators: [symba, ias15]
     description: Fraggle bounces disruptions whose smaller body has less than this fraction of the larger one's mass
   - key: NFRAG_MAX
     argument: nfrag_max
     type: int
     default: 100
     section: collisions
-    integrators: [symba, ringmoons-symba, ias15]
+    integrators: [symba, ias15]
     description: The most fragments a collision makes, when nfrag_reference_gmass is set
   - key: NFRAG_REF_GMASS
     argument: nfrag_reference_gmass
@@ -323,7 +348,7 @@ parameters:
     default: 0.0
     units: DU**3 / TU**2
     section: collisions
-    integrators: [symba, ringmoons-symba, ias15]
+    integrators: [symba, ias15]
     description: The G*mass of debris that makes nfrag_max fragments; 0 keeps the rule set by nfrag_reduction
   - key: ENCOUNTER_SAVE
     argument: encounter_save
@@ -346,6 +371,13 @@ parameters:
     default: true
     section: physics
     description: Track body rotation and spin precession
+  - key: RIGID_ROTATION
+    argument: null
+    type: bool
+    default: false
+    section: physics
+    internal: true
+    description: Some massive bodies carry an attitude and rotate as free rigid bodies (set when any body is given one)
   - key: ENERGY
     argument: compute_conservation_values
     type: bool
@@ -402,8 +434,8 @@ parameters:
     type: bool
     default: false
     section: physics
-    integrators: [ringmoons, ringmoons-symba]
-    description: Apply the Yarkovsky-Schach (eclipse) torque to the ring
+    integrators: [symba, ias15]
+    description: Apply the Yarkovsky-Schach (eclipse) torque to the Ringmoons ring
   - key: RADIATION
     argument: radiation
     type: bool
@@ -499,6 +531,21 @@ parameters:
     default: null
     section: algorithms
     description: The close encounter search between massive bodies and test particles; overrides ENCOUNTER_CHECK
+  - key: INTEGRATOR
+    argument: null
+    type: str
+    default: null
+    internal: true
+    section: algorithms
+    description: Integrator selected when the executable is given the YAML file alone
+  - key: COMPOSITION
+    argument: composition
+    type: choice
+    choices: [PEFRL, FOREST_RUTH]
+    default: null
+    section: algorithms
+    integrators: [tu4]
+    description: Fourth-order T+U composition (default PEFRL)
   - key: IAS15_EPSILON
     argument: ias15_epsilon
     type: float
@@ -511,7 +558,7 @@ parameters:
     type: bool
     default: false
     section: algorithms
-    integrators: [whm, rmvs, helio]
+    integrators: [whm, rmvs, helio, symba]
     description: Distribute the test particles over coarray images
 
   # random
@@ -569,13 +616,27 @@ parameters:
     description: How the perturbers' positions are interpolated within a step
 
   # ringmoons
+  - key: RINGMOONS
+    argument: ringmoons
+    type: bool
+    default: false
+    section: ringmoons
+    integrators: [symba, ias15]
+    description: Evolve a Ringmoons ring and seeds as an add-on to SyMBA, or to IAS15 with CHK_CLOSE (the ringmoons integrator names set it with SyMBA)
+  - key: RINGMOONS_CONVERSIONS
+    argument: ringmoons_conversions
+    type: bool
+    default: null
+    section: ringmoons
+    integrators: [symba, ias15]
+    description: Turn seeds that grow past MIN_GMFRAG into massive bodies and back; unset means whenever MIN_GMFRAG is positive
   - key: RING_FILE
     argument: null
     type: str
     default: null
     internal: true
     section: ringmoons
-    integrators: [ringmoons, ringmoons-symba]
+    integrators: [symba, ias15]
     description: The file holding the ring
 
   # swifter
@@ -637,9 +698,6 @@ arguments:
   - {argument: MU, sets: MU2KG, description: "The mass unit by name (MSun, MEarth, kg, g) or as an astropy unit"}
   - {argument: DU, sets: DU2M, description: "The distance unit by name (AU, REarth, km, m, cm) or as an astropy unit"}
   - {argument: TU, sets: TU2S, description: "The time unit by name (y, d, s) or as an astropy unit"}
-  - {argument: MU_name, description: The display name of the mass unit}
-  - {argument: DU_name, description: The display name of the distance unit}
-  - {argument: TU_name, description: The display name of the time unit}
   - {argument: tstep_out, sets: ISTEP_OUT, units: TU, description: "The time between outputs, rounded to a whole number of steps"}
   - {argument: mtiny, sets: GMTINY, units: MU, description: GMTINY given as a mass}
   - {argument: minimum_fragment_mass, sets: MIN_GMFRAG, units: MU, description: MIN_GMFRAG given as a mass}

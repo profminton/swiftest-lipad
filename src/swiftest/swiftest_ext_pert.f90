@@ -27,7 +27,16 @@ submodule(swiftest) s_swiftest_ext_pert
    !! tidal acceleration about the planet they encounter (rmvs_kick_getacch_tp).
    use shgrav
    use swiftest_arrow_store, only: swiftest_arrow_has_frame
+   !$ use omp_lib, only: omp_in_parallel
    implicit none
+
+   real(DP), dimension(:,:), allocatable, save :: acc_work
+      !! Work space of swiftest_ext_pert_acc, kept between calls, which gfortran would otherwise put on the heap at every
+      !! call; it is moved into the call and back, and a call within a parallel region makes its own
+   real(DP), dimension(:,:), allocatable, save :: spin_work
+      !! The same for the perturbers' positions in swiftest_ext_pert_spin_cb, which calls swiftest_ext_pert_torque_cb
+   logical,  dimension(:),   allocatable, save :: mask_work
+      !! The same for the mask of ext_pert_figure_acc
 
    character(*), parameter :: EXT_PERT_TITLE = "external perturbers"
       !! Name of the child simulation at the start of its status blocks on the terminal of the run that drives it
@@ -246,39 +255,51 @@ contains
    end subroutine swiftest_ext_pert_positions_cb
 
 
-   subroutine ext_pert_figure_acc(cb, phase, rpert, afig)
+   subroutine ext_pert_figure_acc(cb, phase, axis, rpert, afig)
       !! author: David A. Minton
       !!
       !! Acceleration of each perturber caused by the non-spherical part of the central body's gravity (its zonal terms, or
-      !! its spherical harmonic field at rotation phase phase), the same field the bodies of this system feel
+      !! its spherical harmonic field at rotation phase phase), the same field the bodies of this system feel, with the
+      !! pole and phase of swiftest_obl_cb_field_frame
       implicit none
       ! Arguments
       class(swiftest_cb),       intent(in)  :: cb
          !! Central body
       real(DP),                 intent(in)  :: phase
          !! Rotation phase of the central body (radians), for a spherical harmonic field
+      real(DP), dimension(NDIM), intent(in) :: axis
+         !! Pole of the field (any units)
       real(DP), dimension(:,:), intent(in)  :: rpert
          !! Positions of the perturbers relative to the central body
       real(DP), dimension(:,:), intent(out) :: afig
          !! Acceleration of each perturber caused by the central body's figure
       ! Internals
       integer(I4B) :: n
-      logical, dimension(size(rpert, 2)) :: lall
+      logical, dimension(:), allocatable :: lall
+      logical :: lsaved
 
       n = size(rpert, 2)
       if (n == 0) return
       if (allocated(cb%c_lm)) then
-         call shgrav_acc_points(cb%Gmass, cb%radius, phase, cb%rot, cb%c_lm, rpert, afig)
+         call shgrav_acc_points(cb%Gmass, cb%radius, phase, axis, cb%c_lm, rpert, afig)
       else
-         lall(:) = .true.
-         call swiftest_obl_acc(n, cb%Gmass, cb%j2rp2, cb%j4rp4, rpert, lall, afig, cb%rot * DEG2RAD)
+         lsaved = .true.
+         !$ lsaved = .not. omp_in_parallel()
+         if (lsaved .and. allocated(mask_work)) call move_alloc(mask_work, lall)
+         if (allocated(lall)) then
+            if (size(lall) < n) deallocate(lall)
+         end if
+         if (.not. allocated(lall)) allocate(lall(n))
+         lall(1:n) = .true.
+         call swiftest_obl_acc(n, cb%Gmass, cb%j2rp2, cb%j4rp4, rpert, lall(1:n), afig, axis * DEG2RAD)
+         if (lsaved) call move_alloc(lall, mask_work)
       end if
 
       return
    end subroutine ext_pert_figure_acc
 
 
-   module subroutine swiftest_ext_pert_acc(self, t, GMcb, npl, Gmpl, rpl, n, r, lmask, acc, lbary, cb)
+   module subroutine swiftest_ext_pert_acc(self, t, GMcb, npl, Gmpl, rpl, n, r, lmask, acc, lbary, cb, GU, dUdt)
       !! author: David A. Minton
       !!
       !! Adds the perturbers' tidal acceleration to n bodies, with the perturbers placed relative to the central body by
@@ -321,50 +342,117 @@ contains
          !! Subtract the mass-weighted mean of the massive bodies' tidal accelerations
       class(swiftest_cb),       intent(in),   optional :: cb
          !! Central body, given when its gravity is not spherical. Its field is turned to its rotation phase at t.
+      real(DP),                 intent(in),   optional :: GU
+         !! The gravitational constant, given with dUdt
+      real(DP),                 intent(out),  optional :: dUdt
+         !! The rate at which the field changes the energy, with the bodies held still (see swiftest_ext_pert_potential),
+         !! when the bodies accelerated are the massive bodies (n = npl, r = rpl)
       ! Internals
       integer(I4B) :: i, k
-      real(DP)     :: GMtot
-      real(DP), dimension(NDIM) :: abar, reflex
-      real(DP), dimension(NDIM, self%npert) :: rp, afig
-      real(DP), dimension(:,:), allocatable :: atide
+      real(DP)     :: GMtot, R2, cfac, rate, phase
+      real(DP), dimension(NDIM) :: abar, reflex, off, tb, axis
+      real(DP), dimension(:,:), allocatable :: work
+      integer(I4B) :: np, nwork
+      logical :: lsaved
 
       if ((n == 0) .or. (self%npert == 0)) return
-
-      call swiftest_ext_pert_positions_cb(self, t, GMcb, npl, Gmpl, rpl, rp)
-
-      reflex(:) = 0.0_DP
-      if (present(cb)) then
-         call ext_pert_figure_acc(cb, cb%rotphase_at(t) * DEG2RAD, rp, afig)
-         do k = 1, self%npert
-            reflex(:) = reflex(:) + (self%Gmass(k) / GMcb) * afig(:, k)
-         end do
+      ! One block of work space: the perturbers' positions, the figure's pull on them, their weighted tidal accelerations
+      ! and their velocities, then the tidal accelerations of the bodies
+      np = self%npert
+      nwork = 4 * np + max(n, npl)
+      lsaved = .true.
+      !$ lsaved = .not. omp_in_parallel()
+      if (lsaved .and. allocated(acc_work)) call move_alloc(acc_work, work)
+      if (allocated(work)) then
+         if (size(work, 2) < nwork) deallocate(work)
       end if
-
-      abar(:) = 0.0_DP
-      if (lbary .and. npl > 0) then
-         allocate(atide(NDIM, npl))
-         call ext_pert_tidal_all(self, rp, reflex, npl, rpl, atide)
-         GMtot = GMcb
-         do i = 1, npl
-            GMtot = GMtot + Gmpl(i)
-            abar(:) = abar(:) + Gmpl(i) * atide(:, i)
-         end do
-         abar(:) = abar(:) / GMtot
-         deallocate(atide)
-      end if
-
-      allocate(atide(NDIM, n))
-      call ext_pert_tidal_all(self, rp, reflex, n, r, atide, lmask)
-      do i = 1, n
-         if (.not. lmask(i)) cycle
-         acc(:, i) = acc(:, i) + atide(:, i) - abar(:)
-      end do
+      if (.not. allocated(work)) allocate(work(NDIM, nwork))
+      call tidal_acc(work(:, 1:np), work(:, np + 1:2 * np), work(:, 2 * np + 1:3 * np), work(:, 3 * np + 1:4 * np), &
+                     work(:, 4 * np + 1:nwork))
+      if (lsaved) call move_alloc(work, acc_work)
 
       return
+
+   contains
+
+      subroutine tidal_acc(rp, afig, fk, vp, atide)
+         !! author: David A. Minton
+         !!
+         !! The body of swiftest_ext_pert_acc, with its work space
+         real(DP), dimension(:,:), intent(inout) :: rp, afig, fk, vp, atide
+            !! Work space: the perturbers' positions relative to the central body, the central body figure's acceleration
+            !! of each perturber, each perturber's weighted tidal acceleration summed over the bodies, the perturbers'
+            !! velocities (each NDIM, npert), and the tidal accelerations of the bodies (NDIM, max(n, npl))
+
+
+         call swiftest_ext_pert_positions_cb(self, t, GMcb, npl, Gmpl, rpl, rp)
+
+         reflex(:) = 0.0_DP
+         if (present(cb)) then
+            call cb%field_frame(t, cb%rot, cb%rotphase_at(t), axis, phase)
+            call ext_pert_figure_acc(cb, phase * DEG2RAD, axis, rp, afig)
+            do k = 1, self%npert
+               reflex(:) = reflex(:) + (self%Gmass(k) / GMcb) * afig(:, k)
+            end do
+         end if
+
+         abar(:) = 0.0_DP
+         if (lbary .and. npl > 0) then
+            call ext_pert_tidal_all(self, rp, reflex, npl, rpl, atide)
+            GMtot = GMcb
+            do i = 1, npl
+               GMtot = GMtot + Gmpl(i)
+               abar(:) = abar(:) + Gmpl(i) * atide(:, i)
+            end do
+            abar(:) = abar(:) / GMtot
+         end if
+
+         if (present(dUdt)) then
+            call ext_pert_tidal_all(self, rp, reflex, n, r, atide, lmask, Gmpl, fk)
+         else
+            call ext_pert_tidal_all(self, rp, reflex, n, r, atide, lmask)
+         end if
+         do i = 1, n
+            if (.not. lmask(i)) cycle
+            acc(:, i) = acc(:, i) + atide(:, i) - abar(:)
+         end do
+
+         if (present(dUdt)) then
+            ! dU/dt = sum_k V_k . [sum_j m_j a_k(x_j) - m_k a_fig(R_k)] about the barycenter (swiftest_ext_pert_potential),
+            ! from the tidal terms just computed: the barycenter is at off relative to the central body, a_k(x) about it is
+            ! a_k about the central body less a_k(off), and the central body's own term about itself is zero
+            call swiftest_ext_pert_velocity(self, t, vp)
+            GMtot = GMcb
+            off(:) = 0.0_DP
+            do i = 1, npl
+               GMtot = GMtot + Gmpl(i)
+               off(:) = off(:) + Gmpl(i) * rpl(:, i)
+            end do
+            off(:) = off(:) / GMtot
+            rate = 0.0_DP
+            do k = 1, self%npert
+               R2 = dot_product(rp(:, k), rp(:, k))
+               cfac = -self%Gmass(k) / (R2 * sqrt(R2))
+               tb(:) = 0.0_DP
+               call ext_pert_tidal_point(cfac, R2, rp(1, k), rp(2, k), rp(3, k), off(1), off(2), off(3), tb(1), tb(2), tb(3))
+               rate = rate + dot_product(vp(:, k), fk(:, k) - GMtot * tb(:))
+               if (present(cb)) rate = rate - self%Gmass(k) * dot_product(vp(:, k), afig(:, k))
+            end do
+            dUdt = rate / GU
+         end if
+      end subroutine tidal_acc
+
    end subroutine swiftest_ext_pert_acc
 
 
-   pure subroutine ext_pert_tidal_all(self, rp, reflex, n, r, a, lmask)
+   pure elemental subroutine ext_pert_tidal_point(cfac, r2p, px, py, pz, rx, ry, rz, ax, ay, az)
+      !! The tidal acceleration of one perturber on one body (swiftest_ext_pert_tidal_one.inc)
+      implicit none
+      include "swiftest_ext_pert_tidal_one.inc"
+   end subroutine ext_pert_tidal_point
+
+
+   pure subroutine ext_pert_tidal_all(self, rp, reflex, n, r, a, lmask, w, fk)
       !! author: David A. Minton
       !!
       !! Tidal accelerations of the perturbers (swiftest_ext_pert_tidal) on a set of bodies, plus a common acceleration:
@@ -387,9 +475,14 @@ contains
          !! Accelerations (NDIM, n); not set at masked bodies
       logical,  dimension(:),   intent(in), optional :: lmask
          !! Bodies to accelerate (default: all)
+      real(DP), dimension(:),   intent(in),  optional :: w
+         !! Weights of the bodies, given with fk
+      real(DP), dimension(:,:), intent(out), optional :: fk
+         !! The weighted sum of each perturber's tidal acceleration over the bodies (NDIM, npert)
       ! Internals
       integer(I4B) :: i, k
       real(DP) :: GM, R2, cfac
+      real(DP), dimension(NDIM) :: tk
 
       do i = 1, n
          a(:, i) = reflex(1:NDIM)
@@ -398,13 +491,28 @@ contains
          GM = self%Gmass(k)
          R2 = dot_product(rp(:, k), rp(:, k))
          cfac = -GM / (R2 * sqrt(R2))
-         do i = 1, n
-            if (present(lmask)) then
-               if (.not. lmask(i)) cycle
-            end if
-            call ext_pert_tidal_one(cfac, R2, rp(1, k), rp(2, k), rp(3, k), r(1, i), r(2, i), r(3, i), &
-                                    a(1, i), a(2, i), a(3, i))
-         end do
+         if (present(fk)) then
+            ! Each term is rounded before it is added (swiftest_ext_pert_tidal_one.inc), so the accelerations are the same
+            fk(:, k) = 0.0_DP
+            do i = 1, n
+               if (present(lmask)) then
+                  if (.not. lmask(i)) cycle
+               end if
+               tk(:) = 0.0_DP
+               call ext_pert_tidal_one(cfac, R2, rp(1, k), rp(2, k), rp(3, k), r(1, i), r(2, i), r(3, i), &
+                                       tk(1), tk(2), tk(3))
+               a(:, i) = a(:, i) + tk(:)
+               fk(:, k) = fk(:, k) + w(i) * tk(:)
+            end do
+         else
+            do i = 1, n
+               if (present(lmask)) then
+                  if (.not. lmask(i)) cycle
+               end if
+               call ext_pert_tidal_one(cfac, R2, rp(1, k), rp(2, k), rp(3, k), r(1, i), r(2, i), r(3, i), &
+                                       a(1, i), a(2, i), a(3, i))
+            end do
+         end if
       end do
 
       return
@@ -429,7 +537,9 @@ contains
       !! (nbody_system%lext_pert_spin_in_orbits) the spin steps leave it out.
       !!
       !! The torque depends on the spin's axis, so the turn is the implicit midpoint rule, L1 = L0 + dt torque(S_mid) with
-      !! S_mid the spin of (L0 + L1) / 2, which the same turn with -dt undoes exactly (see swiftest_obl_kick_cb_spin).
+      !! S_mid the spin of (L0 + L1) / 2, which the same turn with -dt undoes exactly (see swiftest_obl_kick_cb_spin). The
+      !! figure of a central body with an attitude turns with it, so only an instantaneous part of its response, which follows
+      !! the spin, makes the torque depend on it (swiftest_figure_cb_kick_midpoint).
       implicit none
       ! Arguments
       class(swiftest_nbody_system), target, intent(inout) :: nbody_system
@@ -441,48 +551,82 @@ contains
       real(DP), dimension(:,:),     intent(in), optional :: rpert
          !! The perturbers' positions relative to the central body now, if the caller has them
       ! Internals
-      integer(I4B), parameter :: MAXITER = 20
-         !! Most passes of the iteration
-      real(DP), parameter :: TOL = 4 * epsilon(1.0_DP)
-         !! Change in the middle spin, relative to the spin, that ends the iteration
-      integer(I4B) :: iter
-      real(DP) :: lscale
-      real(DP), dimension(NDIM) :: torque, dL0, dLmid, dLnew
-      logical :: lactive
-      real(DP), dimension(:,:), allocatable :: rp
+      logical                               :: lsaved
+      real(DP), dimension(:,:), allocatable :: work
 
       if (.not. allocated(nbody_system%ext_pert)) return
-      associate(cb => nbody_system%cb)
-         ! The bodies stay put through the iteration, and so do the perturbers' positions relative to the central body
-         allocate(rp(NDIM, nbody_system%ext_pert%npert))
-         if (present(rpert)) then
-            rp(:, :) = rpert(:, 1:nbody_system%ext_pert%npert)
-         else
-            call swiftest_ext_pert_positions_cb(nbody_system%ext_pert, nbody_system%t, cb%Gmass, nbody_system%pl%nbody, &
-                                                nbody_system%pl%Gmass, nbody_system%pl%rh, rp)
-         end if
-         call swiftest_ext_pert_torque_cb(nbody_system, param, nbody_system%t, cb%rotphase + cb%phase_twist(), torque, &
-                                          lactive, rp)
-         if (.not. lactive) return
-         dL0(:) = cb%dL(:)
-         dLmid(:) = dL0(:)
-         lscale = sqrt(dot_product(cb%L0(:) + dL0(:), cb%L0(:) + dL0(:)))
-         do iter = 1, MAXITER
-            dLnew(:) = dL0(:) + 0.5_DP * dt * torque(:)
-            if (maxval(abs(dLnew(:) - dLmid(:))) <= TOL * lscale) exit
-            dLmid(:) = dLnew(:)
-            cb%dL(:) = dLmid(:)
-            call swiftest_obl_set_cb_rot(cb)
-            call swiftest_ext_pert_torque_cb(nbody_system, param, nbody_system%t, cb%rotphase + cb%phase_twist(), torque, &
-                                             lactive, rp)
-         end do
-         ! Back to the spin at the start, which the torque of the middle turns
-         cb%dL(:) = dL0(:)
-         call swiftest_obl_set_cb_rot(cb)
-         call swiftest_ext_pert_apply_torque_cb(nbody_system, param, torque, dt)
-      end associate
+      ! The bodies stay put through the iteration, and so do the perturbers' positions relative to the central body
+      lsaved = .true.
+      !$ lsaved = .not. omp_in_parallel()
+      if (lsaved .and. allocated(spin_work)) call move_alloc(spin_work, work)
+      if (allocated(work)) then
+         if (size(work, 2) < nbody_system%ext_pert%npert) deallocate(work)
+      end if
+      if (.not. allocated(work)) allocate(work(NDIM, nbody_system%ext_pert%npert))
+      call spin_turn(work(:, 1:nbody_system%ext_pert%npert))
+      if (lsaved) call move_alloc(work, spin_work)
 
       return
+
+   contains
+
+      subroutine spin_turn(rp)
+         !! author: David A. Minton
+         !!
+         !! The turn of swiftest_ext_pert_spin_cb, with the perturbers' positions in the work space rp
+         implicit none
+         ! Arguments
+         real(DP), dimension(:,:), intent(inout) :: rp !! Work space for the perturbers' positions relative to the central body
+         ! Internals
+         integer(I4B)              :: iter
+         real(DP)                  :: lscale
+         real(DP), dimension(NDIM) :: torque, torque_pl, dL0, dLmid, dLnew
+         real(DP), dimension(3,3)  :: dtensor
+         logical                   :: lactive, lrigid, lchange
+
+         associate(cb => nbody_system%cb)
+            if (present(rpert)) then
+               rp(:, :) = rpert(:, 1:nbody_system%ext_pert%npert)
+            else
+               call swiftest_ext_pert_positions_cb(nbody_system%ext_pert, nbody_system%t, cb%Gmass, nbody_system%pl%nbody, &
+                                                   nbody_system%pl%Gmass, nbody_system%pl%rh, rp)
+            end if
+            ! A central body with an attitude first rotates to now. The flag is tested first, as the small-system fast path
+            ! calls this at every step
+            lrigid = .false.
+            if (param%lrigid_rotation) lrigid = cb%is_rigid()
+            if (lrigid) call cb%drift_attitude(nbody_system%t)
+            call swiftest_ext_pert_torque_cb(nbody_system, param, nbody_system%t, cb%rotphase + cb%phase_twist(), torque, &
+                                             lactive, rp)
+            if (.not. lactive) return
+            if (lrigid) then
+               ! Its torque depends on its spin only through the instantaneous part of a figure that responds, which follows
+               ! the spin, so the torque is that at the spin in the middle of the turn (swiftest_figure_cb_kick_midpoint).
+               ! The massive bodies take no part in this kick
+               torque_pl(:) = 0.0_DP
+               call swiftest_figure_cb_kick_midpoint(nbody_system, param, dt, .false., rp, torque_pl, torque, dtensor, lchange)
+               call swiftest_ext_pert_apply_torque_cb(nbody_system, param, torque, dt)
+               return
+            end if
+            dL0(:) = cb%dL(:)
+            dLmid(:) = dL0(:)
+            lscale = sqrt(dot_product(cb%L0(:) + dL0(:), cb%L0(:) + dL0(:)))
+            do iter = 1, ROUNDOFF_MAXITER
+               dLnew(:) = dL0(:) + 0.5_DP * dt * torque(:)
+               if (maxval(abs(dLnew(:) - dLmid(:))) <= ROUNDOFF_TOL * lscale) exit
+               dLmid(:) = dLnew(:)
+               cb%dL(:) = dLmid(:)
+               call swiftest_obl_set_cb_rot(cb)
+               call swiftest_ext_pert_torque_cb(nbody_system, param, nbody_system%t, cb%rotphase + cb%phase_twist(), torque, &
+                                                lactive, rp)
+            end do
+            ! Back to the spin at the start, which the torque of the middle turns
+            cb%dL(:) = dL0(:)
+            call swiftest_obl_set_cb_rot(cb)
+            call swiftest_ext_pert_apply_torque_cb(nbody_system, param, torque, dt)
+         end associate
+      end subroutine spin_turn
+
    end subroutine swiftest_ext_pert_spin_cb
 
 
@@ -512,37 +656,53 @@ contains
          !! The perturbers' positions relative to the central body at t, if the caller has them
       ! Internals
       integer(I4B) :: k
+      logical :: lrigid
 
       torque(:) = 0.0_DP
       lactive = .false.
       if (.not. allocated(nbody_system%ext_pert)) return
       if (.not. (param%lnon_spherical_cb .and. param%lrotation)) return
+      ! The flag is tested first, as the small-system fast path calls this in every kick
+      lrigid = .false.
+      if (param%lrigid_rotation) lrigid = nbody_system%cb%is_rigid()
       associate(ext_pert => nbody_system%ext_pert, cb => nbody_system%cb, pl => nbody_system%pl, npl => nbody_system%pl%nbody)
          if (ext_pert%npert == 0) return
-         if (.not. (dot_product(cb%rot(:), cb%rot(:)) > 0.0_DP)) return
-         if (cb%Ip(3) * cb%mass * cb%radius**2 <= 0.0_DP) return
+         if (.not. swiftest_obl_cb_takes_torque(cb, lrigid)) return
          lactive = .true.
 
-         ! Automatic arrays, as this is called in every kick
+         ! The work space of swiftest_ext_pert_acc, as this is called in every kick: the positions of the perturbers
+         ! relative to the central body (rp) and their accelerations from its figure (afig)
          block
-            real(DP), dimension(NDIM, ext_pert%npert) :: rp
-               !! Positions of the perturbers relative to the central body
-            real(DP), dimension(NDIM, ext_pert%npert) :: afig
-               !! Accelerations of the perturbers from the central body's figure
-            real(DP) :: gk
-            if (present(rpert)) then
-               rp(:, :) = rpert(:, 1:ext_pert%npert)
-            else
-               call swiftest_ext_pert_positions_cb(ext_pert, t, cb%Gmass, npl, pl%Gmass, pl%rh, rp)
+            real(DP), dimension(:,:), allocatable :: work
+            real(DP) :: gk, phase
+            real(DP), dimension(NDIM) :: axis
+            logical :: lsaved
+            lsaved = .true.
+            !$ lsaved = .not. omp_in_parallel()
+            if (lsaved .and. allocated(acc_work)) call move_alloc(acc_work, work)
+            if (allocated(work)) then
+               if (size(work, 2) < 2 * ext_pert%npert) deallocate(work)
             end if
-            call ext_pert_figure_acc(cb, rotphase * DEG2RAD, rp, afig)
-            ! The cross products written out, as the operator is a call into another module
-            do k = 1, ext_pert%npert
-               gk = ext_pert%Gmass(k) / param%GU
-               torque(1) = torque(1) - gk * (rp(2, k) * afig(3, k) - rp(3, k) * afig(2, k))
-               torque(2) = torque(2) - gk * (rp(3, k) * afig(1, k) - rp(1, k) * afig(3, k))
-               torque(3) = torque(3) - gk * (rp(1, k) * afig(2, k) - rp(2, k) * afig(1, k))
-            end do
+            if (.not. allocated(work)) allocate(work(NDIM, 2 * ext_pert%npert))
+            associate(rp => work(:, 1:ext_pert%npert), afig => work(:, ext_pert%npert + 1:2 * ext_pert%npert))
+               if (present(rpert)) then
+                  rp(:, :) = rpert(:, 1:ext_pert%npert)
+               else
+                  call swiftest_ext_pert_positions_cb(ext_pert, t, cb%Gmass, npl, pl%Gmass, pl%rh, rp)
+               end if
+               axis(:) = cb%rot(:)
+               phase = rotphase
+               if (lrigid) call cb%field_frame(t, cb%rot, rotphase, axis, phase)
+               call ext_pert_figure_acc(cb, phase * DEG2RAD, axis, rp, afig)
+               ! The cross products written out, as the operator is a call into another module
+               do k = 1, ext_pert%npert
+                  gk = ext_pert%Gmass(k) / param%GU
+                  torque(1) = torque(1) - gk * (rp(2, k) * afig(3, k) - rp(3, k) * afig(2, k))
+                  torque(2) = torque(2) - gk * (rp(3, k) * afig(1, k) - rp(1, k) * afig(3, k))
+                  torque(3) = torque(3) - gk * (rp(1, k) * afig(2, k) - rp(2, k) * afig(1, k))
+               end do
+            end associate
+            if (lsaved) call move_alloc(work, acc_work)
          end block
       end associate
 
@@ -556,12 +716,10 @@ contains
       !! Turns the central body's spin under a torque of the perturbers (see swiftest_ext_pert_torque_cb) acting for a time
       !! dt, which may be negative: L1 = L0 + dt torque. The torque is the one in the middle of the turn (the implicit
       !! midpoint rule, see swiftest_ext_pert_spin_cb), which keeps the length of the spin exactly when it is across it.
-      !! The change of spin angular momentum is booked in the "external_perturbers" ledger entry.
-      !! So is the change of energy: that of the central body's rotation, and that of the potential of the massive bodies in
-      !! its non-spherical field, whose axis has turned. The rotational energy is booked from the change of the spin,
-      !! \( \Delta E = (L_0 + \Delta L / 2) \cdot \Delta L / I \), not as the difference of the energies before and after:
-      !! that difference of two nearly equal numbers keeps the rounding of the spin, which under a torque too small to move
-      !! it booked the same last bit of the rotational energy at every step, and the ledger drifted.
+      !! The change of spin angular momentum is booked in the "external_perturbers" ledger entry. No energy is: the turn
+      !! changes the central body's rotational energy, the potential energy of the massive bodies in its field and that of
+      !! the perturbers in it (swiftest_ext_pert_potential) by amounts that add up to zero, and the turn is made at a fixed
+      !! time, so it changes no explicit time dependence either (issue #288).
       implicit none
       ! Arguments
       class(swiftest_nbody_system), target, intent(inout) :: nbody_system
@@ -573,37 +731,170 @@ contains
       real(DP),                     intent(in)    :: dt
          !! Time over which the torque acts
       ! Internals
-      real(DP)     :: Icb, pot0
-      real(DP), dimension(NDIM) :: Lold, dLturn
+      real(DP), dimension(NDIM) :: dLturn
       logical :: lbook
 
       associate(cb => nbody_system%cb)
-         Icb = cb%Ip(3) * cb%mass * cb%radius**2
-
          lbook = param%lenergy .and. allocated(nbody_system%ledger)
          if (lbook) then
             if (nbody_system%ledger_id_ext_pert == 0) &
                nbody_system%ledger_id_ext_pert = nbody_system%get_ledger_id("external_perturbers")
-            call swiftest_obl_pot_system(nbody_system)
-            pot0 = nbody_system%oblpot
          end if
-         Lold(:) = cb%L0(:) + cb%dL(:)
          dLturn(:) = dt * torque(:)
-         ! The spin is kept as its value at the start plus the change since then (see swiftest_obl_kick_cb_spin)
-         cb%dL(:) = cb%dL(:) + dLturn(:)
-         call swiftest_obl_set_cb_rot(cb)
+         ! The spin is kept as its value at the start plus the change since then, with its length (see
+         ! swiftest_obl_keep_cb_spin_length)
+         call swiftest_obl_add_cb_spin(cb, dLturn)
 
-         if (lbook) then
-            call swiftest_obl_pot_system(nbody_system)
-            call nbody_system%book_ledger(nbody_system%ledger_id_ext_pert, &
-                                          dE=(nbody_system%oblpot - pot0) &
-                                             + dot_product(Lold(:) + 0.5_DP * dLturn(:), dLturn(:)) / Icb, &
-                                          dL=dLturn(:))
-         end if
+         if (lbook) call nbody_system%book_ledger(nbody_system%ledger_id_ext_pert, dL=dLturn(:))
       end associate
 
       return
    end subroutine swiftest_ext_pert_apply_torque_cb
+
+
+   module subroutine swiftest_ext_pert_potential(nbody_system, param, t, U, dUdt)
+      !! author: David A. Minton
+      !!
+      !! The potential energy of this system in the field of the external perturbers at time t, and its explicit rate of
+      !! change with the bodies held still (issue #288). The forces of swiftest_ext_pert_acc are the gradient of
+      !!
+      !! \[ U = \sum_k \Big[ \sum_j m_j \phi_k(x_j) + m_k \Phi_{\mathrm{fig}}(R_k - x_{cb}) \Big], \qquad
+      !!    \phi_k(x) = -G M_k \left( \frac{1}{|R_k - x|} - \frac{1}{R_k} - \frac{x \cdot R_k}{R_k^3} \right), \]
+      !!
+      !! where the sum over j takes in the central body as well as the massive bodies, \( x_j \) are positions relative to
+      !! the system's barycenter, where the child places the host, \( R_k \) is the position of perturber k relative to it,
+      !! and \( \Phi_{\mathrm{fig}} \) is the potential of the central body's non-spherical part (per unit mass). The terms of
+      !! \( \phi_k \) taken away from the pull of a point mass are constant or linear in x, so they add nothing to the
+      !! forces relative to the barycenter, and they make each \( \phi_k \) of second order in \( x / R_k \), with no
+      !! cancellation: with \( q = x \cdot (x - 2 R_k) / R_k^2 \) and \( s = \sqrt{1 + q} \),
+      !! \( \phi_k = -(G M_k / R_k) [ g - x^2 / (2 R_k^2) ] \), where \( g = (1+q)^{-1/2} - 1 + q/2 = q^2 (s + 2) /
+      !! (2 s (1 + s)^2) \).
+      !!
+      !! The energy of the system with U in it changes only by the perturbers' motion, at the rate
+      !!
+      !! \[ \frac{\partial U}{\partial t} = \sum_k V_k \cdot \Big[ \sum_j m_j a_k(x_j) - m_k a_{\mathrm{fig}}(R_k - x_{cb})
+      !!    \Big], \]
+      !!
+      !! with \( V_k \) the perturber's velocity from the spline of swiftest_ext_pert_position, \( a_k \) its tidal
+      !! acceleration (swiftest_ext_pert_tidal, which is the same about any origin) and \( a_{\mathrm{fig}} \) the pull of
+      !! the figure (ext_pert_figure_acc). The term of \( \phi_k \) linear in x drops out of the rate because
+      !! \( \sum_j m_j x_j = 0 \). A kick books dt times this rate (swiftest_util_book_ledger_kick_system): the change of
+      !! the momentum conjugate to time in the extended phase space, which the symplectic map conserves with the energy.
+      !! The turn of a spherical harmonic field with the central body's rotation phase is not part of the rate, as it is not
+      !! for the bodies' own potential energy in that field.
+      implicit none
+      ! Arguments
+      class(swiftest_nbody_system), target, intent(in)  :: nbody_system
+         !! Swiftest nbody system object
+      class(swiftest_parameters),           intent(in)  :: param
+         !! Current run configuration parameters
+      real(DP),                             intent(in)  :: t
+         !! Time
+      real(DP),                   optional, intent(out) :: U
+         !! The potential energy in the perturbers' field
+      real(DP),                   optional, intent(out) :: dUdt
+         !! Its rate of change with the bodies held still
+      ! Internals
+      integer(I4B) :: i, k, npl, np
+      real(DP) :: GMtot, GMk, mk, Usum, rate, phase
+      real(DP), dimension(NDIM) :: offset, x, F, spin_hat, axis
+      real(DP), dimension(:,:), allocatable :: R, V, rp, afig
+      logical :: lfig
+
+      if (present(U)) U = 0.0_DP
+      if (present(dUdt)) dUdt = 0.0_DP
+      if (.not. allocated(nbody_system%ext_pert)) return
+      associate(ext => nbody_system%ext_pert, cb => nbody_system%cb, pl => nbody_system%pl)
+         np = ext%npert
+         if (np == 0) return
+         npl = 0
+         if (allocated(pl%rh)) npl = pl%nbody
+         allocate(R(NDIM, np), V(NDIM, np), rp(NDIM, np))
+         call swiftest_ext_pert_position(ext, t, R)
+         V(:,:) = 0.0_DP
+         if (present(dUdt)) call swiftest_ext_pert_velocity(ext, t, V)
+
+         ! The barycenter relative to the central body, over the same bodies as swiftest_ext_pert_positions_cb
+         GMtot = cb%Gmass
+         offset(:) = 0.0_DP
+         do i = 1, npl
+            GMtot = GMtot + pl%Gmass(i)
+            offset(:) = offset(:) + pl%Gmass(i) * pl%rh(:, i)
+         end do
+         offset(:) = offset(:) / GMtot
+
+         Usum = 0.0_DP
+         rate = 0.0_DP
+         do k = 1, np
+            GMk = ext%Gmass(k)
+            rp(:, k) = R(:, k) + offset(:)
+            ! The central body, then the massive bodies, each at its position relative to the barycenter
+            x(:) = -offset(:)
+            Usum = Usum + cb%mass * tidal_potential(GMk, R(:, k), x)
+            F(:) = cb%mass * swiftest_ext_pert_tidal(GMk, R(:, k), x)
+            do i = 1, npl
+               if (pl%status(i) == INACTIVE) cycle
+               x(:) = pl%rh(:, i) - offset(:)
+               Usum = Usum + pl%mass(i) * tidal_potential(GMk, R(:, k), x)
+               F(:) = F(:) + pl%mass(i) * swiftest_ext_pert_tidal(GMk, R(:, k), x)
+            end do
+            rate = rate + dot_product(V(:, k), F(:))
+         end do
+
+         ! The perturbers in the field of the central body's figure
+         lfig = param%lnon_spherical_cb
+         if (lfig) then
+            allocate(afig(NDIM, np))
+            call cb%field_frame(t, cb%rot, cb%rotphase_at(t), axis, phase)
+            phase = phase * DEG2RAD
+            if (allocated(cb%c_lm)) then
+               do k = 1, np
+                  mk = ext%Gmass(k) / param%GU
+                  Usum = Usum + shgrav_pot_one(cb%Gmass, mk, cb%radius, phase, rp(:, k), cb%c_lm, axis)
+               end do
+            else
+               spin_hat(:) = [0.0_DP, 0.0_DP, 1.0_DP]
+               if (dot_product(axis(:), axis(:)) > 0.0_DP) spin_hat(:) = axis(:) / sqrt(dot_product(axis(:), axis(:)))
+               do k = 1, np
+                  mk = ext%Gmass(k) / param%GU
+                  Usum = Usum + swiftest_obl_pot_one(cb%Gmass, mk, cb%j2rp2, cb%j4rp4, dot_product(rp(:, k), spin_hat), &
+                                                     1.0_DP / sqrt(dot_product(rp(:, k), rp(:, k))))
+               end do
+            end if
+            if (present(dUdt)) then
+               call ext_pert_figure_acc(cb, phase, axis, rp, afig)
+               do k = 1, np
+                  rate = rate - (ext%Gmass(k) / param%GU) * dot_product(V(:, k), afig(:, k))
+               end do
+            end if
+         end if
+
+         if (present(U)) U = Usum
+         if (present(dUdt)) dUdt = rate
+      end associate
+
+      return
+
+   contains
+
+      pure function tidal_potential(GM, Rk, xb) result(phi)
+         !! The tidal potential per unit mass of a perturber at Rk on a body at xb, both relative to the barycenter, without
+         !! cancellation (see above)
+         implicit none
+         real(DP),                  intent(in) :: GM
+         real(DP), dimension(NDIM), intent(in) :: Rk, xb
+         real(DP) :: phi
+         real(DP) :: R2, x2, q, s, g
+
+         R2 = dot_product(Rk, Rk)
+         x2 = dot_product(xb, xb)
+         q = (x2 - 2 * dot_product(xb, Rk)) / R2
+         s = sqrt(1.0_DP + q)
+         g = q * q * (s + 2.0_DP) / (2 * s * (1.0_DP + s)**2)
+         phi = -GM / sqrt(R2) * (g - 0.5_DP * x2 / R2)
+      end function tidal_potential
+
+   end subroutine swiftest_ext_pert_potential
 
 
    module subroutine swiftest_ext_pert_accel_pl(nbody_system, param, t, lbary)
@@ -621,22 +912,37 @@ contains
          !! Time of the kick
       logical,                      intent(in)    :: lbary
          !! The integrator kicks barycentric velocities
+      ! Internals
+      real(DP) :: rate
 
       if (.not. allocated(nbody_system%ext_pert)) return
       associate(pl => nbody_system%pl, cb => nbody_system%cb, npl => nbody_system%pl%nbody)
          if (npl == 0) return
          if (param%lenergy) call nbody_system%begin_ledger_accel(pl)
          if (param%lnon_spherical_cb) then
-            call swiftest_ext_pert_acc(nbody_system%ext_pert, t, cb%Gmass, npl, pl%Gmass, pl%rh, npl, pl%rh, pl%lmask, &
-                                       pl%ah, lbary, cb=cb)
+            if (param%lenergy) then
+               call swiftest_ext_pert_acc(nbody_system%ext_pert, t, cb%Gmass, npl, pl%Gmass, pl%rh, npl, pl%rh, &
+                                          pl%lmask, pl%ah, lbary, cb=cb, GU=param%GU, dUdt=rate)
+            else
+               call swiftest_ext_pert_acc(nbody_system%ext_pert, t, cb%Gmass, npl, pl%Gmass, pl%rh, npl, pl%rh, &
+                                          pl%lmask, pl%ah, lbary, cb=cb)
+            end if
          else
-            call swiftest_ext_pert_acc(nbody_system%ext_pert, t, cb%Gmass, npl, pl%Gmass, pl%rh, npl, pl%rh, pl%lmask, &
-                                       pl%ah, lbary)
+            if (param%lenergy) then
+               call swiftest_ext_pert_acc(nbody_system%ext_pert, t, cb%Gmass, npl, pl%Gmass, pl%rh, npl, pl%rh, &
+                                          pl%lmask, pl%ah, lbary, GU=param%GU, dUdt=rate)
+            else
+               call swiftest_ext_pert_acc(nbody_system%ext_pert, t, cb%Gmass, npl, pl%Gmass, pl%rh, npl, pl%rh, &
+                                          pl%lmask, pl%ah, lbary)
+            end if
          end if
          if (param%lenergy) then
             if (nbody_system%ledger_id_ext_pert == 0) &
                nbody_system%ledger_id_ext_pert = nbody_system%get_ledger_id("external_perturbers")
             call nbody_system%end_ledger_accel(pl, nbody_system%ledger_id_ext_pert)
+            ! The perturbers' field is booked by the explicit change of its potential, not by its work (see
+            ! swiftest_ext_pert_potential), at the rate computed with the accelerations
+            call nbody_system%set_ledger_rate(nbody_system%ledger_id_ext_pert, rate)
          end if
       end associate
 
@@ -815,7 +1121,7 @@ contains
       logical,                       intent(in)    :: lbeg
          !! Capture the start of the step rather than its end
       ! Internals
-      integer(I4B) :: ihost, i, k, npl
+      integer(I4B) :: ihost, i, k, npl, ninherited
       real(DP), dimension(NDIM) :: rhost, vhost
 
       associate(sys => child%nbody_system, pl => child%nbody_system%pl, cb => child%nbody_system%cb)
@@ -826,6 +1132,8 @@ contains
                                          ") is not a massive body of the external perturber simulation"
             call base_util_exit(FAILURE, param%display_unit)
          end if
+         ninherited = 0
+         if (allocated(sys%ext_pert)) ninherited = sys%ext_pert%npert
          rhost(:) = pl%rh(:, ihost)
          vhost(:) = ext_pert_vh(child, ihost)
 
@@ -834,8 +1142,8 @@ contains
             do i = 1, npl
                if ((i /= ihost) .and. ldirect(pl%id(i))) k = k + 1
             end do
-            ext_pert%npert = k
-            npl = k
+            ext_pert%npert = k + ninherited
+            npl = ext_pert%npert
             if (allocated(ext_pert%id)) deallocate(ext_pert%id, ext_pert%Gmass, ext_pert%rbeg, ext_pert%vbeg, &
                                                    ext_pert%rend, ext_pert%vend)
             if (allocated(ext_pert%radius)) deallocate(ext_pert%radius, ext_pert%luminosity)
@@ -857,14 +1165,16 @@ contains
                k = k + 1
                ext_pert%id(k) = pl%id(i)
                ext_pert%Gmass(k) = pl%Gmass(i)
-               ext_pert%radius(k) = pl%radius(i)
+               ! Point-mass runs without close-encounter checks do not allocate radii.
+               ext_pert%radius(k) = 0.0_DP
+               if (allocated(pl%radius)) ext_pert%radius(k) = pl%radius(i)
                ext_pert%luminosity(k) = 0.0_DP
                if (allocated(pl%luminosity)) ext_pert%luminosity(k) = pl%luminosity(i)
                ext_pert%rbeg(:, k) = pl%rh(:, i) - rhost(:)
                ext_pert%vbeg(:, k) = ext_pert_vh(child, i) - vhost(:)
             end do
          else
-            do k = 1, ext_pert%npert
+            do k = 1, ext_pert%npert - ninherited
                i = ext_pert_find(sys, ext_pert%id(k))
                if (i == 0) then
                   ext_pert%rend(:, k) = -rhost(:)
@@ -880,11 +1190,62 @@ contains
                end if
             end do
          end if
+         if (ninherited > 0) call inherit_direct(sys%ext_pert, ext_pert%npert - ninherited, sys%t)
       end associate
 
       return
 
    contains
+
+      subroutine inherit_direct(outer, first, t)
+         !! The outer list already excludes indirect bodies. Translate its origin
+         !! from the child's barycenter to this host before fitting the finer spline.
+         type(swiftest_ext_pert), intent(in) :: outer
+         integer(I4B), intent(in) :: first
+         real(DP), intent(in) :: t
+         real(DP) :: r(NDIM, outer%npert), v(NDIM, outer%npert), voff(NDIM), gm
+         integer(I4B) :: j, idx
+         integer(I8B) :: id, depth, stride
+
+         associate(pl => child%nbody_system%pl, cb => child%nbody_system%cb)
+            call swiftest_ext_pert_positions_cb(outer, t, cb%Gmass, pl%nbody, pl%Gmass, pl%rh, r)
+            call swiftest_ext_pert_velocity(outer, t, v)
+            gm = cb%Gmass
+            voff = 0.0_DP
+            do j = 1, pl%nbody
+               gm = gm + pl%Gmass(j)
+               voff = voff + pl%Gmass(j) * ext_pert_vh(child, j)
+            end do
+            voff = voff / gm - vhost
+         end associate
+         do j = 1, outer%npert
+            idx = first + j
+            if (lbeg) then
+               ! Local ids are nonnegative. Encode an inherited body's source
+               ! id and distance beyond the child as -(id * nouter + depth).
+               stride = child%nouter
+               id = outer%id(j)
+               depth = 1
+               if (id < 0) then
+                  depth = 2 + modulo(-id - 1, stride - 1)
+                  id = (-id - 1) / (stride - 1)
+               end if
+               if (id * stride + depth > huge(0_I4B)) then
+                  write(param%display_unit, *) "External perturbers: inherited id exceeds output range"
+                  call base_util_exit(FAILURE, param%display_unit)
+               end if
+               ext_pert%id(idx) = -int(id * stride + depth, I4B)
+               ext_pert%Gmass(idx) = outer%Gmass(j)
+               ext_pert%radius(idx) = outer%radius(j)
+               ext_pert%luminosity(idx) = outer%luminosity(j)
+               ext_pert%rbeg(:, idx) = r(:, j) - rhost
+               ext_pert%vbeg(:, idx) = v(:, j) + voff
+            else
+               ext_pert%rend(:, idx) = r(:, j) - rhost
+               ext_pert%vend(:, idx) = v(:, j) + voff
+            end if
+         end do
+      end subroutine inherit_direct
 
       pure logical function ldirect(id)
          !! Whether the body with this id in the child acts on this system directly
@@ -896,7 +1257,7 @@ contains
    end subroutine ext_pert_capture
 
 
-   subroutine ext_pert_child_snapshot(child)
+   recursive subroutine ext_pert_child_snapshot(child)
       !! author: David A. Minton
       !!
       !! Takes an output frame of the child's current state, once for each of its steps. On Coarray images but the
@@ -916,13 +1277,14 @@ contains
             call child%system_history%take_snapshot(param, sys)
          end if
          child%iloop_frame = param%iloop
+         if (allocated(child%outer)) call swiftest_ext_pert_frame(child%outer, sys, param)
       end associate
 
       return
    end subroutine ext_pert_child_snapshot
 
 
-   subroutine ext_pert_child_frame(child, unit)
+   recursive subroutine ext_pert_child_frame(child, unit)
       !! author: David A. Minton
       !!
       !! Takes an output frame of the child's current state from the main simulation's directory
@@ -942,31 +1304,52 @@ contains
    end subroutine ext_pert_child_frame
 
 
-   pure function ext_pert_frame_in_step(param) result(lframe)
+   subroutine ext_pert_child_regrid(child, t, dt)
       !! author: David A. Minton
       !!
-      !! Whether the main simulation takes an output frame strictly inside the child step that starts now, before its
-      !! step param%iloop. It takes its next frame after step param%iloop + istep - iout - 1, or after its last step,
-      !! and the child's step ends with step param%iloop + nsub - 1, so the frame falls inside it if it comes no later
-      !! than step param%iloop + nsub - 2. A frame at the end of the child's step is taken with the child there
-      !! (swiftest_ext_pert_frame).
+      !! Starts the child's grid of steps afresh at time t with step dt, for a restart of the main simulation that changed
+      !! its step: the child takes one shorter step from the start of its old step, where it was set up, to t, and takes
+      !! a frame there, from which a later restart with the new step finds it. Called from inside the child's directory.
       implicit none
       ! Arguments
-      class(swiftest_parameters), intent(in) :: param
-         !! Run configuration parameters of the main simulation
-      ! Result
-      logical                                :: lframe
-         !! .true. if a frame of the main simulation falls inside the step
+      type(swiftest_ext_pert_child), intent(inout) :: child
+         !! External perturber simulation
+      real(DP),                      intent(in)    :: t
+         !! Time at which the new grid starts
+      real(DP),                      intent(in)    :: dt
+         !! The child's new step
+      ! Internals
+      real(DP) :: h
 
-      lframe = .false.
-      if (param%istep_out <= 0) return
-      lframe = (param%istep - param%iout < param%ext_pert_nsub) .or. (param%nloops - param%iloop < param%ext_pert_nsub - 1)
+      associate(sys => child%nbody_system, param => child%param)
+         h = t - sys%t
+         if (abs(h) > 1e-10_DP * abs(dt)) then
+            ! A grid of one step of length h from the child's time, as swiftest_step_system sets the time
+            param%tgrid = sys%t
+            param%iloop = 1
+            call child%timer%start()
+            call sys%step(param, sys%t, h)
+            call sys%discard(param)
+            call child%timer%stop()
+            child%lstepped = .true.
+         end if
+         sys%t = t
+         param%tgrid = t
+         param%dt = dt
+         param%tstart = t
+         param%istart = 1
+         param%iloop = 0
+         param%nloops = swiftest_util_nsteps(t, param%tstop, dt)
+         param%iout = 0
+         child%iloop_frame = -1
+         call ext_pert_child_snapshot(child)
+      end associate
 
       return
-   end function ext_pert_frame_in_step
+   end subroutine ext_pert_child_regrid
 
 
-   subroutine ext_pert_step_child(child)
+   recursive subroutine ext_pert_step_child(child, ext_pert, parent)
       !! author: David A. Minton
       !!
       !! Takes one step of the child, as the driver steps a simulation, and stores an output frame at the child's own
@@ -978,9 +1361,19 @@ contains
       type(swiftest_ext_pert_child), intent(inout) :: child
          !! External perturber simulation
 
+      type(swiftest_ext_pert), intent(inout) :: ext_pert
+      class(swiftest_parameters), intent(in) :: parent
+
       associate(sys => child%nbody_system, param => child%param, dt => child%param%dt)
          ! As in the driver, param%iloop is the number of the step being taken
          param%iloop = param%iloop + 1
+         if (allocated(child%outer)) then
+            if (sys%ext_pert%isub >= param%ext_pert_nsub) call swiftest_ext_pert_advance(child%outer, sys, param)
+            sys%ext_pert%isub = sys%ext_pert%isub + 1
+         end if
+         ! Capture after refreshing the outer interval so both endpoints use the
+         ! same direct bodies and the same spline, even at a coarse step boundary.
+         call ext_pert_capture(child, ext_pert, parent, lbeg=.true.)
          call child%timer%start()
          call sys%step(param, sys%t, dt)
          call sys%discard(param)
@@ -988,9 +1381,9 @@ contains
          child%lstepped = .true.
 
          if (param%istep_out > 0) then
-            child%iout = child%iout + 1
-            if (child%iout >= param%istep_out) then
-               child%iout = 0
+            param%iout = param%iout + 1
+            if (param%iout >= param%istep_out) then
+               param%iout = 0
                call ext_pert_child_snapshot(child)
             end if
          end if
@@ -1000,7 +1393,7 @@ contains
    end subroutine ext_pert_step_child
 
 
-   module subroutine swiftest_ext_pert_setup(child, nbody_system, param)
+   recursive module subroutine swiftest_ext_pert_setup(child, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Reads and initializes the external perturber simulation from its directory and fills the perturbers' states for
@@ -1038,7 +1431,6 @@ contains
       end if
       display_style = "NESTED"
       ! The child shows its status on the terminal of this run too when this run shows a block for each frame
-      child%echo_unit = -1
       if (param%display_style == "CLASSIC") child%echo_unit = OUTPUT_UNIT
       call swiftest_io_get_args(integrator, param_file_name, display_style, from_cli=.false.)
       call child%param%set_integrator(integrator)
@@ -1047,10 +1439,6 @@ contains
       call child%param%read_in(param_file_name)
 
       associate(cp => child%param)
-         if (cp%lext_pert) then
-            write(unit, *) "External perturbers: the external perturber simulation cannot have perturbers of its own"
-            call base_util_exit(FAILURE, unit)
-         end if
          if (cp%lyorp) then
             ! The YORP tables are held in module variables shared by every simulation in the process
             write(unit, *) "External perturbers: the external perturber simulation cannot use YORP"
@@ -1063,21 +1451,31 @@ contains
             call base_util_exit(FAILURE, unit)
          end if
          dtc = param%ext_pert_nsub * param%dt
-         if (abs(cp%dt - dtc) > 1e-10_DP * abs(dtc)) then
-            write(unit, *) "External perturbers: the step of the external perturber simulation must be EXT_PERT_NSUB ", &
-                           "times this one's: ", dtc
-            call base_util_exit(FAILURE, unit)
+         if (param%lregrid) then
+            ! A restart that changed the step takes the child from where the run it continues left it, on that run's grid
+            ! of child steps, and then on to the restart time, where the new grid starts (ext_pert_child_regrid). The
+            ! child's parameters may give either step
+            cp%dt = param%ext_pert_nsub * param%dt_prev
+            cp%tgrid = param%tgrid_prev
+         else
+            if (abs(cp%dt - dtc) > 1e-10_DP * abs(dtc)) then
+               write(unit, '(A,ES24.16)') "External perturbers: the step of the external perturber simulation must be " // &
+                                          "EXT_PERT_NSUB times this one's: ", dtc
+               call base_util_exit(FAILURE, unit)
+            end if
+            ! The child's steps are on this simulation's grid
+            cp%tgrid = param%tgrid
          end if
 
          ! The child runs one of its steps past the end of this simulation (a restart may have moved the end)
          cp%tstop = param%tstop + dtc
 
          ! Set up the child's loop counters as the driver does
-         cp%nloops = ceiling((cp%tstop - cp%t0) / cp%dt, kind=I8B)
+         cp%nloops = swiftest_util_nsteps(cp%tgrid, cp%tstop, cp%dt)
          if (param%lrestart) then
             ! The child restarts from the start of its step that holds this run's restart time
-            jc = floor((param%tstart - cp%t0) / cp%dt + 1e-6_DP, kind=I8B)
-            cp%tstart = cp%t0 + jc * cp%dt
+            jc = floor((param%tstart - cp%tgrid) / cp%dt + 1e-6_DP, kind=I8B)
+            cp%tstart = cp%tgrid + jc * cp%dt
             if (.not. swiftest_arrow_has_frame(cp%outfile, cp%tstart, cp%dt)) then
                write(unit, *) "External perturbers: the external perturber simulation has no frame at ", cp%tstart, &
                               ", the start of its step that holds the restart time ", param%tstart
@@ -1085,34 +1483,44 @@ contains
             end if
             cp%istart = jc + 1
          else
-            cp%istart = ceiling((cp%tstart - cp%t0) / cp%dt + 1.0_DP, kind=I8B)
+            cp%istart = ceiling((cp%tstart - cp%tgrid) / cp%dt + 1.0_DP, kind=I8B)
          end if
          cp%iloop = cp%istart - 1
          cp%nout = 1
          cp%istep = cp%istep_out
          ! The child's own frames are every istep_out of its steps from its start
-         child%iout = 0
-         if (cp%istep_out > 0) child%iout = int(modulo(cp%iloop, int(cp%istep_out, I8B)), I4B)
-         child%idump = 0
+         cp%iout = 0
+         if (cp%istep_out > 0) cp%iout = int(modulo(cp%iloop, int(cp%istep_out, I8B)), I4B)
 
          call swiftest_util_setup_construct_system(child%nbody_system, cp)
 #ifdef COARRAY
          ! Every Coarray image steps its own copy of the child, but only the first writes the child's files. It sets them
          ! up (or, on a restart, cuts them back to the last dump) before the others read them
-         if (param%lcoarray) then
+         child%multi_image = child%multi_image .or. param%lcoarray
+         if (child%multi_image) then
             cp%lno_output = (this_image() /= 1)
             if (this_image() /= 1) sync all
          end if
 #endif
          call child%nbody_system%initialize(child%system_history, cp)
 #ifdef COARRAY
-         if (param%lcoarray .and. (this_image() == 1)) sync all
+         if (child%multi_image .and. (this_image() == 1)) sync all
 #endif
          call child%nbody_system%initialize_addons(child%system_history, cp)
          call swiftest_io_check_backward(cp, unit)
          if (cp%ltides) call swiftest_tides_validate(child%nbody_system, cp)
-         child%nbody_system%t = cp%t0 + cp%iloop * cp%dt
+         child%nbody_system%t = cp%tgrid + cp%iloop * cp%dt
 
+         if (cp%lext_pert) then
+            allocate(child%outer)
+            child%outer%multi_image = child%multi_image
+            child%outer%echo_unit = child%echo_unit
+            call swiftest_ext_pert_setup(child%outer, child%nbody_system, cp)
+            child%nouter = 1 + child%outer%nouter
+         end if
+
+         ! Initialize the tidal response only once the outer tide raisers are available.
+         call swiftest_figure_start(child%nbody_system, cp)
          if (cp%lenergy .and. .not. cp%lno_output) then
             if (cp%lrestart) then
                call child%nbody_system%get_t0_values(cp)
@@ -1121,9 +1529,14 @@ contains
             end if
             call child%nbody_system%conservation_report(cp, lterminal=.false.)
          end if
-         ! The first frame. A restart cuts the child's output back to before the frame it restarts from, so it is taken again
-         child%iloop_frame = -1
-         call ext_pert_child_snapshot(child)
+         ! The first dump trims frames at and beyond cp%tstart. On a new grid that cut is the parent's
+         ! restart time. Any earlier child frame is already on disk with its original dt and grid origin.
+         if (param%lregrid) then
+            call ext_pert_child_regrid(child, param%tstart, dtc)
+         else
+            child%iloop_frame = -1
+            call ext_pert_child_snapshot(child)
+         end if
       end associate
       call ext_pert_chdir(child%home, unit)
 
@@ -1175,7 +1588,7 @@ contains
    end subroutine swiftest_ext_pert_setup
 
 
-   module subroutine swiftest_ext_pert_advance(child, nbody_system, param)
+   recursive module subroutine swiftest_ext_pert_advance(child, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Moves the external perturbers on by one step of the child: records the perturbers at the start of the step,
@@ -1191,13 +1604,21 @@ contains
       class(swiftest_parameters),    intent(inout) :: param
          !! Run configuration parameters of the system it perturbs
 
+      integer(I8B) :: next_frame, child_frame
+
       associate(ext_pert => nbody_system%ext_pert)
-         if (ext_pert_frame_in_step(param)) call ext_pert_child_frame(child, param%display_unit)
+         ! A restart needs the left endpoint at every level. Map the earliest upcoming
+         ! regular or forced frame onto the coarser grid before advancing past it.
+         next_frame = child%inherited_frame
+         if (param%istep_out > 0) next_frame = min(next_frame, param%nloops, &
+            param%iloop - 1 + param%istep - param%iout)
+         child_frame = next_frame / param%ext_pert_nsub
+         if (child_frame == child%param%iloop) call ext_pert_child_frame(child, param%display_unit)
+         if (allocated(child%outer)) child%outer%inherited_frame = child_frame
          ext_pert%tbeg = child%nbody_system%t
          ext_pert%dt = child%param%dt
-         call ext_pert_capture(child, ext_pert, param, lbeg=.true.)
          call ext_pert_chdir(child%dir, param%display_unit)
-         call ext_pert_step_child(child)
+         call ext_pert_step_child(child, ext_pert, param)
          call ext_pert_chdir(child%home, param%display_unit)
          call ext_pert_capture(child, ext_pert, param, lbeg=.false.)
          ext_pert%isub = 0
@@ -1207,7 +1628,7 @@ contains
    end subroutine swiftest_ext_pert_advance
 
 
-   module subroutine swiftest_ext_pert_frame(child, nbody_system, param)
+   recursive module subroutine swiftest_ext_pert_frame(child, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Called as the main simulation takes each of its output frames. A restart from the frame takes the child from its
@@ -1282,7 +1703,7 @@ contains
    end subroutine swiftest_ext_pert_snapshot
 
 
-   module subroutine swiftest_ext_pert_dump(child, nbody_system, param)
+   recursive module subroutine swiftest_ext_pert_dump(child, nbody_system, param)
       !! author: David A. Minton
       !!
       !! Writes the external perturber simulation's buffered frames (and its restart file, in its directory) along with the
@@ -1301,6 +1722,7 @@ contains
       ! On Coarray images but the first, which all step the child alike, the first writes the child's files
       if (child%param%lno_output) return
       call ext_pert_chdir(child%dir, param%display_unit)
+      if (allocated(child%outer)) call swiftest_ext_pert_dump(child%outer, child%nbody_system, child%param)
       call child%nbody_system%dump(child%param, child%system_history)
       call ext_pert_chdir(child%home, param%display_unit)
 
@@ -1308,7 +1730,7 @@ contains
    end subroutine swiftest_ext_pert_dump
 
 
-   module subroutine swiftest_ext_pert_report(child)
+   recursive module subroutine swiftest_ext_pert_report(child)
       !! author: David A. Minton
       !!
       !! Reports the state of the external perturber simulation, to its own log and to the terminal of the run that drives
@@ -1323,6 +1745,7 @@ contains
          !! External perturber simulation
 
       if (.not. allocated(child%nbody_system)) return
+      if (allocated(child%outer)) call swiftest_ext_pert_report(child%outer)
       associate(sys => child%nbody_system, cp => child%param)
          if (cp%lno_output) return
          if (sys%status_report%lshown .and. .not. child%lstepped) return
@@ -1341,7 +1764,7 @@ contains
    end subroutine swiftest_ext_pert_report
 
 
-   module subroutine swiftest_ext_pert_finish(child)
+   recursive module subroutine swiftest_ext_pert_finish(child)
       !! author: David A. Minton
       !!
       !! Closes the external perturber simulation's log at the end of the run
@@ -1351,6 +1774,7 @@ contains
          !! External perturber simulation
 
       if (.not. allocated(child%nbody_system)) return
+      if (allocated(child%outer)) call swiftest_ext_pert_finish(child%outer)
       if (child%param%lno_output) then
          ! A Coarray image other than the first writes nothing for the child
          if (child%param%log_output) close(child%param%display_unit)

@@ -22,6 +22,9 @@
          end if
          lspin = any(lprec(:))
          lspinstep = param%lrotation .and. (lspin .or. lext)
+         lrotphase = lobl .or. lspinstep .or. param%ltides
+         lsave_cb = lrotphase
+         omega_cb = sqrt(dot_product(cb%rot, cb%rot))
 
          ! The tides, set up as swiftest_tides_step_system sets them up. They need rotation (swiftest_io checks it).
          ltide = .false.
@@ -101,7 +104,7 @@
          dt = param%dt
          dth = 0.5_DP * dt
          tdir = sign(1.0_DP, dt)
-         t0 = param%t0
+         t0 = param%tgrid
          iloop0 = param%iloop
          tlast = self%t
          gmcb = cb%Gmass

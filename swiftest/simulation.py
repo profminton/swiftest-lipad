@@ -48,6 +48,7 @@ from .constants import IntegratorName
 from .data import _held
 from .migrate import MigrationReport, detect_legacy_simulation, migrate_simulation
 from .physical_properties import get_physical_properties
+from .rheology import RUBBLE_PILE_RHEOLOGIES, rubble_pile_modes
 
 FloatLike = float | int | np.number
 
@@ -119,6 +120,16 @@ def _reject_unknown_kwargs(function: str, kwargs: Mapping[str, Any], valid: Sequ
     raise TypeError(f"{function}() got unexpected keyword argument(s) {', '.join(messages)}")
 
 
+def _frames_identical(a: xr.Dataset, b: xr.Dataset, name: str) -> bool:
+    """Whether a variable of two output frames is the same bit for bit, body by body (by name)."""
+    if (name in a) != (name in b):
+        return False
+    if name not in a:
+        return True
+    va, vb = xr.align(a[name], b[name], join="outer")
+    return bool(np.array_equal(va.values, vb.values, equal_nan=True))
+
+
 def _invalid_choice(name: str, value: Any, choices: Sequence[str]) -> str:
     """
     The message for a value outside its choices, with the closest choice when one is near.
@@ -146,7 +157,7 @@ _RUN_OUTPUT_NAMES = (
 _LEFTOVER_PATTERNS = (".*.staging", ".*.old-*", ".*.tmp", ".*.migrating")
 
 
-def _remove_simulation_products(simdir: Path, names: set[str], child_dirs: set[str]) -> list[str]:
+def _remove_simulation_products(simdir: Path, names: set[str], child_dirs: list[str]) -> list[str]:
     """
     Delete what Swiftest wrote in ``simdir`` and return the names of the entries that were kept.
 
@@ -156,7 +167,7 @@ def _remove_simulation_products(simdir: Path, names: set[str], child_dirs: set[s
     """
     for entry in list(simdir.iterdir()):
         name = entry.name
-        if name in child_dirs and entry.is_dir() and not entry.is_symlink():
+        if child_dirs and name == child_dirs[0] and entry.is_dir() and not entry.is_symlink():
             child_names = set(_RUN_OUTPUT_NAMES) | {
                 "param.yaml",
                 "param.in",
@@ -164,7 +175,7 @@ def _remove_simulation_products(simdir: Path, names: set[str], child_dirs: set[s
                 "init_cond.swiftest",
                 "data.swiftest",
             }
-            if not _remove_simulation_products(entry, child_names, set()):
+            if not _remove_simulation_products(entry, child_names, child_dirs[1:]):
                 entry.rmdir()
             continue
         is_store = name.endswith(".swiftest") and entry.is_dir() and (entry / "metadata.json").is_file()
@@ -190,6 +201,140 @@ def _called_from_outside_package() -> bool:
         return True
     module = str(caller.f_globals.get("__name__", ""))
     return module != "swiftest" and not module.startswith("swiftest.")
+
+
+def _relaxation_modes(
+    k2_fluid: npt.NDArray[np.float64] | None,
+    k2_elastic: npt.NDArray[np.float64] | None,
+    k2_mode: Any,
+    relaxation_time: Any,
+    nbodies: int | None,
+    friction_yield: Any = None,
+) -> tuple[Any, Any, Any, Any, int | None]:
+    """
+    The relaxation modes of the figures that respond (#291) from the arguments of ``add_body`` and ``modify_body``: the
+    Love number, time and frictional yield of each, as ``(n, nmode)`` arrays, and the fluid Love number k2_elastic + sum
+    of k2_mode. Without ``k2_mode``, ``relaxation_time`` and ``friction_yield`` have one value per body and ``k2_fluid``
+    gives the one mode.
+    """
+
+    def per_mode(val: Any, label: str) -> npt.NDArray[np.float64]:
+        val = np.array(val, dtype=np.float64, ndmin=1)
+        if val.ndim == 1:
+            val = val[np.newaxis]
+        if val.ndim != 2:
+            raise ValueError(f"{label} must have one value per mode, (nmode,) or (n, nmode), not shape {val.shape}")
+        return val
+
+    def check_count(n: int) -> int:
+        if nbodies is not None and n != nbodies:
+            raise ValueError(f"Mismatched array lengths. Got {n} when expecting {nbodies}")
+        return n
+
+    if k2_fluid is not None and np.any(np.isfinite(k2_fluid) & (k2_fluid <= 0)):
+        raise ValueError("k2_fluid must be positive")
+    if k2_elastic is not None and np.any(k2_elastic < 0):
+        raise ValueError("k2_elastic must be nonnegative")
+    elastic = 0.0 if k2_elastic is None else np.nan_to_num(k2_elastic)
+    if k2_mode is None:
+        if relaxation_time is not None:
+            relaxation_time = np.array(relaxation_time, dtype=np.float64, ndmin=1)
+            if relaxation_time.ndim != 1:
+                raise ValueError(f"Expected one relaxation_time per body without k2_mode, not shape {relaxation_time.shape}")
+            nbodies = check_count(len(relaxation_time))
+            relaxation_time = relaxation_time[:, np.newaxis]
+        if k2_fluid is not None:
+            k2_mode = (k2_fluid - elastic)[:, np.newaxis]
+            if np.any(k2_mode < 0):
+                raise ValueError("k2_elastic must not exceed k2_fluid")
+    else:
+        k2_mode = per_mode(k2_mode, "k2_mode")
+        relaxation_time = np.zeros_like(k2_mode) if relaxation_time is None else per_mode(relaxation_time, "relaxation_time")
+        if relaxation_time.shape != k2_mode.shape:
+            raise ValueError(f"relaxation_time {relaxation_time.shape} and k2_mode {k2_mode.shape} must match")
+        nbodies = check_count(k2_mode.shape[0])
+        if np.any(k2_mode < 0):
+            raise ValueError("k2_mode must be nonnegative")
+        relaxation_time = np.where(np.isnan(k2_mode), np.nan, relaxation_time)
+        total = np.where(np.isnan(k2_mode).all(axis=1), np.nan, elastic + np.nansum(k2_mode, axis=1))
+        if k2_fluid is not None and not np.allclose(k2_fluid, total, rtol=1e-12, atol=0, equal_nan=True):
+            raise ValueError("k2_fluid must be k2_elastic plus the sum of k2_mode")
+        k2_fluid = total
+    if relaxation_time is not None and np.any(relaxation_time < 0):
+        raise ValueError("relaxation_time must be nonnegative")
+    if friction_yield is not None:
+        if k2_mode is None:
+            raise ValueError("friction_yield needs relaxation modes: k2_mode or k2_fluid")
+        friction_yield = np.array(friction_yield, dtype=np.float64, ndmin=1)
+        if friction_yield.ndim == 1 and k2_mode.shape[1] == 1 and friction_yield.shape[0] == k2_mode.shape[0]:
+            friction_yield = friction_yield[:, np.newaxis]
+        friction_yield = per_mode(friction_yield, "friction_yield")
+        if friction_yield.shape != k2_mode.shape:
+            raise ValueError(f"friction_yield {friction_yield.shape} and k2_mode {k2_mode.shape} must match")
+        if np.any(friction_yield < 0):
+            raise ValueError("friction_yield must be nonnegative")
+        friction_yield = np.where(np.isnan(k2_mode), np.nan, np.nan_to_num(friction_yield))
+        if relaxation_time is not None and np.any((friction_yield > 0) & (np.nan_to_num(relaxation_time) > 0)):
+            raise ValueError("A mode that slips by friction (friction_yield > 0) has no relaxation_time")
+    return k2_fluid, k2_mode, relaxation_time, friction_yield, nbodies
+
+
+def _rubble_pile_arguments(
+    rheology: str,
+    radius: npt.NDArray[np.float64] | None,
+    rot: npt.NDArray[np.float64] | None,
+    q_over_k2: npt.NDArray[np.float64] | None,
+    tidal_band: Any,
+    du2m: float,
+    nbodies: int | None,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64], int]:
+    """
+    The elastic Love number, and the Love numbers and times of the relaxation modes padded with NaN, of the bodies given
+    a ``rheology`` preset (``swiftest.rheology.rubble_pile_modes``), from their radii (DU) and spins (deg / TU) or bands
+    of forcing periods (TU).
+    """
+    if rheology not in RUBBLE_PILE_RHEOLOGIES:
+        raise ValueError(f"rheology must be one of {', '.join(RUBBLE_PILE_RHEOLOGIES)}, not {rheology!r}")
+    if radius is None:
+        raise ValueError(f"The {rheology} rheology needs the radius of the body")
+    n = len(radius)
+    if nbodies is not None and n != nbodies:
+        raise ValueError(f"Mismatched array lengths. Got {n} when expecting {nbodies}")
+    if tidal_band is None:
+        if rot is None:
+            raise ValueError(f"The {rheology} rheology needs the spin of the body (rot) or a tidal_band")
+        spin = np.linalg.norm(np.asarray(rot, dtype=np.float64).reshape(n, 3), axis=1)
+        if np.any(~(spin > 0)):
+            raise ValueError(f"The {rheology} rheology needs a spinning body (rot) or a tidal_band")
+        band = np.column_stack([36.0 / spin, 3600.0 / spin])
+    else:
+        band = np.broadcast_to(np.asarray(tidal_band, dtype=np.float64), (n, 2))
+    q_over_k2 = np.full(n, np.nan) if q_over_k2 is None else np.broadcast_to(q_over_k2, (n,))
+    modes = [
+        rubble_pile_modes(
+            float(radius[i]) * du2m,
+            float(band[i, 0]),
+            float(band[i, 1]),
+            q_over_k2=None if np.isnan(q_over_k2[i]) else float(q_over_k2[i]),
+            excited=rheology == "rubble_pile_excited",
+        )
+        for i in range(n)
+    ]
+    nmode = max(len(m.k2_mode) for m in modes)
+    k2_mode = np.full((n, nmode), np.nan)
+    relaxation_time = np.full((n, nmode), np.nan)
+    for i, m in enumerate(modes):
+        k2_mode[i, : len(m.k2_mode)] = m.k2_mode
+        relaxation_time[i, : len(m.k2_mode)] = m.relaxation_time
+    return np.array([m.k2_elastic for m in modes]), k2_mode, relaxation_time, n
+
+
+def _union_relaxation_modes(old: xr.Dataset, new: xr.Dataset) -> tuple[xr.Dataset, xr.Dataset]:
+    """Both datasets with the same relaxation modes (``relaxation_mode``), NaN for those a body does not have."""
+    if "relaxation_mode" not in old.dims or "relaxation_mode" not in new.dims:
+        return old, new
+    coords = {"relaxation_mode": np.union1d(old["relaxation_mode"], new["relaxation_mode"])}
+    return old.reindex(coords), new.reindex(coords)
 
 
 def _central_body_name(ds: xr.Dataset) -> str | None:
@@ -314,8 +459,9 @@ class Simulation:
             existing or legacy simulation it defaults to the integrator recorded in (or inferred from) its files.
         coarray : bool, optional
             If true, will employ Coarrays on test particle structures to run in single program/multiple data parallel mode.
-            In order to use this capability, Swiftest must be compiled for Coarray support. Only certain integrators can use
-            Coarrays. RMVS, WHM, Helio are all compatible, but SyMBA and Ringmoons are not, due to the way tp-pl close encounters are handled.
+            In order to use this capability, Swiftest must be compiled for Coarray support. WHM, Helio, RMVS, and SyMBA
+            (when massive-body close-encounter checks are disabled via ``plpl_encounter_check=False``, which
+            ``coarray=True`` sets automatically) are compatible; Ringmoons, TU4, and IAS15 are not.
             Left out, an existing parameter file's setting is kept, and a new simulation does not use Coarrays.
         verbose : bool, default True
             If set to True, then more information is printed by Simulation methods as they are executed. Setting to
@@ -374,6 +520,7 @@ class Simulation:
         self._integrator = None
         self._restart = False
         self._external_perturbers: Simulation | None = None
+        self._awaiting_inner_host = False
 
         # The parameter file keys that users set, and their arguments of Simulation() and set_parameter(), from the
         # parameter schema. The `_param_to_argument` property adds those of registered integrators.
@@ -489,7 +636,7 @@ class Simulation:
         if len(kwargs) > 0:
             self.set_parameter(**kwargs)
 
-        if self._is_ringmoons_integrator:
+        if self._uses_ringmoons:
             self._ring = _held()
             self.param["RING_FILE"] = self.ring_file.name
 
@@ -739,9 +886,10 @@ class Simulation:
         restart_from : int, optional
             Restart the run from this frame of its output (a negative index counts from the end, so -1 continues from
             the last frame), discarding the frames after it. The run continues exactly as it went from there, random
-            draws included, unless parameters changed; raise ``tstop`` to take it further. Afterwards the simulation
-            stays a restart (``restart=True``), so a later ``run()`` continues from the last frame. A run with external
-            perturbers restarts only from its last frame.
+            draws included, unless parameters changed; raise ``tstop`` to take it further. A new ``dt`` starts the grid
+            of steps afresh at the restart time, in the external perturber simulation too. Afterwards the simulation
+            stays a restart (``restart=True``), so a later ``run()`` continues from the last frame. For old fixed-step Arrow
+            output, run ``swiftest-migrate --upgrade`` on both datasets before changing the step.
         **kwargs : Any
             Any valid keyword arguments accepted by :meth:`~swiftest.Simulation.set_parameter`
 
@@ -775,15 +923,23 @@ class Simulation:
         if self.is_scale_free:
             self._refuse_unit_physics_when_scale_free()
 
+        if self._uses_ringmoons and not (
+            self._acts_as_symba or (self.integrator == "ias15" and self.param.get("CHK_CLOSE", False))
+        ):
+            raise ValueError(
+                "ringmoons=True needs an integrator that resolves collisions between massive bodies: SyMBA (or one "
+                f"built on it), or IAS15 with close_encounter_check=True, not {self.integrator}"
+            )
+
         # Seeds can only become SyMBA bodies when MIN_GMFRAG is positive
-        if self.integrator == "ringmoons-symba":
+        if self._uses_ringmoons and self.param.get("RINGMOONS_CONVERSIONS") is True:
             min_gmfrag = self.param.get("MIN_GMFRAG", -1.0)
             if min_gmfrag < 0.0 and self.param.get("COLLISION_MODEL") == "FRAGGLE":
                 min_gmfrag = self.param.get("GMTINY", 0.0)
             if min_gmfrag <= 0.0:
                 raise ValueError(
-                    "ringmoons-symba needs a positive minimum_fragment_gmass (MIN_GMFRAG, or GMTINY with Fraggle) so "
-                    "that seeds can become SyMBA bodies. Set one, or use integrator='ringmoons'."
+                    "ringmoons_conversions=True needs a positive minimum_fragment_gmass (MIN_GMFRAG, or GMTINY with "
+                    "Fraggle) so that seeds can become SyMBA bodies. Set one, or set ringmoons_conversions=False."
                 )
 
         if self.param.get("YARKOVSKY_SCHACH", False) and self._has_ring and not self._has_eclipse_light_source():
@@ -810,13 +966,21 @@ class Simulation:
 
         self._resolve_step_size(verbose=verbose)
 
-        # Save initial conditions
+        # Load the whole chain before closing stores or replacing any output.
+        levels = self._perturber_levels()
+
         if not self.restart:
             self.clean(verbose=verbose)
+            for level in levels:
+                level.clean(verbose=False)
             self.save(verbose=verbose)
-
-        # The external perturber simulation sets EXT_PERT_HOST_ID and EXT_PERT_NSUB, so it is written first
-        child = self._write_external_perturbers(verbose=verbose)
+        else:
+            parent = self
+            for level in levels:
+                level._close_arrow_store()
+                parent._sync_external_perturbers()
+                level.write_param(verbose=False)
+                parent = level
 
         # Write out the current parameter set before executing run. A restart from a frame names it by its time, for
         # this run only: with TSTART at T0, a restart continues from the last frame
@@ -824,7 +988,7 @@ class Simulation:
             self.param["TSTART"] = restart_tstart
         self.write_param(verbose=verbose, **kwargs)
 
-        if self._has_ring and not self._is_ringmoons_integrator:
+        if self._has_ring and not self._uses_ringmoons:
             _warn.warn(f"The simulation has a ring, but the {self.integrator} integrator ignores it (Ringmoons is not active)")
 
         if abs(self.param["DT"]) > abs(self.param["TSTOP"] - self.param["TSTART"]):
@@ -846,8 +1010,8 @@ class Simulation:
             if restart_tstart is not None:
                 self.param["TSTART"] = self.param["T0"]
                 self.write_param(verbose=False)
-        if child is not None:
-            child.read_output_file(read_encounters=False, read_collisions=False, verbose=False)
+        for level in reversed(levels):
+            level.read_output_file(read_encounters=False, read_collisions=False, verbose=False)
         # The compiled solver consumes only the active central field. Retain the
         # other fields for a later Python reload or change of central body.
         gravity_input = self.simdir / self.param["NC_IN"] / BODY_GRAVITY_FILENAME
@@ -873,7 +1037,7 @@ class Simulation:
                 ("yorp", self.param.get("YORP", False)),
                 ("radiation", self.param.get("RADIATION", False)),
                 ("collision_model='fraggle'", str(self.param.get("COLLISION_MODEL", "")).upper() == "FRAGGLE"),
-                (f"integrator={self.integrator!r}", self._is_ringmoons_integrator),
+                (f"integrator={self.integrator!r}", self._uses_ringmoons),
             )
             if on
         ]
@@ -917,33 +1081,47 @@ class Simulation:
             if opened is not None:
                 opened.close()
 
+    def _perturber_levels(self) -> list[Simulation]:
+        """Return the successive child simulations, nearest first."""
+        levels = []
+        seen = {self.simdir.resolve()}
+        parent = self
+        while parent.param.get("EXT_PERT_DIR"):
+            child = parent.external_perturbers
+            if child is None:
+                raise FileNotFoundError(f"No external perturber simulation in {parent.simdir / parent.param['EXT_PERT_DIR']}")
+            if child.simdir.resolve() in seen:
+                raise ValueError("External perturber directories form a cycle")
+            seen.add(child.simdir.resolve())
+            levels.append(child)
+            parent = child
+        return levels
+
     def _has_eclipse_light_source(self) -> bool:
-        """Whether a body other than the central body shines: a massive body here or in the external perturbers."""
+        """An eclipse needs a luminous body other than this system's central body."""
+        return self._has_light_source(include_central=False)
 
-        def shines(sim: Simulation, central: bool) -> bool:
-            if len(sim.init_cond) == 0 or "luminosity" not in sim.init_cond:
-                return False
-            frame = sim._first_frame()
-            lum = np.nan_to_num(np.asarray(frame["luminosity"].values, dtype=np.float64))
-            if central:
-                return bool(np.any(lum > 0.0))
-            not_cb = np.asarray(frame["particle_type"].values != constants.CB_TYPE_NAME)
-            return bool(np.any((lum > 0.0) & not_cb))
-
-        child = self.external_perturbers if self.param.get("EXT_PERT_DIR") else None
-        return shines(self, central=False) or (child is not None and shines(child, central=True))
-
-    def _has_light_source(self) -> bool:
-        """Whether any body shines: the central body or a massive body here, or a body of the external perturbers."""
-
-        def shines(sim: Simulation) -> bool:
-            if len(sim.init_cond) == 0 or "luminosity" not in sim.init_cond:
-                return False
-            lum = np.nan_to_num(np.asarray(sim._first_frame()["luminosity"].values, dtype=np.float64))
-            return bool(np.any(lum > 0.0))
-
-        child = self.external_perturbers if self.param.get("EXT_PERT_DIR") else None
-        return shines(self) or (child is not None and shines(child))
+    def _has_light_source(self, include_central: bool = True) -> bool:
+        """Check local light sources and the direct selection at each outer level."""
+        parent = None
+        for level in [self, *self._perturber_levels()]:
+            if len(level.init_cond) and "luminosity" in level.init_cond:
+                frame = level._first_frame()
+                shines = np.asarray(frame.luminosity.values > 0.0)
+                if parent is None:
+                    if not include_central:
+                        shines &= frame.particle_type.values != constants.CB_TYPE_NAME
+                else:
+                    direct = getattr(parent, "_external_perturbers_direct", None)
+                    if direct is not None:
+                        shines &= np.isin(frame.name.values, direct)
+                    elif parent.param.get("EXT_PERT_DIRECT") is not None:
+                        shines &= np.isin(frame.id.values, parent.param["EXT_PERT_DIRECT"])
+                    shines &= frame.id.values != parent.param.get("EXT_PERT_HOST_ID")
+                if np.any(shines):
+                    return True
+            parent = level
+        return False
 
     def _first_frame(self) -> xr.Dataset:
         """The bodies of the initial conditions, without the time dimension."""
@@ -998,7 +1176,7 @@ class Simulation:
     def add_external_perturbers(
         self,
         name: str | list[str] | None = None,
-        integrator: Literal["whm", "helio", "symba", "rmvs"] = "whm",
+        integrator: Literal["whm", "helio", "symba", "rmvs", "tu4", "ias15"] = "whm",
         host_name: str | None = None,
         host_rh: npt.ArrayLike | None = None,
         host_vh: npt.ArrayLike | None = None,
@@ -1021,6 +1199,9 @@ class Simulation:
         precision for distant perturbers. Between the child's steps the perturbers' positions are interpolated with a
         cubic Hermite spline. This system does not act back on the child.
 
+        Call this method again on the returned child to add another level. Each multiplier is relative to the
+        immediately preceding level. Each level passes its direct perturbers inward. Run the innermost simulation once.
+
         The host is added to the child at the barycenter of this system, with its total mass. Its body-center state is
         taken from JPL Horizons (``host_name``, by default the name of this simulation's central body) unless
         ``host_rh`` and ``host_vh`` are given. Both simulations must use the same coordinate axes (both ecliptic when the
@@ -1031,7 +1212,7 @@ class Simulation:
         name : str or list of str, optional
             Solar System bodies to add to the child from JPL Horizons (see :meth:`add_solar_system_body`). The most
             massive becomes the child's central body. Bodies can also be added to the returned child directly.
-        integrator : {"whm", "helio", "symba", "rmvs"}, default "whm"
+        integrator : {"whm", "helio", "symba", "rmvs", "tu4", "ias15"}, default "whm"
             Integrator of the child.
         host_name : str, optional
             Name of the host in the child. Defaults to the name of this simulation's central body.
@@ -1083,8 +1264,8 @@ class Simulation:
             host_name = str(ds.name.values[(ds.particle_type == CB_TYPE_NAME).values][0])
         if (host_rh is None) != (host_vh is None):
             raise ValueError("Give both host_rh and host_vh, or neither")
-        if step_multiplier is not None and int(step_multiplier) < 1:
-            raise ValueError("step_multiplier must be at least 1")
+        if step_multiplier is not None and (int(step_multiplier) < 1 or int(step_multiplier) != step_multiplier):
+            raise ValueError("step_multiplier must be an integer of at least 1")
 
         child = Simulation(
             simdir=self.simdir / simdir,
@@ -1104,6 +1285,7 @@ class Simulation:
             verbose=False,
         )
         child.ephemeris_date = self.ephemeris_date if date is None else date
+        child._awaiting_inner_host = True
         self._external_perturbers = child
         self._external_perturbers_tstep_out = tstep_out
         self._external_perturbers_host = {
@@ -1111,7 +1293,7 @@ class Simulation:
             "rh": None if host_rh is None else np.asarray(host_rh, dtype=np.float64),
             "vh": None if host_vh is None else np.asarray(host_vh, dtype=np.float64),
             "date": date,
-            "kwargs": kwargs,
+            "kwargs": {**kwargs, "include_moons": False},
         }
         self.param["EXT_PERT_DIR"] = simdir
         self.param["EXT_PERT_INTEGRATOR"] = integrator.upper()
@@ -1129,7 +1311,9 @@ class Simulation:
 
         if name is not None:
             child.add_solar_system_body(name, date=date, verbose=verbose, **kwargs)
-            self._add_external_perturber_host(verbose=verbose)
+            # Include the inner host in this system's mass, barycenter and step before exporting it.
+            if not self._awaiting_inner_host:
+                self._add_external_perturber_host(verbose=verbose)
         return child
 
     def _add_external_perturber_host(self, verbose: bool = False) -> None:
@@ -1160,7 +1344,7 @@ class Simulation:
 
         name = host["name"]
         if host["rh"] is None:
-            child.add_solar_system_body(name, date=host["date"], include_moons=False, verbose=verbose, **host["kwargs"])
+            child.add_solar_system_body(name, date=host["date"], verbose=verbose, **host["kwargs"])
             cds = child._first_frame()
             host_rh = cds.rh.sel(name=name).values
             host_vh = cds.vh.sel(name=name).values
@@ -1171,6 +1355,7 @@ class Simulation:
         cds = child._first_frame()
         self.param["EXT_PERT_HOST_ID"] = int(cds.id.sel(name=name).values)
 
+        child._awaiting_inner_host = False
         nsub = self._external_perturbers_nsub
         if nsub is None:
             nsub = max(1, int(np.floor(child.suggest_dt() / abs(float(self.param["DT"])))))
@@ -1233,26 +1418,17 @@ class Simulation:
             verbose=False,
         )
 
-    def _write_external_perturbers(self, verbose: bool = False, clean: bool = True) -> Simulation | None:
-        """
-        Write the child's initial conditions and parameters, after adding this system to it as the host. Before a run
-        the child's old output is removed first (``clean``); :meth:`save` keeps it.
-        """
-        if not self.param.get("EXT_PERT_DIR"):
-            return None
+    def _write_external_perturbers(self, verbose: bool = False) -> None:
+        """Save from the inside out so each host includes all finer systems."""
         child = self.external_perturbers
         if child is None:
             raise FileNotFoundError(f"No external perturber simulation in {self.simdir / self.param['EXT_PERT_DIR']}")
         if self.restart:
-            return child
+            return
         self._add_external_perturber_host(verbose=verbose)
         self._sync_external_perturbers()
         self._resolve_external_perturbers_direct()
-        if clean:
-            child.clean(verbose=False)
         child.save(verbose=False)
-        child.write_param(verbose=False)
-        return child
 
     def _resolve_external_perturbers_direct(self) -> None:
         """
@@ -1792,6 +1968,8 @@ class Simulation:
             The minimum G*mass of fully interacting bodies. Bodies below this mass interact with the larger bodies,
             but not each other (SyMBA only). Only mtiny or gmtiny is accepted, not both.
             Parameter input file equivalent is `GMTINY`
+        composition : str, optional
+            For integrator="tu", choose PEFRL (default) or FOREST_RUTH. YAML key algorithms.composition.
         ias15_epsilon : float, optional
             Accuracy of the adaptive sub-steps of IAS15 (Pham, Rein & Spiegel 2024). The default is 1e-9. Zero takes fixed
             sub-steps the length of the step, `dt` (IAS15 only).
@@ -1906,8 +2084,9 @@ class Simulation:
             Use Dask to lazily load data (useful for very large datasets)
         coarray : bool, default False
             If true, will employ Coarrays on test particle structures to run in single program/multiple data parallel mode.
-            In order to use this capability, Swiftest must be compiled for Coarray support. Only certain integrators can use
-            Coarrays. RMVS, WHM, Helio are all compatible, but SyMBA is not, due to the way tp-pl close encounters are handled.
+            In order to use this capability, Swiftest must be compiled for Coarray support. WHM, Helio, RMVS, and SyMBA
+            (when massive-body close-encounter checks are disabled via ``plpl_encounter_check=False``, which
+            ``coarray=True`` sets automatically) are compatible; Ringmoons, TU4, and IAS15 are not.
         verbose : bool, optional
             Print the values set by this call. Defaults to ``sim.verbose``. Passing it also sets ``sim.verbose``, with a
             ``FutureWarning``: in a future release it will apply to this call only. Warnings are issued either way.
@@ -2054,6 +2233,12 @@ class Simulation:
         if self.codename != "Swiftest" or not self.param:
             return
         param = self.param
+        if (
+            self._acts_as_symba
+            and param.get("COARRAY", False)
+            and (getattr(self, "_integrator_explicit", True) or not getattr(self, "_reading_param_file", False))
+        ):
+            param["CHK_PLPL"] = False
         if not self._resolves_collisions:
             param["COLLISION_MODEL"] = "MERGE"
         needs_rotation = (
@@ -2061,15 +2246,14 @@ class Simulation:
             or param.get("YARKOVSKY", False)
             or param.get("YARKOVSKY_SCHACH", False)
             or param.get("COLLISION_MODEL") == "FRAGGLE"
-            or self._acts_as_symba
-            or self.integrator == "ringmoons"
+            or self._symba_plpl_active
             or (self.integrator == "ias15" and param.get("CHK_CLOSE", False))
         )
         if needs_rotation:
             param["ROTATION"] = True
-        if self._in_symba_family:
+        if self._in_symba_family and self.param.get("CHK_PLPL", True):
             param["ENERGY"] = True
-        if self._is_ringmoons_integrator:
+        if self._uses_ringmoons:
             param["TIDES"] = True
 
     def _deprecated_setter(self, name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -2195,7 +2379,10 @@ class Simulation:
         integrator: IntegratorName | str | None = None,
         mtiny: float | None = None,
         gmtiny: float | None = None,
+        composition: str | None = None,
         ias15_epsilon: float | None = None,
+        ringmoons: bool | None = None,
+        ringmoons_conversions: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """
@@ -2214,9 +2401,19 @@ class Simulation:
         gmtiny : float, optional
             The minimum G*mass of fully interacting bodies. Bodies below this mass interact with the larger bodies,
             but not each other (SyMBA only). Only mtiny or gmtiny is accepted, not both.
+        composition : str, optional
+            For integrator="tu", choose PEFRL (default) or FOREST_RUTH. YAML key algorithms.composition.
         ias15_epsilon : float, optional
             Accuracy of the adaptive sub-steps of IAS15 (Pham, Rein & Spiegel 2024). The Fortran default is 1e-9. Zero
             takes fixed sub-steps the length of the step, `dt` (IAS15 only).
+        ringmoons : bool, optional
+            Evolve a Ringmoons ring and seeds (see :meth:`add_ring`) as an add-on to an integrator that resolves
+            collisions between massive bodies: SyMBA (or one built on it), or IAS15 with ``close_encounter_check=True``.
+            The integrator names "ringmoons" and "ringmoons-symba" turn it on, with SyMBA.
+        ringmoons_conversions : bool, optional
+            Turn seeds that grow past ``minimum_fragment_gmass`` into massive bodies, and bodies that are too small or
+            inside the rigid Roche limit into seeds. Left unset, conversions are on whenever ``minimum_fragment_gmass``
+            is positive. "ringmoons" sets it False and "ringmoons-symba" True.
         **kwargs : Any
             A dictionary of additional keyword argument. This allows this method to be called by the more general
             set_parameter method, which takes all possible Simulation parameters as arguments, so these are ignored.
@@ -2255,6 +2452,15 @@ class Simulation:
                 self.param["GMTINY"] = self.GU * mtiny
                 update_list.append("gmtiny")
 
+        if composition is not None:
+            if self.integrator != "tu4":
+                raise ValueError("composition requires integrator='tu'")
+            choices = _params.schema().by_argument["composition"].choices
+            if not isinstance(composition, str) or composition.upper() not in choices:
+                raise ValueError(_invalid_choice("composition", composition, list(choices)))
+            self.param["COMPOSITION"] = composition.upper()
+            update_list.append("composition")
+
         if ias15_epsilon is not None:
             if ias15_epsilon < 0.0:
                 raise ValueError("ias15_epsilon must not be negative")
@@ -2262,6 +2468,15 @@ class Simulation:
                 _warn.warn(f"ias15_epsilon is only used by IAS15, not by {self.integrator}")
             self.param["IAS15_EPSILON"] = float(ias15_epsilon)
             update_list.append("ias15_epsilon")
+
+        if ringmoons is not None:
+            self.param["RINGMOONS"] = bool(ringmoons)
+            update_list.append("ringmoons")
+            self._apply_parameter_rules()
+
+        if ringmoons_conversions is not None:
+            self.param["RINGMOONS_CONVERSIONS"] = bool(ringmoons_conversions)
+            update_list.append("ringmoons_conversions")
 
         integrator_dict = self.get_integrator(update_list, verbose=verbose)
 
@@ -2289,7 +2504,7 @@ class Simulation:
         """
         verbose = kwargs.pop("verbose", self.verbose)
 
-        valid_arg = ["gmtiny", "ias15_epsilon"]
+        valid_arg = ["gmtiny", "composition", "ias15_epsilon", "ringmoons", "ringmoons_conversions"]
         valid_var = self._create_valid_var(valid_arg)
 
         valid_instance_vars = {
@@ -2406,6 +2621,7 @@ class Simulation:
     def _set_feature(
         self,
         close_encounter_check: bool | None = None,
+        plpl_encounter_check: bool | None = None,
         general_relativity: bool | None = None,
         collision_model: Literal["MERGE", "BOUNCE", "FRAGGLE"] | None = None,
         minimum_fragment_gmass: float | None = None,
@@ -2454,6 +2670,9 @@ class Simulation:
         close_encounter_check : bool, optional
             Check for close encounters between bodies. If set to True, then the radii of massive bodies must be included
             in initial conditions. IAS15 then finds collisions between bodies after each of its adaptive sub-steps.
+        plpl_encounter_check : bool, optional
+            Check for close encounters and collisions between massive bodies in SyMBA (default True). Disable for
+            test-particle-only encounter runs; required False when ``coarray=True`` with SyMBA.
         encounter_save : {"NONE","TRAJECTORY","CLOSEST","BOTH"}, default "NONE"
             Indicate if and how encounter data should be saved. If set to "TRAJECTORY", the position and velocity vectors
             of all bodies undergoing close encounter are saved at each intermediate step to the encounter files.
@@ -2542,9 +2761,8 @@ class Simulation:
 
         coarray : bool, default False
             If true, will employ Coarrays on test particle structures to run in single program/multiple data parallel mode.
-            In order to use this capability, Swiftest must be compiled for Coarray support. Only certain integrators
-            can use Coarrays: RMVS, WHM, Helio are all compatible, but SyMBA is not, due to the way tp-pl close encounters
-            are handled.
+            In order to use this capability, Swiftest must be compiled for Coarray support. Compatible with RMVS, WHM, Helio,
+            and SyMBA (when ``plpl_encounter_check=False``, which ``coarray=True`` sets automatically).
         tides : bool, optional
             Enable tidal dissipation with any integrator. Tides require ``rotation=True`` and
             ``close_encounter_check=True`` when using a dissipating body.
@@ -2624,6 +2842,29 @@ class Simulation:
         if close_encounter_check is not None:
             self.param["CHK_CLOSE"] = close_encounter_check
             update_list.append("close_encounter_check")
+
+        if self.codename == "Swiftest":
+            if coarray is not None:
+                self.param["COARRAY"] = coarray
+                update_list.append("coarray")
+
+            if plpl_encounter_check is not None:
+                self.param["CHK_PLPL"] = plpl_encounter_check
+                update_list.append("plpl_encounter_check")
+
+            if (
+                self._acts_as_symba
+                and self.param.get("COARRAY", False)
+                and (getattr(self, "_integrator_explicit", True) or not getattr(self, "_reading_param_file", False))
+            ):
+                if plpl_encounter_check is True:
+                    raise ValueError("SyMBA with coarray=True requires plpl_encounter_check=False")
+                self.param["CHK_PLPL"] = False
+                if "plpl_encounter_check" not in update_list:
+                    update_list.append("plpl_encounter_check")
+
+            if self._uses_ringmoons and self.param.get("CHK_PLPL", True) is False:
+                raise ValueError("ringmoons=True requires plpl_encounter_check=True")
 
         if rhill_present is not None:
             self.param["RHILL_PRESENT"] = rhill_present
@@ -2790,7 +3031,7 @@ class Simulation:
                 raise ValueError("tp_damping_nbin above 1 needs tp_damping_rmax")
 
             if rotation is not None:
-                if self._acts_as_symba or self.integrator == "ringmoons":
+                if self._symba_plpl_active:
                     if not rotation and not getattr(self, "_reading_param_file", False):
                         _warn.warn("SyMBA always tracks rotation: rotation=False is ignored")
                     self.param["ROTATION"] = True
@@ -2806,7 +3047,7 @@ class Simulation:
                 update_list.append("rotation")
 
             if compute_conservation_values is not None:
-                if self._acts_as_symba:
+                if self._symba_plpl_active:
                     if not compute_conservation_values and not getattr(self, "_reading_param_file", False):
                         _warn.warn(
                             "Energy, angular momentum, and mass conservation values are computed by default for SyMBA. This option is ignored"
@@ -2831,10 +3072,6 @@ class Simulation:
                     "encounter_save", encounter_save, ["NONE", "TRAJECTORY", "CLOSEST", "BOTH"]
                 )
                 update_list.append("encounter_save")
-
-            if coarray is not None and self.codename == "Swiftest":
-                self.param["COARRAY"] = coarray
-                update_list.append("coarray")
 
             if tide_model is not None:
                 self.param["TIDE_MODEL"] = self._choice("tide_model", tide_model, ("CONSTANT_TIME_LAG", "CONSTANT_Q"))
@@ -2878,6 +3115,7 @@ class Simulation:
 
         valid_arg = [
             "close_encounter_check",
+            "plpl_encounter_check",
             "collision_model",
             "encounter_save",
             "minimum_fragment_gmass",
@@ -3448,6 +3686,18 @@ class Simulation:
             for name_attr in ("MU_name", "DU_name", "TU_name"):
                 if resolved[{"MU_name": "MU2KG", "DU_name": "DU2M", "TU_name": "TU2S"}[name_attr]][1] in (None, _KEEP):
                     setattr(self, name_attr, units.SCALE_FREE_NAME)
+        # The names are saved with the run (MU_NAME, DU_NAME, TU_NAME), so that a name of the user's own, which no
+        # factor implies, is read back; the placeholders MU, DU and TU of an unnamed unit are not saved
+        for name_attr, key, placeholder in (
+            ("MU_name", "MU_NAME", "MU"),
+            ("DU_name", "DU_NAME", "DU"),
+            ("TU_name", "TU_NAME", "TU"),
+        ):
+            name = getattr(self, name_attr, None)
+            if name and name != placeholder:
+                self.param[key] = name
+            else:
+                self.param.pop(key, None)
         DU_name = getattr(self, "DU_name", None)
         TU_name = getattr(self, "TU_name", None)
         self.VU_name = f"{DU_name or 'distance unit'}/{TU_name or 'time unit'}"
@@ -3526,7 +3776,7 @@ class Simulation:
         new = units.UnitSystem(
             **{key: (factor if factor is not None else self.param[key]) for key, (factor, _) in resolved.items()}
         )
-        if self._is_ringmoons_integrator and "ringbin" in getattr(self, "_ring", _held()).dims:
+        if self._uses_ringmoons and "ringbin" in getattr(self, "_ring", _held()).dims:
             raise NotImplementedError("rescale_units does not support simulations with a Ringmoons ring yet")
         if self._has_output():
             raise ValueError(
@@ -3569,7 +3819,7 @@ class Simulation:
         """
         verbose = kwargs.pop("verbose", self.verbose)
 
-        valid_var = {"MU": "MU2KG", "DU": "DU2M", "TU": "TU2S"}
+        valid_var = {"MU": "MU2KG", "DU": "DU2M", "TU": "TU2S", "MU_name": "MU_NAME", "DU_name": "DU_NAME", "TU_name": "TU_NAME"}
 
         if getattr(self, "MU_name", None) is None:
             MU_name = "mass unit"
@@ -3591,11 +3841,16 @@ class Simulation:
             "TU": f"s / {TU_name}",
         }
 
+        if arg_list is None:
+            arg_list = ["MU", "DU", "TU"]  # the factors; a unit's name is returned only when asked for
         valid_arg, unit_dict = self._get_valid_arg_list(arg_list, valid_var)
 
         if verbose:
             for arg in valid_arg:
                 key = valid_var[arg]
+                if arg not in units1:  # a unit's name
+                    print(f"{arg:<{self._getter_column_width}} {unit_dict.get(key, 'NOT SET')}")
+                    continue
                 col_width = str(int(self._getter_column_width) - 4)
                 print(f"{arg}: {units1[arg]:<{col_width}} {unit_dict[key]} {units2[arg]}")
 
@@ -4117,6 +4372,7 @@ class Simulation:
         rhill: float | list[float] | npt.NDArray[np.float64] | None = None,
         rot: list[float] | list[npt.NDArray[np.float64]] | npt.NDArray[np.float64] | None = None,
         Ip: list[float] | npt.NDArray[np.float64] | None = None,
+        attitude: list[float] | npt.NDArray[np.float64] | None = None,
         rotphase: float | list[float] | npt.NDArray[np.float64] | None = None,
         j2rp2: float | list[float] | npt.NDArray[np.float64] | None = None,
         j4rp4: float | list[float] | npt.NDArray[np.float64] | None = None,
@@ -4129,6 +4385,18 @@ class Simulation:
         k2: float | list[float] | npt.NDArray[np.float64] | None = None,
         Q: float | list[float] | npt.NDArray[np.float64] | None = None,
         tidal_time_lag: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_fluid: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_elastic: float | list[float] | npt.NDArray[np.float64] | None = None,
+        relaxation_time: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_mode: list[float] | list[list[float]] | npt.NDArray[np.float64] | None = None,
+        friction_yield: float | list[float] | list[list[float]] | npt.NDArray[np.float64] | None = None,
+        rheology: str | None = None,
+        q_over_k2: float | list[float] | npt.NDArray[np.float64] | None = None,
+        tidal_band: list[float] | npt.NDArray[np.float64] | None = None,
+        core_inertia: float | list[float] | npt.NDArray[np.float64] | None = None,
+        core_friction: float | list[float] | npt.NDArray[np.float64] | None = None,
+        core_rot: list[float] | list[npt.NDArray[np.float64]] | npt.NDArray[np.float64] | None = None,
+        frozen_inertia: list[float] | npt.NDArray[np.float64] | None = None,
         luminosity: float | list[float] | npt.NDArray[np.float64] | None = None,
         density: float | list[float] | npt.NDArray[np.float64] | None = None,
         mass_ps: float | list[float] | npt.NDArray[np.float64] | None = None,
@@ -4192,7 +4460,9 @@ class Simulation:
         j4rp4 : float, optional
             Non-normalized J4 values (e.g. J4*R**4, where R is the body radius) for a massive body (applied only while it is central)
         c_lm : (2,l_max+1,l_max+1) array-like of float, optional
-            Spherical harmonics coefficients for a massive body (applied only while it is central)
+            Spherical harmonics coefficients for a massive body, 4-pi normalized as from pyshtools, with the body's radius as
+            the reference radius, in its body frame. They apply while it is central, and to a massive body with an attitude
+            at any time, whose field then pulls on the other bodies and is torqued by them.
         align_to_central_body_rotation : bool, default False
             If True, the cartesian coordinates will be aligned to the rotation pole of the central body. This is only valid for when
             rotation is enabled.
@@ -4218,6 +4488,63 @@ class Simulation:
         tidal_time_lag : float or array-like of float, optional
             Constant tidal time lag in simulation time units. A positive lag enables
             dissipation in this massive body when using tides and rotation.
+        k2_fluid : float or array-like of float, optional
+            Fluid (secular) Love number of a body with an attitude, the central body included, which makes its figure
+            respond to its spin and to the tides of the other massive bodies as a Maxwell body (Correia et al. 2014): its
+            inertia tensor is a frozen part plus a part that relaxes, with ``relaxation_time``, toward the hydrostatic
+            shape. A body with one is left out of the constant-time-lag tides. A central body that responds carries its
+            field as ``c_lm`` (its ``j2rp2`` and ``j4rp4`` become one), whose degree-2 terms follow its figure. For a
+            uniform fluid body k2_fluid = 1.5. With ``k2_mode`` it is their sum with ``k2_elastic``, and need not be given.
+        k2_elastic : float or array-like of float, optional
+            Elastic Love number of such a body, the part of the response that is instantaneous, with
+            0 <= k2_elastic <= k2_fluid. Default 0.
+        relaxation_time : float or array-like of float, optional
+            Maxwell relaxation time of such a body, in simulation time units. Zero makes it a fluid. Default 0. With
+            ``k2_mode``, the time of each of its relaxation modes: ``(nmode,)`` for one body or ``(n, nmode)``.
+        k2_mode : array-like of float, optional
+            The Love number of each relaxation mode of a body whose figure responds, ``(nmode,)`` for one body or
+            ``(n, nmode)`` (NaN pads a body with fewer), with its time in ``relaxation_time``. The Love number of the body
+            is then k(s) = k2_elastic + sum of k2_mode / (1 + s relaxation_time), the form of any linear viscoelastic
+            body, such as the layered Maxwell models of Gevorgyan, Matsuyama & Ragazzo (2023, MNRAS 523, 1822). One mode
+            is the Maxwell body of ``k2_fluid`` and ``relaxation_time``.
+        friction_yield : float or array-like of float, optional
+            The yield of each mode of ``k2_mode`` that slips by friction instead of relaxing, ``(nmode,)`` for one body
+            or ``(n, nmode)``, zero for a mode that relaxes; such a mode has no ``relaxation_time``. It is a spring in
+            series with a slider (a Jenkins element): it holds while its share ``k2_mode / k2_fluid`` of the equilibrium
+            figure departs from it by less than its yield, a size of the inertia tensor per mass times radius squared
+            (Frobenius norm), and slides with it beyond that. The energy it takes does not depend on the frequency of the
+            tide, and grows with its amplitude, as the granular friction in a rubble pile (Nimmo & Matsuyama 2019, Icarus
+            321, 715); modes with a spread of yields make an Iwan model. A tide that sweeps less than the yield, such as
+            a small libration, is not damped by it. Such a mode starts at the mean tide.
+        rheology : str, optional
+            A preset for the response of a body whose figure responds, in place of ``k2_elastic``, ``k2_mode`` and
+            ``relaxation_time`` (``swiftest.rheology.rubble_pile_modes``). ``"rubble_pile"`` has the elastic Love number
+            k2 = 1e-5 (R / 1 km) of Goldreich & Sari (2009, ApJ 691, 54) and the Q / k2 = 3e5 (R / 1 km) of binary
+            asteroids (Nimmo & Matsuyama 2019, Eq. 8), flat over ``tidal_band``; ``"rubble_pile_excited"`` has the
+            Q / k2 = 50 of a secondary in an excited spin state (Burnett et al. 2026, arXiv 2410.09266). It needs the
+            body's ``radius``, and its ``rot`` unless ``tidal_band`` is given.
+        q_over_k2 : float or array-like of float, optional
+            Q / k2 of a ``rheology`` preset in place of its own.
+        tidal_band : (2) or (n,2) array-like of float, optional
+            The shortest and longest forcing periods over which a ``rheology`` preset has a flat Q, in simulation time
+            units. Default from 0.1 to 10 times the spin period.
+        core_inertia : float or array-like of float, optional
+            Moment of inertia of a spherical fluid core of a body with an attitude whose figure responds, the central body
+            included, per mass times radius squared. The core turns on its own inside the mantle, which alone rotates as a rigid body with the moments
+            ``Ip`` less this, and the two are coupled by friction at their boundary (Ragazzo et al. 2022, CeMDA 134, 10).
+            Default 0, no core.
+        core_friction : float or array-like of float, optional
+            Friction coefficient k_c of the core-mantle boundary per mass times radius squared, in inverse simulation time
+            units: the torque on the core is k_c (w_mantle - w_core). Lunar laser ranging gives the Moon's as K / C times
+            its C / (M R^2) (Williams et al. 2001, JGR 106, 27933). Default 0.
+        core_rot : (3) or (n,3) array-like of float, optional
+            Angular velocity of the core in the inertial frame, in degrees per simulation time unit. By default it starts
+            turning with the mantle.
+        frozen_inertia : (3,3) or (n,3,3) array-like of float, optional
+            Frozen (fossil) part of the inertia tensor of such a body, per mass times radius squared, in its body frame.
+            By default it is worked out at the start as the observed tensor (from ``Ip`` and ``c_lm``) less its
+            response in the steady state of its spin and orbit, which for a body in synchronous rotation such as the Moon
+            holds the mean tide in its frame. NaN leaves it so.
         luminosity : float or array-like of float, optional
             Luminosity of a massive body or the central body, in system units (MU DU**2 / TU**3). A body with a
             positive luminosity is a light source for the radiation forces, which take its position and radius from the
@@ -4327,8 +4654,29 @@ class Simulation:
         rh, nbodies = input_to_array_3d(rh, nbodies)
         vh, nbodies = input_to_array_3d(vh, nbodies)
         rot, nbodies = input_to_array_3d(rot, nbodies)
+        core_rot, nbodies = input_to_array_3d(core_rot, nbodies)
+        core_inertia, nbodies = input_to_array(core_inertia, "f", nbodies)
+        core_friction, nbodies = input_to_array(core_friction, "f", nbodies)
+        if core_inertia is not None and np.any(core_inertia < 0):
+            raise ValueError("core_inertia must be nonnegative")
+        if core_friction is not None and np.any(core_friction < 0):
+            raise ValueError("core_friction must be nonnegative")
         Ip, nbodies = input_to_array_3d(Ip, nbodies)
         rotphase, nbodies = input_to_array(rotphase, "f", nbodies)
+        if attitude is not None:
+            attitude = np.array(attitude, dtype=np.float64)
+            if attitude.shape == (4,):
+                attitude = attitude[np.newaxis, :]
+            if attitude.ndim != 2 or attitude.shape[1] != 4:
+                raise ValueError(f"attitude must be a (4,) or (n, 4) quaternion array, not {attitude.shape}")
+            if nbodies is not None and attitude.shape[0] != nbodies:
+                raise ValueError(f"Mismatched array lengths. Got {attitude.shape[0]} attitudes when expecting {nbodies}")
+            nbodies = attitude.shape[0]
+            given = np.all(np.isfinite(attitude), axis=1)
+            norms = np.linalg.norm(np.where(given[:, np.newaxis], attitude, 1.0), axis=1)
+            if np.any(given & (norms == 0.0)):
+                raise ValueError("An attitude quaternion must not be zero")
+            attitude = np.where(given[:, np.newaxis], attitude / norms[:, np.newaxis], np.nan)
 
         j2rp2, nbodies = input_to_array(j2rp2, "f", nbodies)
         j4rp4, nbodies = input_to_array(j4rp4, "f", nbodies)
@@ -4346,6 +4694,33 @@ class Simulation:
         tidal_time_lag, nbodies = input_to_array(tidal_time_lag, "f", nbodies)
         if tidal_time_lag is not None and np.any(~np.isfinite(tidal_time_lag) | (tidal_time_lag < 0)):
             raise ValueError("tidal_time_lag must be finite and nonnegative")
+        k2_fluid, nbodies = input_to_array(k2_fluid, "f", nbodies)
+        k2_elastic, nbodies = input_to_array(k2_elastic, "f", nbodies)
+        if rheology is not None:
+            if any(v is not None for v in (k2_fluid, k2_elastic, k2_mode, relaxation_time)):
+                raise ValueError("A rheology preset replaces k2_fluid, k2_elastic, k2_mode and relaxation_time")
+            q_over_k2, nbodies = input_to_array(q_over_k2, "f", nbodies)
+            k2_elastic, k2_mode, relaxation_time, nbodies = _rubble_pile_arguments(
+                rheology, radius, rot, q_over_k2, tidal_band, self.DU2M, nbodies
+            )
+        elif q_over_k2 is not None or tidal_band is not None:
+            raise ValueError("q_over_k2 and tidal_band go with a rheology preset")
+        k2_fluid, k2_mode, relaxation_time, friction_yield, nbodies = _relaxation_modes(
+            k2_fluid, k2_elastic, k2_mode, relaxation_time, nbodies, friction_yield
+        )
+        if frozen_inertia is not None:
+            frozen_inertia = np.array(frozen_inertia, dtype=np.float64)
+            if frozen_inertia.shape == (3, 3):
+                frozen_inertia = frozen_inertia[np.newaxis]
+            if frozen_inertia.ndim != 3 or frozen_inertia.shape[1:] != (3, 3):
+                raise ValueError(f"frozen_inertia must be a (3, 3) or (n, 3, 3) array, not {frozen_inertia.shape}")
+            if nbodies is not None and frozen_inertia.shape[0] != nbodies:
+                raise ValueError(
+                    f"Mismatched array lengths. Got {frozen_inertia.shape[0]} frozen_inertia when expecting {nbodies}"
+                )
+            nbodies = frozen_inertia.shape[0]
+            if not np.allclose(frozen_inertia, np.swapaxes(frozen_inertia, 1, 2), equal_nan=True):
+                raise ValueError("frozen_inertia must be symmetric")
         luminosity, nbodies = input_to_array(luminosity, "f", nbodies)
         if luminosity is not None and np.any(~np.isfinite(luminosity) | (luminosity < 0)):
             raise ValueError("luminosity must be finite and nonnegative")
@@ -4413,6 +4788,7 @@ class Simulation:
             "rhill": rhill,
             "rot": rot,
             "Ip": Ip,
+            "attitude": attitude,
             "rotphase": rotphase,
             "j2rp2": j2rp2,
             "j4rp4": j4rp4,
@@ -4425,6 +4801,15 @@ class Simulation:
             "k2": k2,
             "Q": Q,
             "tidal_time_lag": tidal_time_lag,
+            "k2_fluid": k2_fluid,
+            "k2_elastic": k2_elastic,
+            "relaxation_time": relaxation_time,
+            "k2_mode": k2_mode,
+            "friction_yield": friction_yield,
+            "core_inertia": core_inertia,
+            "core_friction": core_friction,
+            "core_rot": core_rot,
+            "frozen_inertia": frozen_inertia,
             "luminosity": luminosity,
             "mass_ps": mass_ps,
             "radius_ps": radius_ps,
@@ -4450,6 +4835,7 @@ class Simulation:
         rhill: float | list[float] | npt.NDArray[np.float64] | None = None,
         rot: list[float] | list[npt.NDArray[np.float64]] | npt.NDArray[np.float64] | None = None,
         Ip: list[float] | npt.NDArray[np.float64] | None = None,
+        attitude: list[float] | npt.NDArray[np.float64] | None = None,
         rotphase: float | list[float] | npt.NDArray[np.float64] | None = None,
         j2rp2: float | list[float] | npt.NDArray[np.float64] | None = None,
         j4rp4: float | list[float] | npt.NDArray[np.float64] | None = None,
@@ -4462,6 +4848,18 @@ class Simulation:
         k2: float | list[float] | npt.NDArray[np.float64] | None = None,
         Q: float | list[float] | npt.NDArray[np.float64] | None = None,
         tidal_time_lag: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_fluid: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_elastic: float | list[float] | npt.NDArray[np.float64] | None = None,
+        relaxation_time: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_mode: list[float] | list[list[float]] | npt.NDArray[np.float64] | None = None,
+        friction_yield: float | list[float] | list[list[float]] | npt.NDArray[np.float64] | None = None,
+        rheology: str | None = None,
+        q_over_k2: float | list[float] | npt.NDArray[np.float64] | None = None,
+        tidal_band: list[float] | npt.NDArray[np.float64] | None = None,
+        core_inertia: float | list[float] | npt.NDArray[np.float64] | None = None,
+        core_friction: float | list[float] | npt.NDArray[np.float64] | None = None,
+        core_rot: list[float] | list[npt.NDArray[np.float64]] | npt.NDArray[np.float64] | None = None,
+        frozen_inertia: list[float] | npt.NDArray[np.float64] | None = None,
         luminosity: float | list[float] | npt.NDArray[np.float64] | None = None,
         mass_ps: float | list[float] | npt.NDArray[np.float64] | None = None,
         radius_ps: float | list[float] | npt.NDArray[np.float64] | None = None,
@@ -4539,6 +4937,16 @@ class Simulation:
         Ip : (3) or (n,3) array-like of float, optional
             Principal moments of inertia, normalized by mass times radius squared, if these are massive bodies with
             rotation enabled. Defaults to (0.4, 0.4, 0.4), a uniform-density sphere.
+        attitude : (4) or (n,4) array-like of float, optional
+            Attitude of a massive body as a unit quaternion (q0, q1, q2, q3) that takes vectors in the body's frame to
+            the inertial frame. A body given one rotates as a free rigid body, so it can precess freely and tumble,
+            instead of about a fixed principal axis; ``rot`` is then its angular velocity in the inertial frame. Its
+            figure has gravity: it pulls on the other bodies, which torque it in return. Without a field the body frame is
+            its principal frame (the axes of ``Ip``). With one (``c_lm``, or ``j2rp2`` and ``j4rp4`` for a central body)
+            the field is given in the body frame, and its degree-2 terms set the inertia tensor: they give the principal
+            frame and the differences of the principal moments, and the largest moment of ``Ip`` (the polar moment
+            C / (M R^2) of a body in principal-axis rotation) is kept. The quaternion is normalized. NaN leaves a body without an attitude.
+            Requires rotation.
         rotphase : float, optional
             Rotation phase angle in degrees if these are massive bodies with rotation enabled. Defaults to zero.
         j2rp2 : float, optional
@@ -4546,7 +4954,9 @@ class Simulation:
         j4rp4 : float, optional
             Non-normalized J4 values (e.g. J4*R**4, where R is the body radius) for a massive body (applied only while it is central)
         c_lm : (2,l_max+1,l_max+1) array-like of float, optional
-            Spherical harmonics coefficients for a massive body (applied only while it is central)
+            Spherical harmonics coefficients for a massive body, 4-pi normalized as from pyshtools, with the body's radius as
+            the reference radius, in its body frame. They apply while it is central, and to a massive body with an attitude
+            at any time, whose field then pulls on the other bodies and is torqued by them.
         align_to_central_body_rotation : bool, default False
             If True, the cartesian coordinates will be aligned to the rotation pole of the central body. This is only valid for when
             rotation is enabled.
@@ -4567,6 +4977,63 @@ class Simulation:
         tidal_time_lag : float or array-like of float, optional
             Constant tidal time lag in simulation time units. A positive lag enables
             dissipation in this massive body when using tides and rotation.
+        k2_fluid : float or array-like of float, optional
+            Fluid (secular) Love number of a body with an attitude, the central body included, which makes its figure
+            respond to its spin and to the tides of the other massive bodies as a Maxwell body (Correia et al. 2014): its
+            inertia tensor is a frozen part plus a part that relaxes, with ``relaxation_time``, toward the hydrostatic
+            shape. A body with one is left out of the constant-time-lag tides. A central body that responds carries its
+            field as ``c_lm`` (its ``j2rp2`` and ``j4rp4`` become one), whose degree-2 terms follow its figure. For a
+            uniform fluid body k2_fluid = 1.5. With ``k2_mode`` it is their sum with ``k2_elastic``, and need not be given.
+        k2_elastic : float or array-like of float, optional
+            Elastic Love number of such a body, the part of the response that is instantaneous, with
+            0 <= k2_elastic <= k2_fluid. Default 0.
+        relaxation_time : float or array-like of float, optional
+            Maxwell relaxation time of such a body, in simulation time units. Zero makes it a fluid. Default 0. With
+            ``k2_mode``, the time of each of its relaxation modes: ``(nmode,)`` for one body or ``(n, nmode)``.
+        k2_mode : array-like of float, optional
+            The Love number of each relaxation mode of a body whose figure responds, ``(nmode,)`` for one body or
+            ``(n, nmode)`` (NaN pads a body with fewer), with its time in ``relaxation_time``. The Love number of the body
+            is then k(s) = k2_elastic + sum of k2_mode / (1 + s relaxation_time), the form of any linear viscoelastic
+            body, such as the layered Maxwell models of Gevorgyan, Matsuyama & Ragazzo (2023, MNRAS 523, 1822). One mode
+            is the Maxwell body of ``k2_fluid`` and ``relaxation_time``.
+        friction_yield : float or array-like of float, optional
+            The yield of each mode of ``k2_mode`` that slips by friction instead of relaxing, ``(nmode,)`` for one body
+            or ``(n, nmode)``, zero for a mode that relaxes; such a mode has no ``relaxation_time``. It is a spring in
+            series with a slider (a Jenkins element): it holds while its share ``k2_mode / k2_fluid`` of the equilibrium
+            figure departs from it by less than its yield, a size of the inertia tensor per mass times radius squared
+            (Frobenius norm), and slides with it beyond that. The energy it takes does not depend on the frequency of the
+            tide, and grows with its amplitude, as the granular friction in a rubble pile (Nimmo & Matsuyama 2019, Icarus
+            321, 715); modes with a spread of yields make an Iwan model. A tide that sweeps less than the yield, such as
+            a small libration, is not damped by it. Such a mode starts at the mean tide.
+        rheology : str, optional
+            A preset for the response of a body whose figure responds, in place of ``k2_elastic``, ``k2_mode`` and
+            ``relaxation_time`` (``swiftest.rheology.rubble_pile_modes``). ``"rubble_pile"`` has the elastic Love number
+            k2 = 1e-5 (R / 1 km) of Goldreich & Sari (2009, ApJ 691, 54) and the Q / k2 = 3e5 (R / 1 km) of binary
+            asteroids (Nimmo & Matsuyama 2019, Eq. 8), flat over ``tidal_band``; ``"rubble_pile_excited"`` has the
+            Q / k2 = 50 of a secondary in an excited spin state (Burnett et al. 2026, arXiv 2410.09266). It needs the
+            body's ``radius``, and its ``rot`` unless ``tidal_band`` is given.
+        q_over_k2 : float or array-like of float, optional
+            Q / k2 of a ``rheology`` preset in place of its own.
+        tidal_band : (2) or (n,2) array-like of float, optional
+            The shortest and longest forcing periods over which a ``rheology`` preset has a flat Q, in simulation time
+            units. Default from 0.1 to 10 times the spin period.
+        core_inertia : float or array-like of float, optional
+            Moment of inertia of a spherical fluid core of a body with an attitude whose figure responds, the central body
+            included, per mass times radius squared. The core turns on its own inside the mantle, which alone rotates as a rigid body with the moments
+            ``Ip`` less this, and the two are coupled by friction at their boundary (Ragazzo et al. 2022, CeMDA 134, 10).
+            Default 0, no core.
+        core_friction : float or array-like of float, optional
+            Friction coefficient k_c of the core-mantle boundary per mass times radius squared, in inverse simulation time
+            units: the torque on the core is k_c (w_mantle - w_core). Lunar laser ranging gives the Moon's as K / C times
+            its C / (M R^2) (Williams et al. 2001, JGR 106, 27933). Default 0.
+        core_rot : (3) or (n,3) array-like of float, optional
+            Angular velocity of the core in the inertial frame, in degrees per simulation time unit. By default it starts
+            turning with the mantle.
+        frozen_inertia : (3,3) or (n,3,3) array-like of float, optional
+            Frozen (fossil) part of the inertia tensor of such a body, per mass times radius squared, in its body frame.
+            By default it is worked out at the start as the observed tensor (from ``Ip`` and ``c_lm``) less its
+            response in the steady state of its spin and orbit, which for a body in synchronous rotation such as the Moon
+            holds the mean tide in its frame. NaN leaves it so.
         luminosity : float or array-like of float, optional
             Luminosity of a massive body or the central body, in system units (MU DU**2 / TU**3). A body with a
             positive luminosity is a light source for the radiation forces, which take its position and radius from the
@@ -4625,6 +5092,7 @@ class Simulation:
         rhill = arguments["rhill"]
         rot = arguments["rot"]
         Ip = arguments["Ip"]
+        attitude = arguments["attitude"]
         rotphase = arguments["rotphase"]
         j2rp2 = arguments["j2rp2"]
         j4rp4 = arguments["j4rp4"]
@@ -4637,6 +5105,14 @@ class Simulation:
         heat_capacity = arguments["heat_capacity"]
         k2 = arguments["k2"]
         tidal_time_lag = arguments["tidal_time_lag"]
+        k2_fluid = arguments["k2_fluid"]
+        k2_elastic = arguments["k2_elastic"]
+        relaxation_time = arguments["relaxation_time"]
+        k2_mode = arguments["k2_mode"]
+        core_inertia = arguments["core_inertia"]
+        core_friction = arguments["core_friction"]
+        core_rot = arguments["core_rot"]
+        frozen_inertia = arguments["frozen_inertia"]
         luminosity = arguments["luminosity"]
         mass_ps = arguments["mass_ps"]
         radius_ps = arguments["radius_ps"]
@@ -4719,6 +5195,7 @@ class Simulation:
             tau_a=tau_a,
             rhill=rhill,
             Ip=Ip,
+            attitude=attitude,
             rh=rh,
             vh=vh,
             rot=rot,
@@ -4734,6 +5211,15 @@ class Simulation:
             heat_capacity=heat_capacity,
             k2=k2,
             tidal_time_lag=tidal_time_lag,
+            k2_fluid=k2_fluid,
+            k2_elastic=k2_elastic,
+            relaxation_time=relaxation_time,
+            k2_mode=k2_mode,
+            friction_yield=arguments["friction_yield"],
+            core_inertia=core_inertia,
+            core_friction=core_friction,
+            core_rot=core_rot,
+            frozen_inertia=frozen_inertia,
             Q=Q,
             luminosity=luminosity,
             mass_ps=mass_ps,
@@ -4831,7 +5317,7 @@ class Simulation:
         # check if the simulation has a central body
         if len(self.init_cond) == 0 or "Gmass" not in self.init_cond:
             raise ValueError("Simulation must have a central body to add a ring.")
-        if not self._is_ringmoons_integrator:
+        if not self._uses_ringmoons:
             _warn.warn(
                 f"The ring is kept with the initial conditions, but the {self.integrator} integrator ignores it: "
                 "Ringmoons is not active"
@@ -5091,6 +5577,7 @@ class Simulation:
         rot: npt.ArrayLike | None = None,
         rotphase: float | None = None,
         Ip: npt.ArrayLike | None = None,
+        attitude: npt.ArrayLike | None = None,
         j2rp2: float | npt.ArrayLike | None = None,
         j4rp4: float | npt.ArrayLike | None = None,
         c_lm: npt.ArrayLike | None = None,
@@ -5103,6 +5590,15 @@ class Simulation:
         k2: float | list[float] | npt.NDArray[np.float64] | None = None,
         Q: float | list[float] | npt.NDArray[np.float64] | None = None,
         tidal_time_lag: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_fluid: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_elastic: float | list[float] | npt.NDArray[np.float64] | None = None,
+        relaxation_time: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_mode: list[float] | list[list[float]] | npt.NDArray[np.float64] | None = None,
+        friction_yield: float | list[float] | list[list[float]] | npt.NDArray[np.float64] | None = None,
+        core_inertia: float | list[float] | npt.NDArray[np.float64] | None = None,
+        core_friction: float | list[float] | npt.NDArray[np.float64] | None = None,
+        core_rot: list[float] | list[npt.NDArray[np.float64]] | npt.NDArray[np.float64] | None = None,
+        frozen_inertia: list[float] | npt.NDArray[np.float64] | None = None,
         luminosity: float | list[float] | npt.NDArray[np.float64] | None = None,
         density: float | list[float] | npt.NDArray[np.float64] | None = None,
         mass_ps: float | list[float] | npt.NDArray[np.float64] | None = None,
@@ -5192,6 +5688,51 @@ class Simulation:
         tidal_time_lag : float or array-like of float, optional
             Constant tidal time lag in simulation time units. A positive lag enables
             dissipation in this massive body when using tides and rotation.
+        k2_fluid : float or array-like of float, optional
+            Fluid (secular) Love number of a body with an attitude, the central body included, which makes its figure
+            respond to its spin and to the tides of the other massive bodies as a Maxwell body (Correia et al. 2014): its
+            inertia tensor is a frozen part plus a part that relaxes, with ``relaxation_time``, toward the hydrostatic
+            shape. A body with one is left out of the constant-time-lag tides. A central body that responds carries its
+            field as ``c_lm`` (its ``j2rp2`` and ``j4rp4`` become one), whose degree-2 terms follow its figure. For a
+            uniform fluid body k2_fluid = 1.5. With ``k2_mode`` it is their sum with ``k2_elastic``, and need not be given.
+        k2_elastic : float or array-like of float, optional
+            Elastic Love number of such a body, the part of the response that is instantaneous, with
+            0 <= k2_elastic <= k2_fluid. Default 0.
+        relaxation_time : float or array-like of float, optional
+            Maxwell relaxation time of such a body, in simulation time units. Zero makes it a fluid. Default 0. With
+            ``k2_mode``, the time of each of its relaxation modes: ``(nmode,)`` for one body or ``(n, nmode)``.
+        k2_mode : array-like of float, optional
+            The Love number of each relaxation mode of a body whose figure responds, ``(nmode,)`` for one body or
+            ``(n, nmode)`` (NaN pads a body with fewer), with its time in ``relaxation_time``. The Love number of the body
+            is then k(s) = k2_elastic + sum of k2_mode / (1 + s relaxation_time), the form of any linear viscoelastic
+            body, such as the layered Maxwell models of Gevorgyan, Matsuyama & Ragazzo (2023, MNRAS 523, 1822). One mode
+            is the Maxwell body of ``k2_fluid`` and ``relaxation_time``.
+        friction_yield : float or array-like of float, optional
+            The yield of each mode of ``k2_mode`` that slips by friction instead of relaxing, ``(nmode,)`` for one body
+            or ``(n, nmode)``, zero for a mode that relaxes; such a mode has no ``relaxation_time``. It is a spring in
+            series with a slider (a Jenkins element): it holds while its share ``k2_mode / k2_fluid`` of the equilibrium
+            figure departs from it by less than its yield, a size of the inertia tensor per mass times radius squared
+            (Frobenius norm), and slides with it beyond that. The energy it takes does not depend on the frequency of the
+            tide, and grows with its amplitude, as the granular friction in a rubble pile (Nimmo & Matsuyama 2019, Icarus
+            321, 715); modes with a spread of yields make an Iwan model. A tide that sweeps less than the yield, such as
+            a small libration, is not damped by it. Such a mode starts at the mean tide.
+        core_inertia : float or array-like of float, optional
+            Moment of inertia of a spherical fluid core of a body with an attitude whose figure responds, the central body
+            included, per mass times radius squared. The core turns on its own inside the mantle, which alone rotates as a rigid body with the moments
+            ``Ip`` less this, and the two are coupled by friction at their boundary (Ragazzo et al. 2022, CeMDA 134, 10).
+            Default 0, no core.
+        core_friction : float or array-like of float, optional
+            Friction coefficient k_c of the core-mantle boundary per mass times radius squared, in inverse simulation time
+            units: the torque on the core is k_c (w_mantle - w_core). Lunar laser ranging gives the Moon's as K / C times
+            its C / (M R^2) (Williams et al. 2001, JGR 106, 27933). Default 0.
+        core_rot : (3) or (n,3) array-like of float, optional
+            Angular velocity of the core in the inertial frame, in degrees per simulation time unit. By default it starts
+            turning with the mantle.
+        frozen_inertia : (3,3) or (n,3,3) array-like of float, optional
+            Frozen (fossil) part of the inertia tensor of such a body, per mass times radius squared, in its body frame.
+            By default it is worked out at the start as the observed tensor (from ``Ip`` and ``c_lm``) less its
+            response in the steady state of its spin and orbit, which for a body in synchronous rotation such as the Moon
+            holds the mean tide in its frame. NaN leaves it so.
         luminosity : float or array-like of float, optional
             Luminosity of a massive body or the central body, in system units (MU DU**2 / TU**3). A body with a
             positive luminosity is a light source for the radiation forces, which take its position and radius from the
@@ -5221,7 +5762,7 @@ class Simulation:
         vector_dims = ["name", "space"]
         space_coords = np.array(["x", "y", "z"])
 
-        vector_vars = ["rh", "vh", "Ip", "rot"]
+        vector_vars = ["rh", "vh", "Ip", "rot", "core_rot"]
         scalar_vars = [
             "id",
             "a",
@@ -5246,6 +5787,10 @@ class Simulation:
             "heat_capacity",
             "k2",
             "tidal_time_lag",
+            "k2_fluid",
+            "k2_elastic",
+            "core_inertia",
+            "core_friction",
             "Q",
             "luminosity",
             "mass_ps",
@@ -5258,6 +5803,7 @@ class Simulation:
             "vh",
             "Ip",
             "rot",
+            "core_rot",
             "a",
             "e",
             "inc",
@@ -5276,6 +5822,7 @@ class Simulation:
             "c_lm",
             "mass_ps",
             "radius_ps",
+            "attitude",
         ]
 
         if "ROTATION" in self.param and self.param["ROTATION"]:
@@ -5315,6 +5862,26 @@ class Simulation:
                 "space": (["space"], space_coords),
             },
         )
+        if attitude is not None:
+            ds["attitude"] = xr.DataArray(
+                np.asarray(attitude, dtype=np.float64),
+                dims=["name", "quaternion"],
+                coords={"name": name, "quaternion": ["q0", "q1", "q2", "q3"]},
+            )
+        for var, values in (("k2_mode", k2_mode), ("relaxation_time", relaxation_time), ("friction_yield", friction_yield)):
+            if values is not None:
+                values = np.asarray(values, dtype=np.float64).reshape(len(name), -1)
+                ds[var] = xr.DataArray(
+                    values,
+                    dims=["name", "relaxation_mode"],
+                    coords={"name": name, "relaxation_mode": np.arange(values.shape[1])},
+                )
+        if frozen_inertia is not None:
+            ds["frozen_inertia"] = xr.DataArray(
+                np.asarray(frozen_inertia, dtype=np.float64),
+                dims=["name", "inertia_row", "inertia_col"],
+                coords={"name": name, "inertia_row": ["x", "y", "z"], "inertia_col": ["x", "y", "z"]},
+            )
         if c_lm is not None:
             coeff = np.asarray(c_lm, dtype=float)
             if coeff.ndim == 3:
@@ -5613,6 +6180,7 @@ class Simulation:
         rhill: float | list[float] | npt.NDArray[np.float64] | None = None,
         rot: list[float] | list[npt.NDArray[np.float64]] | npt.NDArray[np.float64] | None = None,
         Ip: list[float] | npt.NDArray[np.float64] | None = None,
+        attitude: list[float] | npt.NDArray[np.float64] | None = None,
         rotphase: float | list[float] | npt.NDArray[np.float64] | None = None,
         j2rp2: float | list[float] | npt.NDArray[np.float64] | None = None,
         j4rp4: float | list[float] | npt.NDArray[np.float64] | None = None,
@@ -5624,6 +6192,18 @@ class Simulation:
         k2: float | list[float] | npt.NDArray[np.float64] | None = None,
         Q: float | list[float] | npt.NDArray[np.float64] | None = None,
         tidal_time_lag: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_fluid: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_elastic: float | list[float] | npt.NDArray[np.float64] | None = None,
+        relaxation_time: float | list[float] | npt.NDArray[np.float64] | None = None,
+        k2_mode: list[float] | list[list[float]] | npt.NDArray[np.float64] | None = None,
+        friction_yield: float | list[float] | list[list[float]] | npt.NDArray[np.float64] | None = None,
+        rheology: str | None = None,
+        q_over_k2: float | list[float] | npt.NDArray[np.float64] | None = None,
+        tidal_band: list[float] | npt.NDArray[np.float64] | None = None,
+        core_inertia: float | list[float] | npt.NDArray[np.float64] | None = None,
+        core_friction: float | list[float] | npt.NDArray[np.float64] | None = None,
+        core_rot: list[float] | list[npt.NDArray[np.float64]] | npt.NDArray[np.float64] | None = None,
+        frozen_inertia: list[float] | npt.NDArray[np.float64] | None = None,
         luminosity: float | list[float] | npt.NDArray[np.float64] | None = None,
         align_to_central_body_rotation: bool = False,
         framenum: int | None = None,
@@ -5698,6 +6278,9 @@ class Simulation:
             spin requires a rotation period, and undefined angles default to zero when omitted.
         Ip : (3) or (n,3) array-like of float, optional
             Principal axes moments of inertia vectors if these are massive bodies with rotation enabled.
+        attitude : (4) or (n,4) array-like of float, optional
+            Attitude quaternion (q0, q1, q2, q3) from the body frame to the inertial frame. A body with one
+            rotates as a free rigid body (see :meth:`add_body`); NaN removes it.
         rotphase : float, optional
             rotation phase angle in degrees if these are massive bodies with rotation enabled
         j2rp2 : float, optional
@@ -5705,7 +6288,9 @@ class Simulation:
         j4rp4 : float, optional
             Non-normalized J4 values (e.g. J4*R**4, where R is the body radius) for a massive body (applied only while it is central)
         c_lm : (2,l_max+1,l_max+1) array-like of float, optional
-            Spherical harmonics coefficients for a massive body (applied only while it is central)
+            Spherical harmonics coefficients for a massive body, 4-pi normalized as from pyshtools, with the body's radius as
+            the reference radius, in its body frame. They apply while it is central, and to a massive body with an attitude
+            at any time, whose field then pulls on the other bodies and is torqued by them.
         albedo : float or array-like of float, optional
             Albedo values if these are massive bodies and the radiation (Yarkovsky, PR, YS, Rad Pressure) effects are being modeled.
         emissivity : float or array-like of float, optional
@@ -5723,6 +6308,63 @@ class Simulation:
         tidal_time_lag : float or array-like of float, optional
             Constant tidal time lag in simulation time units. Set to zero to turn
             off dissipation in this body.
+        k2_fluid : float or array-like of float, optional
+            Fluid (secular) Love number of a body with an attitude, the central body included, which makes its figure
+            respond to its spin and to the tides of the other massive bodies as a Maxwell body (Correia et al. 2014): its
+            inertia tensor is a frozen part plus a part that relaxes, with ``relaxation_time``, toward the hydrostatic
+            shape. A body with one is left out of the constant-time-lag tides. A central body that responds carries its
+            field as ``c_lm`` (its ``j2rp2`` and ``j4rp4`` become one), whose degree-2 terms follow its figure. For a
+            uniform fluid body k2_fluid = 1.5. With ``k2_mode`` it is their sum with ``k2_elastic``, and need not be given.
+        k2_elastic : float or array-like of float, optional
+            Elastic Love number of such a body, the part of the response that is instantaneous, with
+            0 <= k2_elastic <= k2_fluid. Default 0.
+        relaxation_time : float or array-like of float, optional
+            Maxwell relaxation time of such a body, in simulation time units. Zero makes it a fluid. Default 0. With
+            ``k2_mode``, the time of each of its relaxation modes: ``(nmode,)`` for one body or ``(n, nmode)``.
+        k2_mode : array-like of float, optional
+            The Love number of each relaxation mode of a body whose figure responds, ``(nmode,)`` for one body or
+            ``(n, nmode)`` (NaN pads a body with fewer), with its time in ``relaxation_time``. The Love number of the body
+            is then k(s) = k2_elastic + sum of k2_mode / (1 + s relaxation_time), the form of any linear viscoelastic
+            body, such as the layered Maxwell models of Gevorgyan, Matsuyama & Ragazzo (2023, MNRAS 523, 1822). One mode
+            is the Maxwell body of ``k2_fluid`` and ``relaxation_time``.
+        friction_yield : float or array-like of float, optional
+            The yield of each mode of ``k2_mode`` that slips by friction instead of relaxing, ``(nmode,)`` for one body
+            or ``(n, nmode)``, zero for a mode that relaxes; such a mode has no ``relaxation_time``. It is a spring in
+            series with a slider (a Jenkins element): it holds while its share ``k2_mode / k2_fluid`` of the equilibrium
+            figure departs from it by less than its yield, a size of the inertia tensor per mass times radius squared
+            (Frobenius norm), and slides with it beyond that. The energy it takes does not depend on the frequency of the
+            tide, and grows with its amplitude, as the granular friction in a rubble pile (Nimmo & Matsuyama 2019, Icarus
+            321, 715); modes with a spread of yields make an Iwan model. A tide that sweeps less than the yield, such as
+            a small libration, is not damped by it. Such a mode starts at the mean tide.
+        rheology : str, optional
+            A preset for the response of a body whose figure responds, in place of ``k2_elastic``, ``k2_mode`` and
+            ``relaxation_time`` (``swiftest.rheology.rubble_pile_modes``). ``"rubble_pile"`` has the elastic Love number
+            k2 = 1e-5 (R / 1 km) of Goldreich & Sari (2009, ApJ 691, 54) and the Q / k2 = 3e5 (R / 1 km) of binary
+            asteroids (Nimmo & Matsuyama 2019, Eq. 8), flat over ``tidal_band``; ``"rubble_pile_excited"`` has the
+            Q / k2 = 50 of a secondary in an excited spin state (Burnett et al. 2026, arXiv 2410.09266). It needs the
+            body's ``radius``, and its ``rot`` unless ``tidal_band`` is given.
+        q_over_k2 : float or array-like of float, optional
+            Q / k2 of a ``rheology`` preset in place of its own.
+        tidal_band : (2) or (n,2) array-like of float, optional
+            The shortest and longest forcing periods over which a ``rheology`` preset has a flat Q, in simulation time
+            units. Default from 0.1 to 10 times the spin period.
+        core_inertia : float or array-like of float, optional
+            Moment of inertia of a spherical fluid core of a body with an attitude whose figure responds, the central body
+            included, per mass times radius squared. The core turns on its own inside the mantle, which alone rotates as a rigid body with the moments
+            ``Ip`` less this, and the two are coupled by friction at their boundary (Ragazzo et al. 2022, CeMDA 134, 10).
+            Default 0, no core.
+        core_friction : float or array-like of float, optional
+            Friction coefficient k_c of the core-mantle boundary per mass times radius squared, in inverse simulation time
+            units: the torque on the core is k_c (w_mantle - w_core). Lunar laser ranging gives the Moon's as K / C times
+            its C / (M R^2) (Williams et al. 2001, JGR 106, 27933). Default 0.
+        core_rot : (3) or (n,3) array-like of float, optional
+            Angular velocity of the core in the inertial frame, in degrees per simulation time unit. By default it starts
+            turning with the mantle.
+        frozen_inertia : (3,3) or (n,3,3) array-like of float, optional
+            Frozen (fossil) part of the inertia tensor of such a body, per mass times radius squared, in its body frame.
+            By default it is worked out at the start as the observed tensor (from ``Ip`` and ``c_lm``) less its
+            response in the steady state of its spin and orbit, which for a body in synchronous rotation such as the Moon
+            holds the mean tide in its frame. NaN leaves it so.
         luminosity : float or array-like of float, optional
             Luminosity of a massive body or the central body, in system units (MU DU**2 / TU**3). A body with a
             positive luminosity is a light source for the radiation forces, which take its position and radius from the
@@ -5858,6 +6500,7 @@ class Simulation:
         if "c_lm" in dsmod and "c_lm" in dsnew:
             coords = {dim: np.union1d(dsnew[dim], dsmod[dim]) for dim in ("l", "m")}
             dsnew = dsnew.reindex(coords)
+        dsnew, dsmod = _union_relaxation_modes(dsnew, dsmod)
         dsnew.update(dsmod)
         if self.param["YARKOVSKY"]:
             self._check_yarkovsky_properties(dsnew)
@@ -6021,6 +6664,7 @@ class Simulation:
                     coords = {dim: np.union1d(self.init_cond[dim], dsnew[dim]) for dim in ("l", "m")}
                     self.init_cond = self.init_cond.reindex(coords)
                     dsnew = dsnew.reindex(coords)
+                self.init_cond, dsnew = _union_relaxation_modes(self.init_cond, dsnew)
 
                 times = [t for t in dsnew.coords["time"].values if t in self.init_cond.coords["time"].values]
                 if times:
@@ -6102,17 +6746,28 @@ class Simulation:
             raise FileNotFoundError(f"Parameter file {param_file} not found.")
 
         if codename == "Swiftest":
+            # A unit's name comes from the file or from its factor, never from the units this object had before
+            base = {key: value for key, value in self.param.items() if key not in ("MU_NAME", "DU_NAME", "TU_NAME", "COMPOSITION")}
             if _is_yaml_name(param_file):
-                self.param = io.read_yaml_param(param_file, self.param, verbose=verbose)
+                self.param = io.read_yaml_param(param_file, base, verbose=verbose)
             else:
                 self._warn_classic_param_file(param_file)
-                self.param = io.read_swiftest_param(param_file, self.param, verbose=verbose)
+                self.param = io.read_swiftest_param(param_file, base, verbose=verbose)
         elif codename == "Swifter":
             self.param = io.read_swifter_param(param_file, verbose=verbose)
         elif codename == "Swift":
             self.param = io.read_swift_param(param_file, verbose=verbose)
         else:
             raise ValueError(_invalid_choice("code name", codename, ["Swiftest", "Swifter", "Swift"]))
+
+        # The explicit Python selection takes precedence, as on the command line.
+        saved_integrator = self.param.pop("INTEGRATOR", None)
+        if saved_integrator and not self._integrator_explicit:
+            if "COMPOSITION" in self.param and extensions.normalize_integrator_name(saved_integrator) != "tu4":
+                raise ValueError("composition requires integrator='tu'")
+            self.integrator = saved_integrator
+        if self.integrator == "tu4":
+            self.param.setdefault("COMPOSITION", "PEFRL")
 
         # Set all the Simulation parameters based on values retrieved from the parameter file
         param_to_argument = self._param_to_argument
@@ -6282,6 +6937,7 @@ class Simulation:
                 param.pop("PL_IN", None)
                 param.pop("TP_IN", None)
             if codename == "Swiftest" and _is_yaml_name(param_file):
+                param["INTEGRATOR"] = "TU" if self.integrator == "tu4" else self.integrator.upper()
                 io.write_yaml_param(param, self.simdir / param_file)
             else:
                 if codename == "Swiftest":
@@ -6503,6 +7159,9 @@ class Simulation:
                     meta_integ = extensions.python_integrator_name(meta_integ) or meta_integ
                     if meta_integ in extensions.integrator_names():
                         self.integrator = meta_integ
+                        if meta_integ == "tu4" and not (self.simdir / self.param_file).exists():
+                            self.param["GR"] = self._arrow_store.metadata.get("lgr", False)
+                            self.set_parameter(composition=self._arrow_store.metadata.get("composition", "PEFRL"))
                 self._data = _held()
                 self._collisions = _held()
                 self._encounters = _held()
@@ -6764,6 +7423,9 @@ class Simulation:
             "rot",
             "rotphase",
             "Ip",
+            "attitude",
+            "frozen_inertia",
+            "deformation",
             "id",
             "particle_type",
             "status",
@@ -6778,6 +7440,14 @@ class Simulation:
             "heat_capacity",
             "k2",
             "tidal_time_lag",
+            "k2_fluid",
+            "k2_elastic",
+            "relaxation_time",
+            "k2_mode",
+            "friction_yield",
+            "core_inertia",
+            "core_friction",
+            "core_rot",
             "Q",
             "luminosity",
             *extensions.pl_state_columns(),
@@ -6886,7 +7556,7 @@ class Simulation:
         if param_is_own and codename == "Swiftest" and self.param.get("EXT_PERT_DIR"):
             if not self.simdir.exists():
                 self.simdir.mkdir(parents=True, exist_ok=True)
-            self._write_external_perturbers(verbose=verbose, clean=False)
+            self._write_external_perturbers(verbose=verbose)
         # A copy, so that saving never changes the caller's dictionary
         param = dict(self.param if param is None else param)
 
@@ -6922,7 +7592,7 @@ class Simulation:
                     ring_ds=ring_to_write,
                     verbose=verbose,
                 )
-                if self._is_ringmoons_integrator:
+                if self._uses_ringmoons:
                     # The ring is stored in the initial conditions dataset
                     param["RING_FILE"] = str(param["NC_IN"])
                     if param_is_own:
@@ -6949,7 +7619,7 @@ class Simulation:
                 **kwargs,
             )
 
-        if self._is_ringmoons_integrator and len(self.ring) > 1 and not is_arrow_type(self.param["IN_TYPE"]):
+        if self._uses_ringmoons and len(self.ring) > 1 and not is_arrow_type(self.param["IN_TYPE"]):
             io.swiftest_xr2infile(
                 ds=self.ring, param=param, in_type=self.param["IN_TYPE"], infile_name=self._legacy_ring_file, verbose=verbose
             )
@@ -6963,6 +7633,14 @@ class Simulation:
         ds = self._init_cond
         if "c_lm" in ds and ds["c_lm"].isnull().all():  # no body has a gravity field any more
             self.init_cond = ds.drop_vars(["c_lm", "sign", "l", "m"], errors="ignore")
+            ds = self._init_cond
+        # Bodies with an attitude rotate as rigid bodies, which the solver is told by RIGID_ROTATION
+        rigid = "attitude" in ds and bool(np.isfinite(ds["attitude"].values).all(axis=-1).any())
+        if "attitude" in ds and not rigid:
+            self.init_cond = ds.drop_vars(["attitude", "quaternion"], errors="ignore")
+        if rigid and not self.param.get("ROTATION", False):
+            raise ValueError("Bodies with an attitude need rotation: set rotation=True")
+        self.param["RIGID_ROTATION"] = rigid
         if not getattr(self, "_autosave_enabled", False):
             return
         if self.codename == "Swift":
@@ -7126,22 +7804,23 @@ class Simulation:
             return self._encounters
         if kind == "ring":
             return self._ring
-        raise ValueError(
-            f"Unknown dataset kind {kind!r}; expected 'data', 'collisions', 'encounters', 'ring', or 'perturbers'."
-        )
+        raise ValueError(f"Unknown dataset kind {kind!r}; expected 'data', 'collisions', 'encounters', 'ring', or 'perturbers'.")
 
     def _name_perturbers(self, ds: xr.Dataset) -> xr.Dataset:
         """Name the external perturbers in ``ds`` as the perturber simulation names them, where it can be read."""
         if "id" not in ds:
             return ds
-        child = self.external_perturbers
-        store = getattr(child, "_arrow_store", None) if child is not None else None
-        if store is None:
-            return ds
-        bodies = store.bodies
-        if len(bodies) == 0:
-            return ds
-        lookup = {int(i): str(n).strip() for i, n in zip(ak.to_list(bodies["id"]), ak.to_list(bodies["name"]), strict=True)}
+        levels = self._perturber_levels()
+        lookup = {}
+        for depth, level in enumerate(levels):
+            store = level._arrow_store
+            if store is None or not len(store.bodies):
+                continue
+            bodies = store.bodies
+            for i, name in zip(ak.to_list(bodies["id"]), ak.to_list(bodies["name"]), strict=True):
+                # Match inherit_direct in swiftest_ext_pert.f90. Local ids stay unchanged.
+                key = int(i) if depth == 0 else -(int(i) * (len(levels) - 1) + depth)
+                lookup[key] = str(name).strip()
         names = [lookup.get(int(i), str(n)) for i, n in zip(ds["id"].values, ds["name"].values, strict=True)]
         return ds.assign_coords(name=np.asarray(names, dtype=str))
 
@@ -7204,6 +7883,144 @@ class Simulation:
                 f"tstop (and dt, to change direction)"
             )
 
+    def replay_encounter(
+        self,
+        encounter: int | None = None,
+        *,
+        time: float | None = None,
+        simdir: os.PathLike | str | None = None,
+        encounter_save: Literal["TRAJECTORY", "BOTH"] = "BOTH",
+        overwrite: bool = False,
+        **kwargs: Any,
+    ) -> Simulation:
+        """
+        Integrate through an encounter again, in detail, from the output frame before it.
+
+        A run that saves only the closest approach of each encounter (``encounter_save="CLOSEST"``) stays small, and this
+        gives the detail of the encounters that need it afterwards. A copy of the run, in its own directory, restarts from
+        the last output frame before the encounter and runs to the next frame of the original, with a frame every step
+        and the encounter trajectories saved. A restart reproduces the run exactly, so the replay ends on the original's
+        next frame bit for bit; a warning says so if it does not. The replay holds the encountering bodies at every
+        substep (``encounter_log.trajectory``) and the whole system at every step across the encounter (``frames``).
+
+        Parameters
+        ----------
+        encounter : int, optional
+            The row of the encounter in ``encounter_log.closest``.
+        time : float, optional
+            A time to replay through instead, in the run's time units: the run is replayed from the last frame at or
+            before it.
+        simdir : path-like, optional
+            Where to put the replay. The default is ``<simdir>_replays/frame_<n>`` beside the simulation directory, with
+            ``n`` the frame it starts from.
+        encounter_save : {"BOTH", "TRAJECTORY"}, default "BOTH"
+            The encounter records the replay saves.
+        overwrite : bool, default False
+            Replace a replay already in ``simdir``.
+        **kwargs : Any
+            ``verbose``.
+
+        Returns
+        -------
+        Simulation
+            The replay, with its output read.
+
+        Raises
+        ------
+        ValueError
+            If neither or both of `encounter` and `time` are given, the run has external perturbers, or the time is
+            outside the run.
+        IndexError
+            If there is no such encounter.
+        FileExistsError
+            If `simdir` holds a replay and `overwrite` is false.
+
+        Notes
+        -----
+        The replay matches the original only if it runs the same way: the same version of the solver, no parameters
+        changed in the copy, and, where the summation order depends on them, the same number of OpenMP threads.
+        A run that used Coarrays is replayed by the serial solver, so its test particles may differ in the last bits.
+        """
+        verbose = kwargs.pop("verbose", self.verbose)
+        _reject_unknown_kwargs("replay_encounter", kwargs, ["verbose"])
+        if (encounter is None) == (time is None):
+            raise ValueError("Give either encounter (a row of encounter_log.closest) or time, not both or neither")
+        if self.param.get("EXT_PERT_DIR"):
+            raise ValueError("A run with external perturbers restarts only from its last frame, so it cannot be replayed")
+        encounter_save = str(encounter_save).upper()
+        if encounter_save not in ("TRAJECTORY", "BOTH"):
+            raise ValueError(f"encounter_save must be TRAJECTORY or BOTH, not {encounter_save!r}")
+
+        store = self._require_arrow_store()
+        if encounter is not None:
+            closest = self.encounter_log.closest
+            if not -len(closest) <= int(encounter) < len(closest):
+                raise IndexError(f"Encounter {encounter} is out of range: the run saved {len(closest)} closest approaches")
+            t_enc = float(closest.time[int(encounter)])
+        else:
+            t_enc = float(time)  # type: ignore[arg-type]
+
+        nframes = int(store.nframes)
+        times = np.array([store.frame_time(i) for i in range(nframes)])
+        direction = 1.0 if self.param.get("DT", 1.0) > 0 else -1.0
+        before = np.nonzero((times - t_enc) * direction <= 0.0)[0]
+        tstop = self.param.get("TSTOP")
+        if before.size == 0 or (nframes > 0 and (t_enc - times[-1]) * direction > 0 and (tstop - t_enc) * direction < 0):
+            raise ValueError(f"t = {t_enc:.15g} {self.TU_name} is outside the run, from {times[0]:.15g} to {tstop:.15g}")
+        frame = int(before[-1])
+        t_end = float(times[frame + 1]) if frame + 1 < nframes else float(tstop)
+
+        dest = Path(simdir) if simdir is not None else Path(f"{self.simdir}_replays") / f"frame_{frame}"
+        dest = dest.resolve()
+        if dest == self.simdir.resolve():
+            raise ValueError("The replay needs its own directory, not the simulation's")
+        if dest.exists():
+            if not overwrite:
+                raise FileExistsError(f"{dest} exists: pass overwrite=True to replace it, or another simdir")
+            shutil.rmtree(dest)
+
+        # The replay saves its own encounters, and the original's may be large
+        bin_out = str(self.param.get("BIN_OUT", "data.swiftest"))
+
+        def skip(directory: str, names: list[str]) -> list[str]:
+            if Path(directory).name == bin_out:
+                return [n for n in names if n.startswith(("closest_encounters", "encounter_"))]
+            if Path(directory).resolve() == self.simdir.resolve():
+                return [n for n in names if n == "swiftest.log"]
+            return []
+
+        shutil.copytree(self.simdir, dest, ignore=skip)
+        version = store.metadata.get("swiftest_version")
+        _log.info(
+            f"Replaying the run from frame {frame} (t = {times[frame]:.15g}) to t = {t_end:.15g} {self.TU_name} in {dest}",
+            verbose,
+        )
+
+        replay = Simulation(simdir=str(dest), read_data=True, verbose=False)
+        settings = {"tstop": t_end, "istep_out": 1, "encounter_save": encounter_save, "verbose": verbose}
+        if frame == 0:
+            # A run starts from its first frame, so it runs again from the initial conditions
+            replay.run(restart=False, tstart=float(times[0]), **settings)
+        else:
+            replay.run(restart_from=frame, **settings)
+        replay = Simulation(simdir=str(dest), read_data=True, verbose=False)
+
+        if frame + 1 < nframes:
+            original, replayed = self._output_frame(frame + 1), replay._output_frame(-1)
+            differ = [name for name in ("rh", "vh") if not _frames_identical(original, replayed, name)]
+            if differ:
+                from . import __version__
+
+                cause = ""
+                if version and version != __version__:
+                    cause = f" The run was made with Swiftest {version}, and this is {__version__}."
+                _warn.warn(
+                    f"The replay does not end on the original's frame {frame + 1}: {' and '.join(differ)} differ. The run "
+                    f"did not go the same way, so the replay shows an encounter like the original's, not the same "
+                    f"one.{cause} See the notes of replay_encounter."
+                )
+        return replay
+
     @property
     def is_legacy_format(self) -> bool:
         """
@@ -7263,6 +8080,8 @@ class Simulation:
 
     def close(self) -> None:
         """Close any open Arrow IPC memory maps and NetCDF file handles on this Simulation."""
+        if self._external_perturbers is not None:
+            self._external_perturbers.close()
         self._close_arrow_store()
         for attr in ("_data", "_init_cond", "_encounters", "_collisions", "_ring"):
             ds = getattr(self, attr, None)
@@ -7324,13 +8143,13 @@ class Simulation:
                     simdir.rmdir()
             self.init_cond = _held()
             self._data = _held()
-            if self._is_ringmoons_integrator:
+            if self._uses_ringmoons:
                 self.ring = _held()
             return
         else:
             self.init_cond.load()
             self.init_cond.close()
-            if self._is_ringmoons_integrator:
+            if self._uses_ringmoons:
                 self.ring.load()
                 self.ring.close()
 
@@ -7363,10 +8182,17 @@ class Simulation:
                 names.add(os.fspath(value))
         return names
 
-    def _simulation_child_dirs(self) -> set[str]:
-        """Directories inside ``simdir`` that hold child simulations (the external perturbers)."""
-        value = self.param.get("EXT_PERT_DIR")
-        return {os.fspath(value)} if value else set()
+    def _simulation_child_dirs(self) -> list[str]:
+        """Relative directory names along the chain, stopping at any symlink."""
+        dirs = []
+        level = self
+        while level is not None and level.param.get("EXT_PERT_DIR"):
+            name = _fsutil.validate_relative_name(level.param["EXT_PERT_DIR"], "EXT_PERT_DIR")
+            if (level.simdir / name).is_symlink():
+                break
+            dirs.append(name)
+            level = level.external_perturbers
+        return dirs
 
     def _set_central_body(
         self,
@@ -7452,8 +8278,12 @@ class Simulation:
         if recompute_el:
             self.init_cond = self.init_cond.swiftest.xv2el()
 
-        radius = cbda.radius.isel(time=0) if "time" in cbda.radius.dims else cbda.radius
-        self._set_rmin_from_central_body(float(radius.item()), verbose=verbose)
+        # A point mass with close-encounter checking disabled has no radius column.
+        radius = 0.0
+        if "radius" in cbda:
+            value = cbda.radius.isel(time=0) if "time" in cbda.radius.dims else cbda.radius
+            radius = float(value.item())
+        self._set_rmin_from_central_body(radius, verbose=verbose)
 
         return
 
@@ -7886,12 +8716,18 @@ class Simulation:
         return
 
     @property
+    def composition(self) -> str | None:
+        """The active T+U composition, or None for an integrator without a composition."""
+        return self.param.get("COMPOSITION")
+
+    @property
     def integrator(self) -> str:
         """
         str: The name of the integrator used in the simulation. The built-in integrators are "symba" (SyMBA), "rmvs"
-        (Regularized Mixed Variable Symplectic), "whm" (Wisdom-Holman Method), "helio" (Democratic Heliocentric),
-        "ringmoons" and "ringmoons-symba" (SyMBA with a Ringmoons ring and seeds), "tu4" (T+U 4th order) and "ias15"
-        (IAS15). Integrators registered with :func:`swiftest.extensions.register_integrator` are accepted as well.
+        (Regularized Mixed Variable Symplectic), "whm" (Wisdom-Holman Method), "helio" (Democratic Heliocentric), "tu" (also "tu4")
+        (T+U 4th order) and "ias15" (IAS15). Integrators registered with
+        :func:`swiftest.extensions.register_integrator` are accepted as well. Setting "ringmoons" or "ringmoons-symba"
+        sets "symba" with ``ringmoons=True``, and ``ringmoons_conversions`` False or True.
         """
         return self._integrator
 
@@ -7905,8 +8741,20 @@ class Simulation:
         if value not in valid_integrator:
             raise ValueError(_invalid_choice("integrator", value, list(valid_integrator)))
 
+        # "ringmoons" and "ringmoons-symba" are SyMBA with the Ringmoons add-on, without and with conversions between
+        # seeds and SyMBA bodies
+        if value in constants.RINGMOONS_ALIASES:
+            if getattr(self, "_param", None) is not None:
+                self.param["RINGMOONS"] = True
+                self.param["RINGMOONS_CONVERSIONS"] = constants.RINGMOONS_ALIASES[value]
+            value = "symba"
+
         self._integrator = value
         if getattr(self, "_param", None):
+            if value == "tu4":
+                self.param.setdefault("COMPOSITION", "PEFRL")
+            else:
+                self.param.pop("COMPOSITION", None)
             self._apply_parameter_rules()
         return
 
@@ -7927,12 +8775,21 @@ class Simulation:
         return self.integrator in extensions.symba_family()
 
     @property
+    def _symba_plpl_active(self) -> bool:
+        """
+        bool: True if this integrator acts as SyMBA with massive-body close encounters enabled.
+        """
+        return self._acts_as_symba and bool(getattr(self, "_param", None) is None or self.param.get("CHK_PLPL", True))
+
+    @property
     def _resolves_collisions(self) -> bool:
         """
         bool: True if the integrator can bounce or fragment colliding bodies. The solver merges every collision for the
         other integrators, whatever collision model is set.
         """
-        return self._in_symba_family or self.integrator == "ias15"
+        return (self._in_symba_family and bool(getattr(self, "_param", None) is None or self.param.get("CHK_PLPL", True))) or (
+            self.integrator == "ias15"
+        )
 
     @staticmethod
     def _choice(name: str, value: Any, choices: Sequence[str]) -> str:
@@ -7956,11 +8813,12 @@ class Simulation:
         return "ringbin" in getattr(self, "_ring", _held()).dims
 
     @property
-    def _is_ringmoons_integrator(self) -> bool:
+    def _uses_ringmoons(self) -> bool:
         """
-        bool: True if the integrator is one of the Ringmoons variants ("ringmoons" or "ringmoons-symba"), which carry a ring and seeds.
+        bool: True if the Ringmoons add-on, with its ring and seeds, rides on the system (``ringmoons=True``, which the
+        integrator names "ringmoons" and "ringmoons-symba" set, with SyMBA).
         """
-        return self.integrator in ("ringmoons", "ringmoons-symba")
+        return bool(getattr(self, "_param", None) and self.param.get("RINGMOONS", False))
 
     @property
     def codename(self) -> str:

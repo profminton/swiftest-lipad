@@ -12,6 +12,7 @@ submodule(swiftest) s_swiftest_driver
    ! built without OpenMP too
    use omp_tuning, only: omp_tuning_calibrate, omp_tuning_max_threads, omp_tuning_fork_cost, omp_tuning_pair_cost, &
                          omp_tuning_report
+   use swiftest_arrow_store, only: swiftest_arrow_read_step_grid
 contains
 
    module subroutine swiftest_driver(integrator, param_file_name, display_style)
@@ -67,8 +68,7 @@ contains
       if (param%lcoarray .or. (this_image() == 1)) then
 #endif
 
-      associate(t0       => param%t0, &
-         tstart          => param%tstart, &
+      associate(tstart          => param%tstart, &
          dt              => param%dt, &
          tstop           => param%tstop, &
          iloop           => param%iloop, &
@@ -83,9 +83,17 @@ contains
          ltstretch       => param%ltstretch, &
          display_unit    => param%display_unit)
 
-         ! Set up loop and output cadence variables
-         nloops = ceiling((tstop - t0) / dt, kind=I8B)
-         istart =  ceiling((tstart - t0) / dt + 1.0_DP, kind=I8B)
+         ! Set up loop and output cadence variables. The steps are on a grid from param%tgrid, which is T0 unless a restart
+         ! changed the step
+         call swiftest_arrow_read_step_grid(param%nc_in, param)
+         nloops = swiftest_util_nsteps(param%tgrid, tstop, dt)
+         if (param%lrestart) then
+            ! A stored frame is on the step grid. Roundoff just above an integer
+            ! must not skip a step and shift every nested interpolation interval.
+            istart = nint((tstart - param%tgrid) / dt, kind=I8B) + 1
+         else
+            istart = ceiling((tstart - param%tgrid) / dt + 1.0_DP, kind=I8B)
+         end if
          iloop = istart - 1
          iout = 0
          idump = 0
@@ -122,8 +130,10 @@ contains
          call nbody_system%initialize_addons(system_history, param)
          call swiftest_io_check_backward(param, param%display_unit)
          if (param%ltides) call swiftest_tides_validate(nbody_system, param)
-         nbody_system%t = t0 + iloop * dt
+         nbody_system%t = param%tgrid + iloop * dt
          if (param%lext_pert) call swiftest_ext_pert_setup(ext_pert_child, nbody_system, param)
+         ! The figures that respond start once the external perturbers that raise tides on them are set up
+         call swiftest_figure_start(nbody_system, param)
          if (param%lyarkovsky_schach) call swiftest_radiation_check_eclipse_sources(nbody_system, param)
          if (param%lradiation .or. param%lyarkovsky) call swiftest_radiation_check_sources(nbody_system, param)
          ! Set up the thermal states that the initial conditions do not have, at the start time

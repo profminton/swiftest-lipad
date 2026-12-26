@@ -33,11 +33,11 @@ Each dataset directory is self-contained and consists of self-framing Arrow IPC 
    * - ``frames.arrows``
      - One row per output frame: ``time``, ``npl``, ``ntp``, row offsets, and central-body state (``cb_*``, including ``cb_density``). State only; the conservation diagnostics are in the two files below.
    * - ``conservation.arrows``
-     - Written when ``ENERGY = T``. One row per output frame, keyed by ``frame_id``: kinetic, potential, binding and total energy (``KE_orbit``, ``KE_rot``, ``PE``, ``BE``, ``TE``), the energy ledgers ``E_collisions`` and ``E_untracked``, the mass totals ``GMescape`` and ``GMbodies``, and the angular momentum vectors ``L_orbit``, ``L_rot`` and ``L_escape``.
+     - Written when ``ENERGY = T``. One row per output frame, keyed by ``frame_id``: kinetic, potential, binding and total energy (``KE_orbit``, ``KE_rot``, ``PE``, ``BE``, ``TE``), the energy ledgers ``E_collisions`` and ``E_untracked``, the mass totals ``GMescape`` and ``GMbodies``, and the angular momentum vectors ``L_orbit``, ``L_rot`` and ``L_escape``, and ``dE_numerical`` and ``dE_modeled``, the change of ``TE`` since the start split into numerical error and the change made by modeled sources and sinks (the log's ``dE_num`` and ``dE_mod`` times ``|E0|``). These two leave out the central body's spin energy at the start, which ``TE`` and ``KE_rot`` hold and which, for a spinning planet, can be millions of times the orbital energy and swamp small changes in ``TE``. A run with external perturbers also has ``PE_external_perturbers``, the potential energy in their field: it is part of ``TE`` but not of ``PE``, which is the system's own, and the ``external_perturbers`` ledger entry books its change with the perturbers' motion.
    * - ``ledger.arrows``
      - Written when ``ENERGY = T``. Long format, one row per output frame per non-conservative process (for example ``yarkovsky``, ``user_force`` or ``discards``): ``frame_id``, ``time``, ``name``, and the cumulative energy ``E``, angular momentum ``L`` and mass ``GM`` that process has added to the system.
    * - ``run_state.arrows``
-     - One row per output frame, keyed by ``frame_id``: what a restart from that frame needs beyond the bodies' state, namely ``firstkick``, ``firstenergy`` and the state of the random number generator (``rng_state``, so a restarted Fraggle run draws the same fragments).
+     - One row per output frame, keyed by ``frame_id``: what a restart from that frame needs beyond the bodies' state, namely ``firstkick``, ``firstenergy``, the state of the random number generator (``rng_state``, so a restarted Fraggle run draws the same fragments), and the step ``dt`` and the origin ``tgrid`` of the grid of steps it was on (step *n* ends at ``tgrid + n dt``). A restart with the same step goes on on that grid; one with another step starts its grid at the restart time. Output written before ``dt`` and ``tgrid`` were recorded lacks them, and its grid starts at ``T0``.
    * - ``param.resolved.in``
      - The parameters the latest run segment was made with, every default filled in, as the solver read them. A record of the run, not an input.
    * - ``bodies.arrows``
@@ -172,6 +172,24 @@ materializing a dense ``(name, time)`` grid, optionally splicing in encounter-su
 .. code-block:: python
 
    earth_traj = sim.trajectory("Earth", include_encounters=True)
+
+Replaying an encounter
+======================
+
+Saving trajectories (``encounter_save="TRAJECTORY"`` or ``"BOTH"``) records the encountering bodies at every substep of
+every recursion level, which near an impact is millions of snapshots in a few steps. A run that saves only the closest
+approaches (``encounter_save="CLOSEST"``) stays small, and :meth:`Simulation.replay_encounter` gives the detail of the
+encounters that need it afterwards. It copies the run to its own directory, restarts it from the last output frame before
+the encounter, and runs to the original's next frame with a frame every step and the trajectories saved:
+
+.. code-block:: python
+
+   replay = sim.replay_encounter(3)        # row 3 of sim.encounter_log.closest
+   replay.encounter_log.trajectory         # the encountering bodies through every substep
+   replay.frames                           # the whole system at every step across the encounter
+
+A restart reproduces the run exactly, so the replay ends on the original's next frame bit for bit, and a warning says so
+if it does not: the solver version, a parameter, or the number of threads differs from the original run's.
 
 For ``SyMBA + Fraggle`` fragmentation runs, Swiftest preserves survivor IDs for both the target and
 Hit-and-Run Disruption runner largest remnant and tracks every fragment's ``parent_id``, ``origin_collision_id``,

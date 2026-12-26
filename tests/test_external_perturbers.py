@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from scipy.integrate import solve_ivp
-from swiftest.core import driver, el2xv, ext_pert_tidal
+from swiftest.core import accel_total, driver, el2xv, ext_pert_tidal
 
 import swiftest
 
@@ -253,21 +253,39 @@ def test_default_step_multiplier(tmp_path):
     assert (Path(sim.simdir) / "external_perturbers" / "swiftest.log").is_file()
 
 
-def test_ledger_books_perturber_work(tmp_path):
+def _ledger_closure(sim: swiftest.Simulation) -> np.ndarray:
+    """The change of the total energy less every ledger entry, relative to the orbital energy: the integration error."""
+    cons = sim.conservation
+    E_led, _ = _total_ledger(sim)
+    TE = np.asarray(cons["TE"])
+    e_orb = abs(float(np.asarray(cons["KE_orbit"])[0] + np.asarray(cons["PE"])[0]))
+    return np.abs(TE - TE[0] - E_led) / e_orb
+
+
+def test_ledger_books_perturber_potential(tmp_path):
     """
-    The external_perturbers ledger entry accounts for the energy and angular momentum the perturbers put into the
-    satellite system, leaving only integration error.
+    The potential energy in the perturbers' field is part of the total energy, kept in a column of its own, and the
+    external_perturbers ledger entry books its change with the perturbers' motion (#288). The total energy less the
+    ledger then changes only by integration error, which falls as the square of the step; the ledger also books the
+    angular momentum the perturbers put in.
     """
     sim = _make_simulation(tmp_path / "sim", integrator="symba", tstop=50.0)
     sim.run()
     assert "external_perturbers" in set(sim.ledger.name.to_list())
     led = sim.ledger[sim.ledger.name == "external_perturbers"]
     cons = sim.conservation
-    e_orb = np.asarray(cons["KE_orbit"]) + np.asarray(cons["PE"])
-    de = e_orb - e_orb[0]
-    scale = abs(e_orb[0])
-    assert np.max(np.abs(de)) / scale > 1e-7, "the perturbers' work is too small to test the ledger"
-    assert np.max(np.abs(de - np.asarray(led.E))) / scale < 1e-9
+    pe_ext = np.asarray(cons["PE_external_perturbers"])
+    TE = np.asarray(cons["KE_orbit"]) + np.asarray(cons["KE_rot"]) + np.asarray(cons["PE"]) + pe_ext + np.asarray(cons["BE"])
+    assert np.asarray(cons["TE"]) == pytest.approx(TE, rel=1e-14)
+    scale = abs(float(np.asarray(cons["KE_orbit"])[0] + np.asarray(cons["PE"])[0]))
+    assert np.max(np.abs(pe_ext - pe_ext[0])) / scale > 1e-8, "the perturbers' field is too weak to test the ledger"
+    assert np.max(np.abs(np.asarray(led.E))) / scale > 1e-8, "the perturbers move too little to test the ledger"
+    err = np.max(_ledger_closure(sim))
+    assert err < 2e-9
+
+    sim2 = _make_simulation(tmp_path / "half", integrator="symba", tstop=50.0, dt=DT / 2)
+    sim2.run()
+    assert err / np.max(_ledger_closure(sim2)) > 3.0
 
     L = np.array([[v.x, v.y, v.z] for v in cons["L_orbit"]])
     L_led = np.array([[v.x, v.y, v.z] for v in led.L])
@@ -315,33 +333,40 @@ def test_ledger_closes_with_oblate_spinning_central_body(tmp_path, integrator):
 @pytest.mark.parametrize("oblate", [True, False], ids=["oblate", "point"])
 def test_ledger_does_not_drift(tmp_path, monkeypatch, integrator, lfast, oblate):
     """
-    Over thousands of steps and many output frames, the ledger stays with the energy the perturbers put in, to the
-    integrator's own error, on the small-system fast path and on the normal path (#279). An oblate Mars spins upright on
-    an orbit in the reference plane, with Deimos in it too, so the Sun's torque on its figure is only rounding: booked as
-    a difference of rotational energies, that rounding added the same last bit at every step. A point-mass Mars that
-    does not rotate lets each step's first kick reuse the accelerations of the last step's end, so the fast path has to
-    carry the perturbers' part of them from one stretch of steps to the next.
+    Over thousands of steps and many output frames, the total energy less the ledger changes only by the integrator's
+    own error, on the small-system fast path and on the normal path (#279, #288): it stays bounded, and halving the step
+    divides it by four. With the step a twentieth of Deimos's period, that error is a few parts in 1e7 of the orbital
+    energy, from the splitting of the Sun's tidal field. An oblate Mars spins upright on an orbit in the reference
+    plane, with Deimos in it too, so the Sun's torque on its figure is only rounding. A point-mass Mars that does not
+    rotate lets each step's first kick reuse the accelerations of the last step's end, so the fast path has to carry
+    the perturbers' part of them, and the rate of change of their potential, from one stretch of steps to the next.
     """
     monkeypatch.setenv("SWIFTEST_FAST_PATH", "1" if lfast else "0")
-    dt = 1.26244 / 20  # a twentieth of Deimos's period
-    sim = swiftest.Simulation(simdir=tmp_path / "sim", integrator=integrator, MU="Msun", DU="AU", TU="d", tstop=730.0,
-                              dt=dt, tstep_out=10.0, rotation=oblate, compute_conservation_values=True,
-                              verbose=False)  # fmt: skip
-    if oblate:
-        sim.add_body(name="Mars", mass=MARS_M, radius=R_MARS, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0],
-                     j2rp2=J2 * R_MARS**2, rot=[0.0, 0.0, 360.0 / P_ROT], Ip=[C_MARS, C_MARS, C_MARS])  # fmt: skip
-    else:
-        sim.add_body(name="Mars", mass=MARS_M, radius=R_MARS, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
-    sim.add_body(name="Deimos", mass=DEIMOS_M, radius=6.2e3 / AU, a=23463e3 / AU, e=0.0003, inc=0.0, capom=0.0,
-                 omega=50, capm=60)  # fmt: skip
-    _add_sun(sim, step_multiplier=10)
-    sim.run()
+
+    def run(name: str, nsplit: int) -> swiftest.Simulation:
+        dt = 1.26244 / 20 / nsplit  # a twentieth of Deimos's period, or a fraction of it
+        sim = swiftest.Simulation(simdir=tmp_path / name, integrator=integrator, MU="Msun", DU="AU", TU="d",
+                                  tstop=730.0, dt=dt, tstep_out=10.0, rotation=oblate,
+                                  compute_conservation_values=True, verbose=False)  # fmt: skip
+        if oblate:
+            sim.add_body(name="Mars", mass=MARS_M, radius=R_MARS, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0],
+                         j2rp2=J2 * R_MARS**2, rot=[0.0, 0.0, 360.0 / P_ROT], Ip=[C_MARS, C_MARS, C_MARS])  # fmt: skip
+        else:
+            sim.add_body(name="Mars", mass=MARS_M, radius=R_MARS, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+        sim.add_body(name="Deimos", mass=DEIMOS_M, radius=6.2e3 / AU, a=23463e3 / AU, e=0.0003, inc=0.0, capom=0.0,
+                     omega=50, capm=60)  # fmt: skip
+        _add_sun(sim, step_multiplier=10 * nsplit)
+        sim.run()
+        return sim
+
+    sim = run("sim", 1)
     cons = sim.conservation
     E_led, L_led = _total_ledger(sim)
-    TE = np.asarray(cons["TE"])
     e_orb = abs(float(np.asarray(cons["KE_orbit"])[0] + np.asarray(cons["PE"])[0]))
-    assert np.max(np.abs(TE - TE[0])) / e_orb > 1e-6, "the perturbers' work is too small to test the ledger"
-    assert np.max(np.abs(TE - TE[0] - E_led)) / e_orb < 1e-8
+    assert np.max(np.abs(E_led)) / e_orb > 1e-7, "the perturbers move too little to test the ledger"
+    err = np.max(_ledger_closure(sim))
+    assert err < 5e-7
+    assert err / np.max(_ledger_closure(run("half", 2))) > 3.0
     L = np.array([[v.x, v.y, v.z] for v in cons["L_orbit"]]) + np.array([[v.x, v.y, v.z] for v in cons["L_rot"]])
     assert np.max(np.linalg.norm(L - L[0] - L_led, axis=1)) / np.linalg.norm(L[0]) < 1e-13
     if lfast:
@@ -441,6 +466,46 @@ def test_sun_torques_satellite_figure(tmp_path):
     mars_rate = -1.5 * GMm * np.mean((h / np.sqrt(mu * a_inv)) ** -3.0) * shape * np.cos(eps) / omega
     sun_rate = -1.5 * GMSUN / A_MARS**3 * (1 - E_MARS**2) ** -1.5 * shape * np.cos(eps) / omega
     assert (rate - mars_rate) / sun_rate == pytest.approx(1.0, abs=0.05)
+
+
+def test_figures_that_respond_start_with_the_tides_of_the_perturbers(tmp_path):
+    """
+    The frozen part of a figure that responds is the observed figure less its equilibrium response at the start, and that
+    response includes the tides the external perturbers raise: with the Sun as a perturber, the frozen part of a moon and
+    of the central body each differ from the one without it by k_f R^3 (m_sun / M) (d d - 1/3) / d^3, the Sun's tide.
+    """
+    a_moon, r_moon, m_moon = 3.0e8 / AU, 1e4 / AU, 1e-9 * MARS_M
+
+    def frozen(name: str, sun: bool) -> dict[str, np.ndarray]:
+        sim = swiftest.Simulation(simdir=tmp_path / name, integrator="whm", MU="Msun", DU="AU", TU="d", tstop=2.0, dt=0.5,
+                                  tstep_out=1.0, rotation=True, verbose=False)  # fmt: skip
+        sim.add_body(name="Mars", mass=MARS_M, radius=R_MARS, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0],
+                     rot=[0.0, 0.0, 360.0 / P_ROT], Ip=[C_MARS] * 3, attitude=[1.0, 0.0, 0.0, 0.0], k2_fluid=1.5,
+                     relaxation_time=0.0)  # fmt: skip
+        sim.add_body(name="Moon", mass=m_moon, radius=r_moon, a=a_moon, e=0.0, inc=0.0, capom=0, omega=0, capm=0,
+                     rot=[0.0, 0.0, 360.0], Ip=[0.4] * 3, attitude=[1.0, 0.0, 0.0, 0.0], k2_fluid=1.5,
+                     relaxation_time=0.0)  # fmt: skip
+        if sun:
+            _add_sun(sim, step_multiplier=4)
+        sim.run()
+        data = sim.to_xarray("data")
+        return {n: data.frozen_inertia.sel(name=n).values for n in ("Mars", "Moon")} | {
+            "moon_rh": data.rh.sel(name="Moon").values[0]
+        }
+
+    without, with_sun = frozen("alone", False), frozen("sun", True)
+    mu = np.array([GMSUN * (1.0 + MARS_M)])
+    rh, _ = el2xv(mu, np.array([A_MARS]), np.array([E_MARS]), np.zeros(1), np.zeros(1), np.zeros(1), np.zeros(1))
+    sun = -np.ravel(rh)[:3]  # The Sun relative to Mars
+
+    def tide(d: np.ndarray, mass: float, radius: float) -> np.ndarray:
+        dist = np.linalg.norm(d)
+        return 1.5 * radius**3 / mass * (np.outer(d, d) / dist**2 - np.eye(3) / 3) / dist**3
+
+    for name, d, mass, radius in (("Mars", sun, MARS_M, R_MARS), ("Moon", sun - with_sun["moon_rh"], m_moon, r_moon)):
+        expected = tide(d, mass, radius)
+        # The frozen parts are near the moments of inertia, so their difference keeps about 8 digits
+        np.testing.assert_allclose(with_sun[name] - without[name], expected, rtol=0, atol=1e-8 * np.abs(expected).max())
 
 
 def test_rmvs_encounters_feel_perturbers(tmp_path):
@@ -613,6 +678,68 @@ def test_restart_from_any_frame_is_bit_identical(tmp_path):
         np.testing.assert_array_equal(full_p.rh.values, part_p.rh.values)
 
 
+def test_restart_with_a_new_step(tmp_path):
+    """
+    A nested run restarted with another step starts its grid of steps afresh at the restart time, here 0.5, inside a
+    perturber step (0.48 to 0.6): the perturber simulation takes a shorter step to 0.5 and goes on with steps of the new
+    length from there. The run ends at 1.1, which is on the new grid, as accurate as one that keeps the old step
+    throughout, and a later restart from one of its frames with the new step repeats it bit for bit, so the new grid is
+    found again.
+    """
+    dt2 = 0.003  # 0.5 is not on its grid from 0, while 1.1 is on the grid from 0.5
+    tstop = 1.1
+    rh = {}
+    for label, dt in (("fine", DT / 4), ("old", DT)):
+        sim = _make_simulation(tmp_path / label, tstop=tstop, step_multiplier=30, dt=dt)
+        sim.set_parameter(tstep_out=0.1, verbose=False)
+        sim.run()
+        rh[label] = sim.to_xarray("data").rh.sel(name="Phobos").values[-1]
+
+    sim = _make_simulation(tmp_path / "part", tstop=0.5, step_multiplier=30)
+    sim.set_parameter(tstep_out=0.1, verbose=False)
+    sim.run()
+    sim.run(tstop=tstop, dt=dt2, tstep_out=0.099, restart_from=-1)
+    part_ds = swiftest.Simulation(simdir=sim.simdir, read_data=True, verbose=False).to_xarray("data")
+    times = part_ds.time.values
+    after = times[times > 0.5]
+    np.testing.assert_allclose(after[:-1], 0.5 + 0.099 * np.arange(1, after.size), rtol=0, atol=1e-12)
+    assert after[-1] == pytest.approx(tstop)
+    child_dir = Path(sim.simdir) / "external_perturbers"
+    child = swiftest.Simulation(simdir=child_dir, read_data=True, verbose=False).to_xarray("data")
+    tc = child.time.values
+    assert np.all(np.diff(tc) > 0)
+    np.testing.assert_allclose(tc[tc >= 0.5], 0.5 + 30 * dt2 * np.arange(np.sum(tc >= 0.5)), rtol=0, atol=1e-12)
+
+    err_old = np.linalg.norm(rh["old"] - rh["fine"])
+    err_part = np.linalg.norm(part_ds.rh.sel(name="Phobos").values[-1] - rh["fine"])
+    assert err_part < err_old
+
+    # A restart from a frame of the new grid, with the new step, repeats the run
+    again = tmp_path / "again"
+    _restart_from(Path(sim.simdir), again, after[3], "whm")
+    again_ds = swiftest.Simulation(simdir=again, read_data=True, verbose=False).to_xarray("data")
+    np.testing.assert_array_equal(part_ds.time.values, again_ds.time.values)
+    np.testing.assert_array_equal(part_ds.rh.values, again_ds.rh.values)
+    again_c = swiftest.Simulation(simdir=again / "external_perturbers", read_data=True, verbose=False).to_xarray("data")
+    np.testing.assert_array_equal(child.rh.values, again_c.rh.values)
+
+
+def test_restart_with_a_new_step_keeps_the_restart_time(tmp_path):
+    """
+    Without perturbers too, a restart with another step goes on from the restart time: the frames after it are whole
+    numbers of the new step from it, where they used to be put on the new step's grid from T0, up to a step later.
+    """
+    sim = _make_simulation(tmp_path / "sim", tstop=0.5, perturbers=False)
+    sim.set_parameter(tstep_out=0.1, verbose=False)
+    sim.run()
+    sim.run(tstop=1.1, dt=0.003, tstep_out=0.099, restart_from=-1)
+    times = swiftest.Simulation(simdir=sim.simdir, read_data=True, verbose=False).to_xarray("data").time.values
+    after = times[times > 0.5]
+    # Then the end, 1.1, which is on the new grid
+    expected = np.append(0.5 + 0.099 * np.arange(1, after.size), 1.1)
+    np.testing.assert_allclose(after, expected, rtol=0, atol=1e-12)
+
+
 def test_perturber_states_recorded_with_each_frame(tmp_path):
     """
     Each frame of a nested run records the perturbers' states relative to its central body at the frame's time,
@@ -707,3 +834,200 @@ def test_direct_perturbers_must_be_perturbers(tmp_path):
     sim = _make_simulation(tmp_path / "host", tstop=0.1, direct=["Mars"])
     with pytest.raises(ValueError, match="host"):
         sim.save()
+
+
+@pytest.mark.parametrize("start", [0.48, 0.5])
+def test_upgrade_old_step_grid(tmp_path, start):
+    """Change the step at a child boundary or inside a child interval."""
+    import pyarrow as pa
+
+    from swiftest.migrate import upgrade_arrow_dataset
+
+    path = tmp_path / "old"
+    sim = _make_simulation(path, tstop=start, step_multiplier=30)
+    sim.set_parameter(tstep_out=0.08 if start == 0.48 else 0.1)
+    sim.run()
+    del sim
+    for root in (path, path / "external_perturbers"):
+        directory = root / "data.swiftest"
+        stream = directory / "run_state.arrows"
+        with pa.OSFile(str(stream), "rb") as src:
+            old = pa.ipc.open_stream(src).read_all().drop(["dt", "tgrid"])
+        with pa.OSFile(str(stream), "wb") as dst, pa.ipc.new_stream(dst, old.schema) as writer:
+            writer.write_table(old)
+        original = stream.read_bytes()
+        assert upgrade_arrow_dataset(directory, dry_run=True) == [stream]
+        assert stream.read_bytes() == original
+        assert upgrade_arrow_dataset(directory) == [stream]
+        assert upgrade_arrow_dataset(directory) == []
+        with pa.OSFile(str(stream), "rb") as src:
+            restored = pa.ipc.open_stream(src).read_all()
+        assert restored.drop(["dt", "tgrid"]).equals(old)
+    resumed = swiftest.Simulation(simdir=path, read_data=True, verbose=False)
+    resumed.run(restart_from=-1, dt=0.003, tstep_out=0.099, tstop=start + 0.6)
+    times = resumed.to_xarray("data").time.values
+    np.testing.assert_allclose(times[-7:], np.r_[start + 0.099 * np.arange(1, 7), start + 0.6], rtol=0, atol=1e-12)
+    child = swiftest.Simulation(simdir=path / "external_perturbers", read_data=True, verbose=False)
+    tc = child.to_xarray("data").time.values
+    assert np.all(np.diff(tc) > 0)
+    np.testing.assert_allclose(tc[tc >= start], start + 0.09 * np.arange(np.sum(tc >= start)), rtol=0, atol=1e-12)
+
+
+def test_reject_inconsistent_restart_grid(tmp_path):
+    """An unknown change of step cannot be reconstructed from the original step alone."""
+    import json
+
+    import pyarrow as pa
+
+    from swiftest.migrate import upgrade_arrow_dataset
+
+    (tmp_path / "metadata.json").write_text(json.dumps({"dt": 0.1, "t0": 0.0, "format_version": 3}))
+    stream = tmp_path / "run_state.arrows"
+    table = pa.table({"frame_id": [0, 1], "time": [0.0, 0.15], "firstkick": [1, 0], "firstenergy": [1, 0], "rng_state": ["", ""]})
+    with pa.OSFile(str(stream), "wb") as dst, pa.ipc.new_stream(dst, table.schema) as writer:
+        writer.write_table(table, max_chunksize=1)
+    before = stream.read_bytes()
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="Cannot infer"):
+            upgrade_arrow_dataset(tmp_path, dry_run=dry_run)
+        assert stream.read_bytes() == before
+
+
+@pytest.mark.parametrize(("depth", "direction"), [(3, 1), (4, 1), (3, -1)])
+def test_multilevel_perturbers(tmp_path, depth, direction):
+    """A massive subsatellite, its moon, the planet and the star, with misaligned output grids."""
+    sim = swiftest.Simulation(
+        simdir=tmp_path / "moon",
+        integrator="whm",
+        MU="Msun",
+        DU="AU",
+        TU="d",
+        dt=direction * 0.001,
+        general_relativity=False,
+        tstop=direction * 0.16,
+        istep_out=17,
+        verbose=False,
+    )
+    sim.add_body(name="Moon", mass=4e-8, radius=1e-5, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+    sim.add_body(name="Satellite", mass=1e-12, radius=1e-7, a=5e-5, e=0.0, inc=0.0, capom=0.0, omega=0.0, capm=0.0)
+    planet = sim.add_external_perturbers(
+        host_rh=[0.00257, 0.0, 0.0],
+        host_vh=[0.0, 0.00059, 0.0],
+        direct=["Earth"],
+        step_multiplier=4,
+        tstep_out=0.08,
+        simdir="planet",
+    )
+    planet.add_body(name="Earth", mass=3e-6, radius=4e-5, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+    solar = planet.add_external_perturbers(
+        host_rh=[1.0, 0.0, 0.0], host_vh=[0.0, 0.0172, 0.0], direct=["Sun"], step_multiplier=5, tstep_out=0.14, simdir="solar"
+    )
+    solar.add_body(name="Sun", mass=1.0, radius=0.005, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+    solar.add_body(name="Jupiter", mass=1e-3, radius=0.0005, rh=[0.0, 5.0, 0.0], vh=[-0.0077, 0.0, 0.0])
+    levels = [sim, planet, solar]
+    if depth == 4:
+        binary = solar.add_external_perturbers(
+            host_rh=[10.0, 0.0, 0.0], host_vh=[0.0, 0.0094, 0.0], step_multiplier=2, tstep_out=0.12
+        )
+        binary.add_body(name="Primary", mass=2.0, radius=0.01, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+        levels.append(binary)
+    if depth == 3:
+        # Compare the actual force on the satellite with independent point-mass tides.
+        sim.save()
+        with chdir(sim.simdir):
+            _, acc, _ = accel_total(sim.integrator, str(sim.param_file), 8)
+        r = np.array([5e-5, 0.0, 0.0])
+        ref = -sim.init_cond.Gmass.sum().item() * r / np.linalg.norm(r) ** 3
+        ref += _tidal(planet.init_cond.Gmass.sel(name="Earth").item(), np.array([-0.00257, 0.0, 0.0]), r)
+        ref += _tidal(solar.init_cond.Gmass.sel(name="Sun").item(), np.array([-1.00257, 0.0, 0.0]), r)
+        np.testing.assert_allclose(acc[0], ref, rtol=1e-13, atol=1e-18)
+    sim.run()
+    assert solar.simdir == sim.simdir / "planet" / "solar"
+    assert planet.param["DT"] == pytest.approx(direction * 0.004)
+    assert solar.param["DT"] == pytest.approx(direction * 0.02)
+    assert float(solar.init_cond.mass.sel(name="Earth").item()) == pytest.approx(3e-6 + 4e-8 + 1e-12, rel=1e-12)
+    inherited = {"Sun", "Primary"} if depth == 4 else {"Sun"}
+    assert set(planet.to_xarray("perturbers").name.values) == inherited
+    pert = sim.to_xarray("perturbers")
+    assert set(pert.name.values) == inherited | {"Earth"}
+    sun = pert.sel(name="Sun").isel(time=0)
+    np.testing.assert_allclose(sun.rh, [-1.00257, 0.0, 0.0], atol=1e-15)
+    np.testing.assert_allclose(sun.vh, [0.0, -0.01779, 0.0], atol=1e-15)
+    expected = [level.to_xarray("data").load() for level in levels]
+    # Reconstruct the final solar position from the two barycentric host orbits.
+    moon, earth, star = [ds.isel(time=-1) for ds in expected[:3]]
+    moon_offset = moon.rh.sel(name="Satellite") * (1e-12 / (4e-8 + 1e-12))
+    earth_offset = earth.rh.sel(name="Moon") * ((4e-8 + 1e-12) / (3e-6 + 4e-8 + 1e-12))
+    relative = -star.rh.sel(name="Earth") + earth_offset - earth.rh.sel(name="Moon") + moon_offset
+    np.testing.assert_allclose(pert.rh.sel(name="Sun").isel(time=-1), relative, rtol=1e-13, atol=1e-15)
+    # The same planet and star integrated without a finer level must follow the same orbit.
+    standalone_dir = shutil.copytree(planet.simdir, tmp_path / "standalone")
+    standalone = swiftest.Simulation(simdir=standalone_dir, integrator="whm", read_data=True, verbose=False)
+    standalone.run(tstop=direction * 0.16, restart=False)
+    orbit = standalone.to_xarray("data")
+    np.testing.assert_allclose(orbit.rh, expected[1].rh.sel(time=orbit.time), rtol=1e-13, atol=1e-18)
+    standalone.close()
+
+    sim.run(restart_from=2)
+    for level, reference in zip(levels, expected, strict=True):
+        actual = level.to_xarray("data")
+        np.testing.assert_array_equal(actual.time, reference.time)
+        np.testing.assert_array_equal(actual.rh, reference.rh)
+        np.testing.assert_array_equal(actual.vh, reference.vh)
+    reloaded = swiftest.Simulation(simdir=sim.simdir, read_data=True, verbose=False)
+    assert reloaded.external_perturbers.external_perturbers.simdir == solar.simdir
+    sim.close()
+    reloaded.clean(deep=True)
+    assert not sim.simdir.exists()
+
+
+@pytest.mark.parametrize("middle", ["whm", "ias15"])
+def test_nested_moon_starts_with_solar_tide(tmp_path, middle):
+    """The Moon's responding figure in the middle system includes the Sun at initialization."""
+    mass, radius = 4e-8, 1.16e-5
+
+    def frozen(label):
+        with swiftest.Simulation(
+            simdir=tmp_path / label,
+            integrator="ias15",
+            DU="AU",
+            TU="d",
+            MU="Msun",
+            rotation=True,
+            dt=0.0001,
+            tstop=0.002,
+            istep_out=5,
+            verbose=False,
+        ) as sim:
+            sim.add_body(name="Moon", mass=mass, radius=radius, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+            sim.add_body(name="Orbiter", a=1.3e-5, e=0.0, inc=78.0, capom=0.0, omega=270.0, capm=90.0)
+            earth = sim.add_external_perturbers(
+                integrator=middle, host_rh=[0.00257, 0.0, 0.0], host_vh=[0.0, 0.00059, 0.0], step_multiplier=4
+            )
+            earth.set_parameter(rotation=True)
+            earth.add_body(name="Earth", mass=3e-6, radius=4e-5, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+            sim.save()
+            earth.modify_body(
+                name="Moon",
+                rot=[0.0, 0.0, 13.0],
+                Ip=[0.39] * 3,
+                attitude=[1.0, 0.0, 0.0, 0.0],
+                k2_elastic=0.02,
+                k2_mode=[0.01, 0.1],
+                relaxation_time=[12.0, 100.0],
+            )
+            if label != "no_sun":
+                solar = earth.add_external_perturbers(
+                    integrator="ias15", host_rh=[1.0, 0.0, 0.0], host_vh=[0.0, 0.0172, 0.0], step_multiplier=5
+                )
+                solar.set_parameter(rotation=True)
+                solar.add_body(name="Sun", mass=1.0, radius=0.005, rh=[0.0, 0.0, 0.0], vh=[0.0, 0.0, 0.0])
+            if label == "standalone":
+                earth.run()
+            else:
+                sim.run()
+            return earth.to_xarray("data").frozen_inertia.sel(name="Moon").values.copy()
+
+    nested = frozen("nested")
+    np.testing.assert_allclose(nested, frozen("standalone"), rtol=0.0, atol=1e-15)
+    assert np.max(np.abs(nested - frozen("no_sun"))) > 1e-10

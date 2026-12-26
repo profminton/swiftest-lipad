@@ -37,6 +37,15 @@ module base
          !! Integration stop time
       real(DP) :: dt = -1.0_DP
          !! Time step
+      real(DP) :: tgrid = 0.0_DP
+         !! Origin of the grid of steps: step iloop ends at tgrid + iloop * dt. It is T0, unless a restart changed the
+         !! step, which starts the grid afresh at the restart time (swiftest_arrow_read_step_grid)
+      real(DP) :: tgrid_prev = 0.0_DP
+         !! On a restart, the origin of the grid of steps of the run it continues
+      real(DP) :: dt_prev = 0.0_DP
+         !! On a restart, the step of the run it continues
+      logical :: lregrid = .false.
+         !! A restart that changed the step, so that its grid of steps starts at its restart time
       integer(I8B) :: iloop = 0_I8B
          !! Main loop counter
       integer(I8B) :: nloops = 0_I8B
@@ -108,6 +117,13 @@ module base
          !! Converts time units to seconds
       real(QP)          :: DU2M                 = -1.0_QP
          !! Converts distance unit to centimeters
+      character(NAMELEN) :: MU_name             = ""
+         !! MU_NAME: the display name of the mass unit (such as MSun, kg or a name of the user's own). It only labels the
+         !! unit, which MU2KG defines; it is kept so that output and restarts carry it
+      character(NAMELEN) :: DU_name             = ""
+         !! DU_NAME: the display name of the distance unit
+      character(NAMELEN) :: TU_name             = ""
+         !! TU_NAME: the display name of the time unit
       real(DP)          :: GU                   = -1.0_DP
          !! Universal gravitational constant in the system units
       real(DP)          :: inv_c2               = -1.0_DP
@@ -176,18 +192,34 @@ module base
          !! Save big bodies on every discard
       logical :: lclose         = .true.
          !! Turn on close encounters
+      logical :: lclose_plpl    = .true.
+         !! Check for close encounters and collisions between massive bodies in SyMBA
       logical :: lenergy        = .true.
          !! Track the total energy of the system
       logical :: lnon_spherical_cb = .false.
          !! Calculate acceleration from oblate central body (automatically turns true if nonzero J2, J4, or c_lm is input)
       logical :: lrotation      = .true.
          !! Include rotation states of big bodies
+      logical :: lrigid_rotation = .false.
+         !! Some massive bodies carry an attitude (pl%attitude) and rotate as free rigid bodies instead of about a fixed principal
+         !! axis. Set by the frontend when any body is given an attitude
+      logical :: lfigure_response = .false.
+         !! Some bodies with an attitude deform in response to their spin and the tides (swiftest_figure_deform). Set when
+         !! the initial conditions give one a relaxation time
+      integer(I4B) :: nfigure_mode = 0
+         !! The most relaxation modes of any figure that responds, which sets the width of the deformation columns of the
+         !! frames (swiftest_figure)
+      logical :: lfigure_core = .false.
+         !! Some bodies whose figure responds have a fluid core (swiftest_figure%core_inertia), whose angular velocity the
+         !! frames save
       logical :: lgr            = .true.
          !! Turn on GR
       logical :: lgr_pseudovel  = .false.
          !! The velocities the integrator carries are the pseudovelocities of Saha & Tremaine (1994), as they are for the
          !! integrators that fold general relativity into their Kepler drift. Set from lgr and the integrator when the
          !! parameters are read. The output, restart files and the user see true velocities either way.
+      character(STRMAX) :: composition = ""
+         !! T+U composition. An omitted selection uses PEFRL.
       real(DP) :: ias15_epsilon = 1.0e-9_DP
          !! Accuracy of the IAS15 integrator's adaptive sub-steps (Pham, Rein & Spiegel 2024). Zero takes fixed sub-steps the
          !! length of the step, dt
@@ -245,6 +277,14 @@ module base
       integer(I4B) :: tp_damping_plane_steps = 100
          !! Steps between updates of the annuli's mean planes and eccentricity vectors, which are also updated after every
          !! output frame
+      logical           :: lringmoons           = .false.
+         !! RINGMOONS: a Ringmoons ring and seeds ride on the system as an add-on, under SyMBA or under IAS15 with
+         !! CHK_CLOSE. The integrator names ringmoons and ringmoons-symba are aliases of SyMBA that turn it on
+      logical           :: lringmoons_conversions = .false.
+         !! RINGMOONS_CONVERSIONS: seeds that grow past MIN_GMFRAG become massive bodies, and bodies that are too small or
+         !! inside the rigid Roche limit become seeds. Without the keyword this is on whenever MIN_GMFRAG is positive
+      logical           :: lringmoons_conversions_given = .false.
+         !! RINGMOONS_CONVERSIONS was set, by the parameter file or by an integrator alias
       character(STRMAX) :: ring_file            = RING_FILE
          !! Name of binary file for ring data in Ringmoons
       character(STRMAX), dimension(:), allocatable :: ext_param_name
@@ -848,7 +888,8 @@ module base
          character(*), parameter :: BAR = '("-----------------------------------------------------")'
          character(*), parameter :: SUCCESS_MSG = '(/, "Normal termination of Swiftest (version ", A, ")")'
          character(*), parameter :: FAIL_MSG    = '(/, "Terminating Swiftest (version ", A, ") due to error!")'
-         character(*), parameter :: USAGE_MSG = '("Usage: swiftest <whm|helio|rmvs|symba|ringmoons|ringmoons-symba|tu4|ias15> ' // &
+         character(*), parameter :: USAGE_MSG = '("Usage: swiftest <param.yaml> [style]", /, "or: swiftest ' // &
+                                                '<whm|helio|rmvs|symba|ringmoons|ringmoons-symba|tu|tu4|ias15> ' // &
                                                 '<paramfile> [{progress}|classic|quiet]")'
          character(*), parameter :: HELP_MSG  = USAGE_MSG
          integer(I4B) :: iu

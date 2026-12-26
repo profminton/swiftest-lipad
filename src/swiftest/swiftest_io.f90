@@ -49,6 +49,7 @@ contains
          end select
          if (param%lenergy) then
             formatted_output = formatted_output // fmt("LTOTERR", self%L_total_error) // fmt("ETOTERR", self%te_error) &
+                             // fmt("EMODERR", self%E_model_error) &
                              // fmt("MTOTERR", self%Mtot_error) // fmt("KEOERR", self%ke_orbit_error) &
                              // fmt("PEERR", self%pe_error) &
                              // fmt("EORBERR", self%E_orbit_error) // fmt("EUNTRERR", self%E_untracked_error) &
@@ -140,7 +141,8 @@ contains
          !! Largest relative change in the bodies' mass (see GMbodies) a run may show. Every mass change is booked, so only
          !! round-off remains: it has been measured at no more than about 1e-18 per step, and a missed booking shows up at
          !! 1e-7 or more
-      character(len=*), parameter     :: EGYTERMFMT = '(" DL/L0 = ", ES12.5, "; DE/|E0| = ", ES12.5, "; DM/M0 = ", ES12.5)'
+      character(len=*), parameter     :: EGYTERMFMT = '(" DL/L0 = ", ES12.5, "; DE_num/|E0| = ", ES12.5, &
+                                                       &"; DE_mod/|E0| = ", ES12.5, "; DM/M0 = ", ES12.5)'
 
       associate(nbody_system => self, pl => self%pl, cb => self%cb, npl => self%pl%nbody, display_unit => param%display_unit)
          call nbody_system%get_energy_and_momentum(param)
@@ -177,6 +179,9 @@ contains
          if (nbody_system%GMbodies_orig <= 0.0_DP) nbody_system%GMbodies_orig = GMbodies_now
 
          if (.not.param%lfirstenergy) then
+            ! The modeled sources and sinks, and what is left of the change of the total energy: the numerical error
+            nbody_system%dE_modeled = nbody_system%E_collisions + nbody_system%E_untracked + E_ledger - nbody_system%dbe_cb
+            nbody_system%dE_numerical = nbody_system%te - nbody_system%te_orig - nbody_system%dE_modeled
             ! A run whose starting energy or angular momentum is zero (only test particles about the central body, say) has no
             ! scale to measure the errors against, so they are reported as zero rather than divided by zero
             if (abs(nbody_system%te_orig) < 10*tiny(1.0_DP)) then
@@ -187,6 +192,7 @@ contains
                nbody_system%Ecoll_error = 0.0_DP
                nbody_system%E_untracked_error = 0.0_DP
                nbody_system%te_error = 0.0_DP
+               nbody_system%E_model_error = 0.0_DP
             else
                nbody_system%ke_orbit_error = (ke_orbit_now - nbody_system%ke_orbit_orig) / abs(nbody_system%te_orig)
                nbody_system%ke_rot_error = (ke_rot_now - nbody_system%ke_rot_orig) / abs(nbody_system%te_orig)
@@ -194,9 +200,8 @@ contains
                nbody_system%be_error = (be_now - nbody_system%be_orig + nbody_system%dbe_cb) / abs(nbody_system%te_orig)
                nbody_system%Ecoll_error = nbody_system%E_collisions / abs(nbody_system%te_orig)
                nbody_system%E_untracked_error = nbody_system%E_untracked / abs(nbody_system%te_orig)
-               nbody_system%te_error = (nbody_system%te - nbody_system%te_orig - nbody_system%E_collisions &
-                                        - nbody_system%E_untracked - E_ledger) / abs(nbody_system%te_orig) &
-                                     + nbody_system%dbe_cb / abs(nbody_system%te_orig)
+               nbody_system%E_model_error = nbody_system%dE_modeled / abs(nbody_system%te_orig)
+               nbody_system%te_error = nbody_system%dE_numerical / abs(nbody_system%te_orig)
             end if
 
             if (abs(nbody_system%E_orbit_orig) < 10*tiny(1.0_DP)) then
@@ -229,7 +234,8 @@ contains
    if (this_image() == 1 .or. param%log_output) then
 #endif
             if (lterminal) then
-               write(display_unit, EGYTERMFMT) nbody_system%L_total_error, nbody_system%te_error, nbody_system%Mtot_error
+               write(display_unit, EGYTERMFMT) nbody_system%L_total_error, nbody_system%te_error, nbody_system%E_model_error, &
+                                               nbody_system%Mtot_error
                if (param%log_output) flush(display_unit)
             end if
 
@@ -293,7 +299,13 @@ contains
          end if
       end if
 
-      tfrac = (self%t - param%t0) / (param%tstop - param%t0)
+      ! The fraction of the way from t0 to tstop, in either direction of time. A run that ends at t0 (a backward run back
+      ! to the start) has no way to go, so it is all done
+      if (param%tstop /= param%t0) then
+         tfrac = (self%t - param%t0) / (param%tstop - param%t0)
+      else
+         tfrac = 1.0_DP
+      end if
       tunit = time_unit_label(param%TU2S)
       ! An external perturber simulation steps inside the run that drives it, which has the run's elapsed time and ETA
       lchild = param%display_style == "NESTED"
@@ -520,8 +532,9 @@ contains
          write(unit, '(A)') text
 
          if (lenergy) then
-            write(unit, '(A)') indent // "   conserved  dE/|E0|: " // signed_text(self%te_error) // &
-                                             "   dL/L0: " // signed_text(self%L_total_error) // &
+            write(unit, '(A)') indent // "   energy     numerical dE/|E0|: " // signed_text(self%te_error) // &
+                                             "   modeled dE/|E0|: " // signed_text(self%E_model_error)
+            write(unit, '(A)') indent // "   conserved  dL/L0: " // signed_text(self%L_total_error) // &
                                              "   dM/M0: " // signed_text(self%Mtot_error)
          end if
 
@@ -555,7 +568,8 @@ contains
             call add_column(hdr, row, trim(labels(k)), count_text(counts(k)), 7)
          end do
          if (lenergy) then
-            call add_column(hdr, row, "dE/|E0|", signed_text(self%te_error), 9)
+            call add_column(hdr, row, "dE_num/|E0|", signed_text(self%te_error), 9)
+            call add_column(hdr, row, "dE_mod/|E0|", signed_text(self%E_model_error), 9)
             call add_column(hdr, row, "dL/L0", signed_text(self%L_total_error), 9)
             call add_column(hdr, row, "dM/M0", signed_text(self%Mtot_error), 9)
          end if
@@ -732,10 +746,12 @@ contains
 
       call swiftest_arrow_prepare_restart(self, system_history, param)
 
-      ! Dump the encounter history if necessary
+      ! Dump the encounter history if necessary. From here on a large buffer may be written early (encounter_util_snapshot)
       if ((param%lenc_save_trajectory .or. param%lenc_save_closest) &
-         .and. allocated(self%encounter_history)) &
-            call self%encounter_history%dump(param)
+         .and. allocated(self%encounter_history)) then
+         call self%encounter_history%dump(param)
+         self%encounter_history%lflush = .true.
+      end if
       if (allocated(self%collision_history)) call self%collision_history%dump(param)
 
       ! Dump the nbody_system history to file. Each frame carries its run state (run_state.arrows), so a run restarts from
@@ -811,6 +827,36 @@ contains
          deallocate(integrator, param_file_name, display_style)
       end if
 
+      ! Allow a self-contained YAML file. Resolve the selection before allocating the integrator, using the
+      ! same YAML reader as the full parameter pass. The traditional positional invocation still overrides it.
+      if (narg >= 1 .and. narg <= 2) then
+         if (param_yaml_is_yaml(trim(arg(1)))) then
+            block
+               character(STRMAX), allocatable :: lines(:)
+               logical, allocatable :: core(:)
+               character(STRMAX) :: message
+               integer(I4B) :: status
+
+               call param_yaml_to_lines(trim(arg(1)), lines, core, status, message)
+               if (status /= 0) then
+                  write(*,'(A)') trim(message)
+                  call base_util_exit(FAILURE)
+               end if
+               tmp_arg(1) = ""
+               do i = 1, size(lines)
+                  if (core(i) .and. index(lines(i), "INTEGRATOR ") == 1) &
+                     tmp_arg(1) = adjustl(lines(i)(len("INTEGRATOR ")+1:))
+               end do
+               if (len_trim(tmp_arg(1)) == 0) then
+                  write(*,'(A)') "Set algorithms.integrator in YAML or supply the integrator before the filename"
+                  call base_util_exit(FAILURE)
+               end if
+               tmp_arg(2:narg+1) = arg
+               narg = narg + 1
+               arg = tmp_arg(1:narg)
+            end block
+         end if
+      end if
       if (narg == 1) then
          if (arg(1) == '-v' .or. arg(1) == '--version') then
             call swiftest_util_version()
@@ -826,7 +872,7 @@ contains
             integrator = INT_HELIO
          case('IAS15')
             integrator = INT_IAS15
-         case('TU4')
+         case('TU', 'TU4')
             integrator = INT_TU4
          case('WHM')
             integrator = INT_WHM
@@ -845,7 +891,7 @@ contains
             else
                integrator = UNKNOWN_INTEGRATOR
                write(*,*) trim(adjustl(arg(1))) // ' is not a valid integrator.'
-               call base_util_exit(USAGE)
+               call base_util_exit(FAILURE)
             end if
          end select
          param_file_name = trim(adjustl(arg(2)))
@@ -881,6 +927,7 @@ contains
       character(len=:), allocatable   :: token          !! Returned token string
       ! Internals
       integer(I4B) :: i, ilength
+      logical      :: lblank
 
       ilength = len(buffer)
 
@@ -893,7 +940,10 @@ contains
       do i = ifirst, ilength
          if (buffer(i:i) /= ' ') exit
       end do
-      if ((i > ilength) .or. (buffer(i:i) == '!')) then
+      ! Fortran may evaluate both operands of .or., so the character is read only when i is inside the buffer
+      lblank = (i > ilength)
+      if (.not. lblank) lblank = (buffer(i:i) == '!')
+      if (lblank) then
          ifirst = i
          ilast = i
          ierr = -2 !! No valid token
@@ -955,6 +1005,8 @@ contains
          what = "the " // trim(param%integrator) // " integrator (only WHM, HELIO and TU4 can run backward)"
       else if (param%ltides) then
          what = "tides"
+      else if (param%lfigure_response) then
+         what = "figures that respond to their spin and the tides"
       else if (param%lradiation) then
          what = "radiation forces"
       else if (param%lyarkovsky .or. param%lyarkovsky_pl .or. param%lyarkovsky_schach) then
@@ -1062,6 +1114,7 @@ contains
       logical                        :: tstart_set              !! Is the start time set in the input file?
       logical                        :: tstop_set               !! Is the final time set in the input file?
       logical                        :: dt_set                  !! Is the step size set in the input file?
+      logical                        :: lclose_plpl_set         !! Was CHK_PLPL explicitly set in the input file?
       integer(I4B)                   :: ilength, ifirst, ilast, i         !! Variables used to parse input file
       character(STRMAX)              :: line                              !! Line of the input file
       character(len=:), allocatable  :: line_trim, param_name, param_value !! Strings used to parse the param file
@@ -1082,6 +1135,7 @@ contains
       tstart_set = .false.
       tstop_set = .false.
       dt_set = .false.
+      lclose_plpl_set = .false.
       seed_set = .false.
       lbad_flag = .false.
       associate(param => self)
@@ -1177,6 +1231,11 @@ contains
                   call swiftest_io_toupper(param_value)
                   call set_flag(param%lclose)
                   if (lbad_flag) go to 667
+               case ("CHK_PLPL")
+                  call swiftest_io_toupper(param_value)
+                  call set_flag(param%lclose_plpl)
+                  if (lbad_flag) go to 667
+                  lclose_plpl_set = .true.
                case ("CHK_RMIN")
                   read(param_value, *, err = 667, iomsg = iomsg) param%rmin
                case ("CHK_RMAX")
@@ -1211,6 +1270,13 @@ contains
                   read(param_value, *, err = 667, iomsg = iomsg) param%TU2S
                case ("DU2M")
                   read(param_value, *, err = 667, iomsg = iomsg) param%DU2M
+               ! Assigned rather than read, so that a name is taken as it is written
+               case ("MU_NAME")
+                  param%MU_name = trim(adjustl(param_value))
+               case ("DU_NAME")
+                  param%DU_name = trim(adjustl(param_value))
+               case ("TU_NAME")
+                  param%TU_name = trim(adjustl(param_value))
                case ("ENERGY")
                   call swiftest_io_toupper(param_value)
                   call set_flag(param%lenergy)
@@ -1222,6 +1288,10 @@ contains
                case ("ROTATION")
                   call swiftest_io_toupper(param_value)
                   call set_flag(param%lrotation)
+                  if (lbad_flag) go to 667
+               case ("RIGID_ROTATION")
+                  call swiftest_io_toupper(param_value)
+                  call set_flag(param%lrigid_rotation)
                   if (lbad_flag) go to 667
                case ("TIDES")
                   call swiftest_io_toupper(param_value)
@@ -1327,6 +1397,12 @@ contains
                   read(param_value, *) param%collision_model
                case ("GMTINY")
                   read(param_value, *) param%GMTINY
+               case ("INTEGRATOR")
+                  ! Already resolved by swiftest_io_get_args or supplied by the caller.
+                  cycle
+               case ("COMPOSITION")
+                  call swiftest_io_toupper(param_value)
+                  param%composition = trim(adjustl(param_value))
                case ("IAS15_EPSILON")
                   read(param_value, *) param%ias15_epsilon
                case ("MIN_GMFRAG")
@@ -1350,6 +1426,15 @@ contains
                   if (lbad_flag) go to 667
                case("RING_FILE")
                   read(param_value, *) param%ring_file
+               case("RINGMOONS")
+                  call swiftest_io_toupper(param_value)
+                  call set_flag(param%lringmoons)
+                  if (lbad_flag) go to 667
+               case("RINGMOONS_CONVERSIONS")
+                  call swiftest_io_toupper(param_value)
+                  call set_flag(param%lringmoons_conversions)
+                  if (lbad_flag) go to 667
+                  param%lringmoons_conversions_given = .true.
                case("EXT_PERT_DIR")
                   ! Assigned rather than read: list-directed input would stop at the first slash of a path
                   param%ext_pert_dir = trim(adjustl(param_value))
@@ -1445,6 +1530,7 @@ contains
             return
          end if
          if (.not. tstart_set) param%tstart = param%t0 ! A new run starts at T0
+         param%tgrid = param%t0 ! Steps from T0, unless a restart moves the grid
          if (.not. ieee_is_finite(param%dt) .or. (param%dt == 0.0_DP)) then
             write(iomsg, *) 'Invalid timestep: '
             iostat = -1
@@ -1509,8 +1595,7 @@ contains
             param%nc_in = param%outfile
             param%in_type = "ARROW"
             param%in_form = merge("EL", "XV", param%out_form == "EL")
-            if ((param%integrator == INT_RINGMOONS) .or. (param%integrator == INT_RINGMOONS_SYMBA)) &
-               param%ring_file = param%outfile
+            if (param%lringmoons) param%ring_file = param%outfile
             ! TSTART at T0 (or on the far side of T0 from TSTOP) means the last frame
             if ((param%tstart - param%t0) * param%dt <= 0.0_DP) then
                call swiftest_arrow_last_frame_time(param%outfile, tlast, lfound_last)
@@ -1562,9 +1647,13 @@ contains
             iostat = -1
             return
          end if
+         if (param%lrigid_rotation .and. .not. param%lrotation) then
+            write(iomsg, *) 'Rigid-body rotation requires rotation to be turned on'
+            iostat = -1
+            return
+         end if
          ! The seeds of the ring migrate through Swiftest's tides, so Ringmoons needs them
-         if (((param%integrator == INT_RINGMOONS) .or. (param%integrator == INT_RINGMOONS_SYMBA)) &
-             .and. .not. param%ltides) then
+         if (param%lringmoons .and. .not. param%ltides) then
             write(iomsg, *) 'Ringmoons requires tides to be turned on'
             iostat = -1
             return
@@ -1647,6 +1736,21 @@ contains
             iostat = -1
             return
          end if
+         if (param%integrator == INT_TU4) then
+            if (len_trim(param%composition) == 0) param%composition = "PEFRL"
+            select case (param%composition)
+            case ("PEFRL", "FOREST_RUTH")
+               ! Both T+U compositions share full physics support.
+            case default
+               iomsg = "Unknown TU COMPOSITION. Choose PEFRL or FOREST_RUTH"
+               iostat = -1
+               return
+            end select
+         else if (len_trim(param%composition) > 0) then
+            iomsg = "COMPOSITION requires the TU integrator"
+            iostat = -1
+            return
+         end if
          if (param%ias15_epsilon < 0.0_DP) then
             iomsg = 'IAS15_EPSILON must not be negative'
             iostat = -1
@@ -1717,8 +1821,7 @@ contains
             end if
          end if
 
-         if ((param%integrator == INT_RMVS) .or. (param%integrator == INT_SYMBA) .or. (param%integrator == INT_RINGMOONS) &
-             .or. (param%integrator == INT_RINGMOONS_SYMBA)) then
+         if ((param%integrator == INT_RMVS) .or. (param%integrator == INT_SYMBA)) then
             if (.not.param%lclose) then
                write(iomsg, *) 'This integrator requires CHK_CLOSE to be enabled.'
                iostat = -1
@@ -1726,8 +1829,40 @@ contains
             end if
          end if
 
-         param%lmtiny_pl = (param%integrator == INT_SYMBA) .or. (param%integrator == INT_RINGMOONS) &
-                           .or. (param%integrator == INT_RINGMOONS_SYMBA)
+         param%lmtiny_pl = (param%integrator == INT_SYMBA)
+
+         if (param%lcoarray) then
+#ifdef COARRAY
+            if (num_images() == 1) then
+               write(iomsg, *) "Only one Coarray image detected. Coarrays will not be used."
+               param%lcoarray = .false.
+            end if
+
+            select case(param%integrator)
+            case(INT_WHM, INT_RMVS, INT_HELIO, INT_SYMBA)
+            case default
+               write(iomsg, *) "Coarray-based parallelization of test particles are not compatible with this integrator. " &
+                              // "This parameter will be ignored."
+               param%lcoarray = .false.
+            end select
+
+            if (param%lcoarray .and. (param%integrator == INT_SYMBA)) then
+               if (lclose_plpl_set .and. param%lclose_plpl) then
+                  write(iomsg, *) 'SyMBA with COARRAY requires CHK_PLPL to be disabled (F)'
+                  iostat = -1
+                  go to 668
+               end if
+               param%lclose_plpl = .false.
+            end if
+#else
+            write(iomsg, *) "Coarray capability not detected. Swiftest must be compiled with Coarrays enabled. to use this feature."
+            param%lcoarray = .false.
+#endif
+         end if
+
+         if (param%integrator == INT_SYMBA .and. (.not. param%lclose_plpl)) then
+            param%collision_model = "MERGE"
+         end if
 
          if (param%lmtiny_pl .and. param%GMTINY < 0.0_DP) then
             write(iomsg, *) "GMTINY invalid or not set: ", param%GMTINY
@@ -1777,12 +1912,34 @@ contains
             end if
          end if
 
-         ! Seeds can only become SyMBA bodies when min_GMfrag is positive. Without it, ringmoons-symba adds nothing over
-         ! plain ringmoons, so the run continues as ringmoons.
-         if ((param%integrator == INT_RINGMOONS_SYMBA) .and. (param%min_GMfrag <= 0.0_DP)) then
-            write(*,*) "Warning: MIN_GMFRAG <= 0, so seeds cannot become SyMBA bodies. Switching the integrator from " // &
-                       "ringmoons-symba to ringmoons."
-            param%integrator = INT_RINGMOONS
+         ! Ringmoons is an add-on to an integrator that resolves collisions between massive bodies: SyMBA (or an
+         ! extension's integrator built on it), or IAS15 when it checks for collisions
+         if (param%lringmoons) then
+            if (.not. ((param%integrator == INT_SYMBA) .or. ((param%integrator == INT_IAS15) .and. param%lclose))) then
+               write(iomsg, *) 'RINGMOONS requires SyMBA, or IAS15 with CHK_CLOSE'
+               iostat = -1
+               return
+            end if
+            if ((param%integrator == INT_SYMBA) .and. (.not. param%lclose_plpl)) then
+               write(iomsg, *) 'RINGMOONS requires CHK_PLPL to be enabled'
+               iostat = -1
+               go to 668
+            end if
+         end if
+
+         ! Seeds can only become SyMBA bodies when min_GMfrag is positive. Without the RINGMOONS_CONVERSIONS keyword
+         ! (or the ringmoons-symba alias), conversions are on whenever they can be. Asked for without a positive
+         ! min_GMfrag, they add nothing, so the run continues without them.
+         if (param%lringmoons) then
+            if (.not. param%lringmoons_conversions_given) then
+               param%lringmoons_conversions = (param%min_GMfrag > 0.0_DP)
+            else if (param%lringmoons_conversions .and. (param%min_GMfrag <= 0.0_DP)) then
+               write(*,*) "Warning: MIN_GMFRAG <= 0, so seeds cannot become SyMBA bodies. Turning " // &
+                          "RINGMOONS_CONVERSIONS off."
+               param%lringmoons_conversions = .false.
+            end if
+         else
+            param%lringmoons_conversions = .false.
          end if
 
          ! The Stefan-Boltzmann constant and inv_c2 in system units (the luminosities are those of the bodies)
@@ -1806,7 +1963,7 @@ contains
          ! The integrators that split off the Kepler motion carry pseudovelocities with GR (Saha & Tremaine 1994); T+U
          ! and IAS15 carry true velocities and apply the velocity-dependent acceleration of Quinn et al. (1991)
          select case(param%integrator)
-         case(INT_WHM, INT_RMVS, INT_HELIO, INT_SYMBA, INT_RINGMOONS, INT_RINGMOONS_SYMBA)
+         case(INT_WHM, INT_RMVS, INT_HELIO, INT_SYMBA)
             param%lgr_pseudovel = param%lgr
          case(INT_TU4, INT_IAS15)
             param%lgr_pseudovel = .false.
@@ -1861,45 +2018,29 @@ contains
             param%lencounter_sas_pltp = .true.
          end select
 
-         if (param%lcoarray) then
-#ifdef COARRAY
-            if (num_images() == 1) then
-               write(iomsg, *) "Only one Coarray image detected. Coarrays will not be used."
-               param%lcoarray = .false.
-            end if
-
-            select case(param%integrator)
-            case(INT_WHM, INT_RMVS, INT_HELIO)
-            case default
-               write(iomsg, *) "Coarray-based parallelization of test particles are not compatible with this integrator. " &
-                              // "This parameter will be ignored."
-               param%lcoarray = .false.
-            end select
-#else
-            write(iomsg, *) "Coarray capability not detected. Swiftest must be compiled with Coarrays enabled. to use this feature."
-            param%lcoarray = .false.
-#endif
-         end if
-
-         if ((param%integrator == INT_SYMBA) .or. (param%integrator == INT_RINGMOONS) &
-             .or. (param%integrator == INT_RINGMOONS_SYMBA)) then
+         if ((param%integrator == INT_SYMBA) .and. param%lclose_plpl) then
             if (.not.param%lenergy) then
                write(iomsg, *) 'This integrator requires ENERGY to be enabled.'
                iostat = -1
-               return
+               go to 668
             end if
             if (.not.param%lrotation) then
                write(iomsg, *) 'This integrator requires ROTATION to be enabled.'
                iostat = -1
-               return
+               go to 668
             end if
          end if
 
          iostat = 0
+     668 continue
 #ifdef COARRAY
       end if ! this_image() == 1
 #endif
       end associate
+#ifdef COARRAY
+      call co_broadcast(iostat, 1)
+#endif
+      if (iostat /= 0) return
       select type(self)
       type is (swiftest_parameters)
 #ifdef COARRAY
@@ -1911,7 +2052,8 @@ contains
 #ifdef COARRAY
             if (this_image() == 1 .or. self%log_output) then
 #endif
-               call self%writer(unit = self%display_unit, iotype = "none", v_list = [0], iostat = iostat, iomsg = iomsg)
+               ! The log shows only the parameters that take part in the run
+               call self%writer(unit = self%display_unit, iotype = "LOG", v_list = [0], iostat = iostat, iomsg = iomsg)
                if (self%log_output) flush(self%display_unit)
 #ifdef COARRAY
             end if !(this_image() == 1)
@@ -1980,7 +2122,9 @@ contains
    module subroutine swiftest_io_param_writer(self, unit, iotype, v_list, iostat, iomsg)
       !! author: David A. Minton
       !!
-      !! Dump integration parameters to file
+      !! Dump integration parameters to file. With iotype "LOG" (the header of the run's log) a parameter that only
+      !! configures a feature, such as TIDE_MODEL, is left out when the feature is off; the files (param.resolved.in)
+      !! hold every parameter.
       !!
       !! Adapted from David E. Kaufmann's Swifter routine io_param_restart.f90
       !! Adapted from Martin Duncan's Swift routine io_param_restart.f
@@ -1998,8 +2142,17 @@ contains
       ! Internals
       integer(I4B)                   :: nseeds, i
       integer(I4B), dimension(:), allocatable :: seed_now
+      logical :: lall, lvok, lsymba, lcollide
+
+      ! Every parameter, or (in the log) only those of the features in use
+      lall = (iotype /= "LOG")
 
       associate(param => self)
+         lvok = param%lyarkovsky .and. (param%yarkovsky_model == "VOKROUHLICKY")
+         ! SyMBA splits the massive bodies at GMTINY
+         lsymba = param%lmtiny_pl
+         ! The integrators that resolve collisions with the collision models: the others merge every collision
+         lcollide = param%lclose .and. ((lsymba .and. param%lclose_plpl) .or. (param%integrator == INT_IAS15))
          call io_param_writer_one("RESTART", param%lrestart, unit)
          call io_param_writer_one("T0", param%t0, unit)
          call io_param_writer_one("TSTART", param%tstart, unit)
@@ -2035,16 +2188,23 @@ contains
          call io_param_writer_one("MU2KG", param%MU2KG, unit)
          call io_param_writer_one("TU2S", param%TU2S , unit)
          call io_param_writer_one("DU2M", param%DU2M, unit)
+         if (len_trim(param%MU_name) > 0) call io_param_writer_one("MU_NAME", param%MU_name, unit)
+         if (len_trim(param%DU_name) > 0) call io_param_writer_one("DU_NAME", param%DU_name, unit)
+         if (len_trim(param%TU_name) > 0) call io_param_writer_one("TU_NAME", param%TU_name, unit)
          call io_param_writer_one("RHILL_PRESENT", param%lrhill_present, unit)
          call io_param_writer_one("EXTRA_FORCE", param%lextra_force, unit)
          call io_param_writer_one("CHK_CLOSE", param%lclose, unit)
+         if (lall .or. lsymba) call io_param_writer_one("CHK_PLPL", param%lclose_plpl, unit)
          call io_param_writer_one("ENERGY", param%lenergy, unit)
          call io_param_writer_one("GR", param%lgr, unit)
          call io_param_writer_one("ROTATION", param%lrotation, unit)
+         if (lall .or. param%lrigid_rotation) call io_param_writer_one("RIGID_ROTATION", param%lrigid_rotation, unit)
          call io_param_writer_one("TIDES", param%ltides, unit)
-         call io_param_writer_one("TIDE_MODEL", param%tide_model, unit)
+         if (lall .or. param%ltides) call io_param_writer_one("TIDE_MODEL", param%tide_model, unit)
          call io_param_writer_one("RADIATION", param%lradiation, unit)
-         call io_param_writer_one("RADIATION_SHADOW_MIN_RADIUS", param%radiation_shadow_rmin, unit)
+         ! The shadows of the radiation forces and of the Vokrouhlicky Yarkovsky model
+         if (lall .or. param%lradiation .or. lvok) &
+            call io_param_writer_one("RADIATION_SHADOW_MIN_RADIUS", param%radiation_shadow_rmin, unit)
          if (param%ltp_damping) then
             call io_param_writer_one("TP_DAMPING_TAU_E", param%tp_damping_tau_e, unit)
             call io_param_writer_one("TP_DAMPING_TAU_I", param%tp_damping_tau_i, unit)
@@ -2054,30 +2214,45 @@ contains
             call io_param_writer_one("TP_DAMPING_PLANE_STEPS", param%tp_damping_plane_steps, unit)
          end if
          call io_param_writer_one("YORP", param%lyorp, unit)
-         if (len_trim(param%yorp_file) > 0) call io_param_writer_one("YORP_FILE", param%yorp_file, unit)
+         if ((len_trim(param%yorp_file) > 0) .and. (lall .or. param%lyorp)) &
+            call io_param_writer_one("YORP_FILE", param%yorp_file, unit)
          call io_param_writer_one("YARKOVSKY", param%lyarkovsky, unit)
-         call io_param_writer_one("YARKOVSKY_MODEL", param%yarkovsky_model, unit)
-         call io_param_writer_one("YARKOVSKY_RHO_CP", param%yarkovsky_rho_cp, unit)
-         call io_param_writer_one("YARKOVSKY_NLAYER", param%yarkovsky_nlayer, unit)
+         if (lall .or. param%lyarkovsky) call io_param_writer_one("YARKOVSKY_MODEL", param%yarkovsky_model, unit)
+         ! The thermal state of the Vokrouhlicky model
+         if (lall .or. lvok) then
+            call io_param_writer_one("YARKOVSKY_RHO_CP", param%yarkovsky_rho_cp, unit)
+            call io_param_writer_one("YARKOVSKY_NLAYER", param%yarkovsky_nlayer, unit)
+         end if
          call io_param_writer_one("YARKOVSKY_SCHACH", param%lyarkovsky_schach, unit)
          call io_param_writer_one("INTERACTION_LOOPS", param%interaction_loops, unit)
-         call io_param_writer_one("ENCOUNTER_CHECK_PLPL", param%encounter_check_plpl, unit)
-         call io_param_writer_one("ENCOUNTER_CHECK_PLTP", param%encounter_check_pltp, unit)
-         call io_param_writer_one("ENCOUNTER_SAVE", param%encounter_save, unit)
-         call io_param_writer_one("COARRAY", param%lcoarray, unit)
+         ! The close encounter searches of SyMBA, and of RMVS for test particles, and the encounters SyMBA and IAS15 save
+         if (lall .or. (lsymba .and. param%lclose_plpl)) &
+            call io_param_writer_one("ENCOUNTER_CHECK_PLPL", param%encounter_check_plpl, unit)
+         if (lall .or. lsymba .or. (param%integrator == INT_RMVS)) &
+            call io_param_writer_one("ENCOUNTER_CHECK_PLTP", param%encounter_check_pltp, unit)
+         if (lall .or. lcollide .or. (lsymba .and. param%lclose)) call io_param_writer_one("ENCOUNTER_SAVE", param%encounter_save, unit)
+         ! Coarray test particles are for WHM, RMVS, Helio, and SyMBA (when CHK_PLPL is disabled)
+         if (lall .or. param%lcoarray .or. (param%integrator == INT_WHM) .or. (param%integrator == INT_RMVS) &
+                  .or. (param%integrator == INT_HELIO) &
+                  .or. ((param%integrator == INT_SYMBA) .and. (.not. param%lclose_plpl))) &
+            call io_param_writer_one("COARRAY", param%lcoarray, unit)
 
          if (param%lenergy) then
             call io_param_writer_one("FIRSTENERGY", param%lfirstenergy, unit)
          end if
          call io_param_writer_one("FIRSTKICK", param%lfirstkick, unit)
 
-         if (param%GMTINY >= 0.0_DP) call io_param_writer_one("GMTINY", param%GMTINY, unit)
-         if (param%min_GMfrag >= 0.0_DP) call io_param_writer_one("MIN_GMFRAG", param%min_GMfrag, unit)
-         call io_param_writer_one("COLLISION_MODEL", param%collision_model, unit)
-         if ((param%collision_model == "BOUNCE") .or. (param%collision_model == "FRAGGLE")) then
+         ! GMTINY splits the massive bodies under SyMBA. MIN_GMFRAG is the smallest fragment of Fraggle, and the mass at
+         ! which Ringmoons turns seeds into bodies (RINGMOONS_CONVERSIONS).
+         if ((param%GMTINY >= 0.0_DP) .and. (lall .or. lsymba)) call io_param_writer_one("GMTINY", param%GMTINY, unit)
+         if ((param%min_GMfrag >= 0.0_DP) .and. (lall .or. (lcollide .and. (param%collision_model == "FRAGGLE")) &
+                                                        .or. param%lringmoons_conversions)) &
+            call io_param_writer_one("MIN_GMFRAG", param%min_GMfrag, unit)
+         if (lall .or. lcollide) call io_param_writer_one("COLLISION_MODEL", param%collision_model, unit)
+         if (((param%collision_model == "BOUNCE") .or. (param%collision_model == "FRAGGLE")) .and. (lall .or. lcollide)) then
             call io_param_writer_one("COEFFICIENT_OF_RESTITUTION", param%restitution, unit)
          end if
-         if (param%collision_model == "FRAGGLE" ) then
+         if ((param%collision_model == "FRAGGLE") .and. (lall .or. lcollide)) then
             call io_param_writer_one("NFRAG_REDUCTION", param%nfrag_reduction, unit)
             call io_param_writer_one("BOUNCE_MASS_RATIO", param%bounce_mass_ratio, unit)
             call io_param_writer_one("NFRAG_MAX", param%nfrag_max, unit)
@@ -2088,13 +2263,17 @@ contains
             call random_seed(get = seed_now)
             call io_param_writer_one("SEED", [nseeds, seed_now(:)], unit)
          end if
-         if ((param%integrator == INT_RINGMOONS) .or. (param%integrator == INT_RINGMOONS_SYMBA)) &
+         if (param%lringmoons) then
+            call io_param_writer_one("RINGMOONS", param%lringmoons, unit)
+            call io_param_writer_one("RINGMOONS_CONVERSIONS", param%lringmoons_conversions, unit)
             call io_param_writer_one("RING_FILE", param%ring_file, unit)
+         end if
          if (allocated(param%ext_param_name)) then
             do i = 1, size(param%ext_param_name)
                call io_param_writer_one(trim(param%ext_param_name(i)), param%ext_param_value(i), unit)
             end do
          end if
+         if (param%integrator == INT_TU4) call io_param_writer_one("COMPOSITION", param%composition, unit)
          if (param%integrator == INT_IAS15) call io_param_writer_one("IAS15_EPSILON", param%ias15_epsilon, unit)
          if (len_trim(param%ext_pert_dir) > 0) then
             call io_param_writer_one("EXT_PERT_DIR", param%ext_pert_dir, unit)
@@ -2406,6 +2585,7 @@ contains
          if (param%lrotation) then
             self%L0(:) = self%Ip(3) * self%mass * self%radius**2 * self%rot(:) * DEG2RAD
             self%dL(:) = 0.0_DP
+            self%dLmag = 0.0_DP
          end if
       end if
       return
@@ -2452,11 +2632,18 @@ contains
          ierr = swiftest_arrow_read_frame_system(self, param%nc_in, tmp_param)
          param%ltp_physical = tmp_param%ltp_physical ! Found in the input: test particles carry physical properties
          param%ltp_migration = tmp_param%ltp_migration ! Found in the input: test particles carry a migration timescale
+         param%lfigure_response = tmp_param%lfigure_response ! Found in the input: figures that respond (figures.arrows)
+         param%nfigure_mode = tmp_param%nfigure_mode
+         param%lfigure_core = tmp_param%lfigure_core
+         ! Their deformation is booked to the tides, whose ledger entry must exist before a restart reads its totals
+         if (param%lfigure_response .and. param%lenergy) i = self%register_ledger("tides")
          deallocate(tmp_param)
          if (ierr /= 0) call base_util_exit(FAILURE, param%display_unit)
          if (param%lrestart) call swiftest_arrow_read_run_state(param%nc_in, param)
       end if
 
+      ! The inertia tensors of the bodies with an attitude and a field are those their fields give (#291)
+      call swiftest_figure_setup(self, param)
       param%lnon_spherical_cb = (self%cb%j2rp2 /= 0.0_DP) .or. (self%cb%j4rp4 /= 0.0_DP) .or. allocated(self%cb%c_lm)
       if (.not.param%lnon_spherical_cb) then
          if (allocated(self%pl%aobl)) deallocate(self%pl%aobl)
@@ -2583,7 +2770,15 @@ contains
 
       name = trim(adjustl(integrator))
       call swiftest_io_toupper(name)
-      if (swiftest_extension_integrator(name, base, extension)) then
+      ! ringmoons and ringmoons-symba are SyMBA with the Ringmoons add-on, without and with conversions between seeds and
+      ! SyMBA bodies. The parameter file can still set RINGMOONS and RINGMOONS_CONVERSIONS itself
+      if ((name == INT_RINGMOONS) .or. (name == "RINGMOONS_SYMBA")) then
+         self%integrator = INT_SYMBA
+         self%extension = ""
+         self%lringmoons = .true.
+         self%lringmoons_conversions = (name == "RINGMOONS_SYMBA")
+         self%lringmoons_conversions_given = .true.
+      else if (swiftest_extension_integrator(name, base, extension)) then
          self%integrator = base
          self%extension = extension
       else
@@ -2642,7 +2837,12 @@ contains
       call self%reader(LUN, iotype= "none", v_list=[""], iostat = ierr, iomsg = errmsg)
       if (ierr == 0) return
 
+#ifdef COARRAY
+      if (this_image() == 1) write(self%display_unit, *) "Error reading parameter file: " // trim(adjustl(errmsg))
+      sync all
+#else
       write(self%display_unit, *) "Error reading parameter file: " // trim(adjustl(errmsg))
+#endif
       call base_util_exit(FAILURE, self%display_unit)
    end subroutine swiftest_io_read_in_param
 

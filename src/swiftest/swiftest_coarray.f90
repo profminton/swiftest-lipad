@@ -115,6 +115,9 @@ contains
       call co_broadcast(param%MU2KG, 1)
       call co_broadcast(param%TU2S, 1)
       call co_broadcast(param%DU2M, 1)
+      call co_broadcast(param%MU_name, 1)
+      call co_broadcast(param%DU_name, 1)
+      call co_broadcast(param%TU_name, 1)
       call co_broadcast(param%GU, 1)
       call co_broadcast(param%inv_c2, 1)
       call co_broadcast(param%GMTINY, 1)
@@ -139,6 +142,7 @@ contains
       call co_broadcast(param%lextra_force, 1)
       call co_broadcast(param%lbig_discard, 1)
       call co_broadcast(param%lclose, 1)
+      call co_broadcast(param%lclose_plpl, 1)
       call co_broadcast(param%lenergy, 1)
       call co_broadcast(param%lnon_spherical_cb, 1)
       call co_broadcast(param%lrotation, 1)
@@ -162,6 +166,7 @@ contains
       call co_broadcast(param%log_output , 1)
       call co_broadcast(param%lgr, 1)
       call co_broadcast(param%lgr_pseudovel, 1)
+      call co_broadcast(param%composition, 1)
       call co_broadcast(param%ias15_epsilon, 1)
       call co_broadcast(param%lradiation, 1)
       call co_broadcast(param%radiation_shadow_rmin, 1)
@@ -195,6 +200,9 @@ contains
       call co_broadcast(param%sigma_sys, 1)
       call co_broadcast(param%yark_radius_threshold_sys, 1)
       call co_broadcast(param%ring_file, 1)
+      call co_broadcast(param%lringmoons, 1)
+      call co_broadcast(param%lringmoons_conversions, 1)
+      call co_broadcast(param%lringmoons_conversions_given, 1)
       call coclone(param%seed)
       call co_broadcast(param%lcoarray, 1)
 
@@ -528,6 +536,7 @@ contains
       use whm, only: whm_tp, whm_coarray_cocollect_tp
       use helio, only: helio_tp, helio_coarray_cocollect_tp
       use rmvs, only: rmvs_tp, rmvs_coarray_cocollect_tp
+      use symba, only: symba_tp, symba_coarray_cocollect_tp
       implicit none
       ! Arguments
       class(swiftest_nbody_system), target, intent(inout) :: self
@@ -546,6 +555,8 @@ contains
       end if
 
       select type(tp => self%tp)
+      type is (symba_tp)
+         call symba_coarray_cocollect_tp(tp)
       type is (rmvs_tp)
          call rmvs_coarray_cocollect_tp(tp)
       type is (helio_tp)
@@ -620,6 +631,7 @@ contains
       use whm, only: whm_tp
       use helio, only: helio_tp
       use rmvs, only: rmvs_tp
+      use symba, only: symba_tp
       implicit none
       ! Arguments
       class(swiftest_nbody_system), target, intent(inout) :: self
@@ -654,6 +666,11 @@ contains
          counts(1:nremaining) = counts(1:nremaining) + 1
 
          select type(tp => nbody_system%tp)
+         type is (symba_tp)
+            call coscatter(tp%levelg, counts)
+            call coscatter(tp%levelm, counts)
+            if (allocated(tp%ltaken)) deallocate(tp%ltaken)
+            call swiftest_coarray_scatter_tp(tp, counts)
          type is (rmvs_tp)
             call coscatter(tp%lperi, counts)
             call coscatter(tp%plperP, counts)

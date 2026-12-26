@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import swiftest
@@ -37,10 +38,13 @@ def test_status_table(tmp_path, integrator):
 
     header, rows = _table(tmp_path / "swiftest.log")
     counts = ["pl", "plm", "tp"] if integrator == "symba" else ["pl", "tp"]
-    assert header == ["time", "done", *counts, "dE/|E0|", "dL/L0", "dM/M0", "wall/step", "elapsed", "ETA"]
+    assert header == ["time", "done", *counts, "dE_num/|E0|", "dE_mod/|E0|", "dL/L0", "dM/M0", "wall/step", "elapsed", "ETA"]
     assert [float(row[0]) for row in rows] == pytest.approx([0.0, 0.25, 0.5, 0.75, 1.0])
     assert rows[-1][1] == "100.0%"
     assert all(row[header.index("pl")] == "2" and row[header.index("tp")] == "1" for row in rows)
+    # Nothing in this run is a modeled source or sink of energy, so all of the change is numerical error
+    assert all(float(row[header.index("dE_mod/|E0|")]) == 0.0 for row in rows)
+    assert any(float(row[header.index("dE_num/|E0|")]) != 0.0 for row in rows[1:])
 
 
 def test_status_table_addon_counts(tmp_path):
@@ -70,11 +74,15 @@ def test_status_table_external_perturbers(tmp_path):
 
     header, main = _table(tmp_path / "swiftest.log")
     assert header[-2:] == ["elapsed", "ETA"]
+    # The perturbers' field is a modeled source of energy, much larger than the numerical error (#288)
+    dE_num = np.array([float(row[header.index("dE_num/|E0|")]) for row in main])
+    dE_mod = np.array([float(row[header.index("dE_mod/|E0|")]) for row in main])
+    assert np.max(np.abs(dE_mod)) > 100 * np.max(np.abs(dE_num))
     tmain = [float(row[0]) for row in main]
     assert tmain == pytest.approx([0.0, 30.0, 60.0, 90.0, 120.0])
 
     header, rows = _table(tmp_path / "external_perturbers" / "swiftest.log")
-    assert header == ["time", "done", "pl", "tp", "dE/|E0|", "dL/L0", "dM/M0", "wall/step"]
+    assert header == ["time", "done", "pl", "tp", "dE_num/|E0|", "dE_mod/|E0|", "dL/L0", "dM/M0", "wall/step"]
     # The child steps 34.348 days at a time. The main frame at 30 days comes before its second step, so it has no child
     # report; each of the others has one, from the child's first step at or after it
     dtc = 34.348
@@ -87,7 +95,11 @@ def _log_without_timing(path: Path) -> list[str]:
 
     lines = []
     for line in path.read_text().splitlines():
-        line = re.sub(r"(Serial pair interaction cost =|Total wall time:|Wall time of the steps:).*", r"\1", line)
+        line = re.sub(
+            r"(Effective thread team cost =|Serial pair interaction cost =|Total wall time:|Wall time of the steps:).*",
+            r"\1",
+            line,
+        )
         fields = line.split()
         if len(fields) > 2 and fields[1].endswith("%"):
             # A table row: the main table ends with wall/step, elapsed and ETA, an external perturber's with wall/step
@@ -122,3 +134,61 @@ def test_log_is_the_same_for_every_display_style(tmp_path):
     assert all(logs[style] == logs["CLASSIC"] for style in logs)
     header, rows = _table(tmp_path / "CLASSIC" / "swiftest.log")
     assert len(rows) == 5
+
+
+def _log_params(log: Path) -> dict[str, str]:
+    """The parameters echoed at the top of a log, before its start banner."""
+    params = {}
+    for line in log.read_text().splitlines():
+        if "*****" in line:
+            break
+        fields = line.split()
+        if fields:
+            params[fields[0]] = " ".join(fields[1:])
+    return params
+
+
+@pytest.mark.parametrize(
+    ("integrator", "features", "shown", "hidden"),
+    [
+        (
+            "whm",
+            {},
+            ["CHK_CLOSE", "TIDES", "YARKOVSKY", "RADIATION", "COARRAY"],
+            [
+                "TIDE_MODEL",
+                "YARKOVSKY_MODEL",
+                "YARKOVSKY_NLAYER",
+                "RADIATION_SHADOW_MIN_RADIUS",
+                "COLLISION_MODEL",
+                "GMTINY",
+                "ENCOUNTER_CHECK_PLPL",
+                "ENCOUNTER_CHECK_PLTP",
+                "ENCOUNTER_SAVE",
+            ],
+        ),
+        (
+            "symba",
+            {"tides": True},
+            ["TIDE_MODEL", "GMTINY", "COLLISION_MODEL", "ENCOUNTER_CHECK_PLPL", "ENCOUNTER_SAVE"],
+            ["YARKOVSKY_MODEL", "YARKOVSKY_RHO_CP", "COARRAY"],
+        ),
+    ],
+)
+def test_log_echoes_only_parameters_in_use(tmp_path, integrator, features, shown, hidden):
+    """
+    The log echoes a parameter that configures a feature only when the feature is in use; param.resolved.in, which a
+    restart compares against, keeps every parameter.
+    """
+    sim = swiftest.Simulation(simdir=tmp_path, integrator=integrator, tstop=0.02, dt=0.01, **features, verbose=False)
+    sim.add_body(name="Sun", mass=1.0, radius=0.00465, rh=[0, 0, 0], vh=[0, 0, 0], rot=[0, 0, 1.0], Ip=[0.07] * 3)
+    sim.add_body(name="Jup", a=5.2, e=0.05, inc=1.0, mass=1e-3, radius=4.7e-4, rot=[0, 0, 1.0], Ip=[0.25] * 3)
+    sim.run()
+
+    logged = _log_params(tmp_path / "swiftest.log")
+    resolved = swiftest.io.read_swiftest_param(tmp_path / "data.swiftest" / "param.resolved.in", {}, verbose=False)
+    for key in shown:
+        assert key in logged, key
+    for key in hidden:
+        assert key not in logged, key
+        assert key in resolved, key
