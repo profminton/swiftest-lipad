@@ -207,6 +207,46 @@ for t in SNAPSHOTS:
     print(f"t = {t:6.0f} yr  bodies {n[-1]:7.1f}  sub-embryos {sub.sum():3d}  largest {m[0]:.2e} g")
 
 # %%
+# The Distribution in Motion
+# --------------------------
+# The same distribution at every output, a hundred years apart, as in the animation of Figure 12 of the paper. The
+# faint curve is the initial distribution of the 4000 bodies, and the red curve is the latest SyMBA distribution of
+# Figure 12 that the run has reached.
+
+from matplotlib.animation import FuncAnimation  # noqa: E402
+
+fig_anim, ax = plt.subplots(figsize=(7, 5), constrained_layout=True)
+ax.step(m0, np.arange(1, NBODY + 1), where="post", color="0.7", lw=1.2, label="the 4000 bodies at t = 0")
+(symba_line,) = ax.plot([], [], "-", color="#d62728", lw=1.5, label="SyMBA (LDT12 Fig. 12)")
+(lipad_line,) = ax.step([], [], where="post", color="k", lw=1.5, label="Swiftest-LIPAD")
+(sub_points,) = ax.plot([], [], "o", color="k", ms=4, label="sub-embryos")
+ax.axvline(MTR * MSUN_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
+ax.set(xscale="log", yscale="log", xlim=(1e23, 3e25), ylim=(1, 5000), xlabel="Mass (g)", ylabel="N(>m)")
+ax.grid(alpha=0.25)
+title = ax.set_title("")
+ax.legend(handles=[lipad_line, sub_points, symba_line, ax.lines[0]], loc="lower left")
+
+
+def draw_frame(k):
+    """Draws output frame k: the LIPAD distribution, its sub-embryos, and the latest SyMBA curve reached."""
+    m, n, sub = cumulative(k)
+    lipad_line.set_data(m, n)
+    sub_points.set_data(m[sub], n[sub])
+    reached = [t for t in SYMBA_FIG12 if t <= t_out[k] + 1e-6]
+    if reached:
+        symba_line.set_data(*SYMBA_FIG12[reached[-1]])
+        symba_line.set_label(f"SyMBA at {reached[-1]:,} yr (LDT12 Fig. 12)")
+    else:
+        symba_line.set_data([], [])
+        symba_line.set_label("SyMBA (LDT12 Fig. 12)")
+    ax.legend(handles=[lipad_line, sub_points, symba_line, ax.lines[0]], loc="lower left")
+    title.set_text(f"t = {t_out[k]:,.0f} yr")
+    return lipad_line, sub_points, symba_line, title
+
+
+animation = FuncAnimation(fig_anim, draw_frame, frames=len(t_out), interval=120)
+
+# %%
 # The distributions of the two codes agree while the bodies are tracers, which the statistical routines alone evolve.
 # Once bodies reach the tracer mass and become sub-embryos, they can grow only by whole tracers, so they pile up at one
 # and two tracer masses, as the paper finds; the largest bodies and the overall growth rate still match the direct

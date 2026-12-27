@@ -104,7 +104,6 @@ def run_lipad(tmpdir, subembryo, friction=True):
         nstat_ratio=4,
         density_ps=RHO * AU_CM**3 / MSUN_G,
         radius_frag_min=30e5 / AU_CM,
-        radius_ps_max=3000e5 / AU_CM,
         collisional_damping=False,
         viscous_stirring=True,
         dynamical_friction=friction,

@@ -120,7 +120,6 @@ def run_lipad(case, tmpdir):
         nstat_ratio=4,
         density_ps=m_ps / (4 / 3 * np.pi * s**3),
         radius_frag_min=s / 10,
-        radius_ps_max=s * 10,
         collisional_damping=False,
         viscous_stirring=True,
         dynamical_friction=False,

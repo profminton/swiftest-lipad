@@ -159,13 +159,15 @@ def largest_near(data, gmtiny, a0, da):
 
 
 simdir = os.environ.get("WL19_SIMDIR")
+rundir = None
 if simdir:
     sim = swiftest.Simulation(simdir=simdir, read_data=True, verbose=False)
     data = sim.data
 else:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        sim = run(tmpdir, ntracer=GALLERY["ntracer"], a_out=GALLERY["a_out"], tstop=GALLERY["tstop"], tstep_out=1.0e3)
-        data = sim.to_xarray("data").load()
+    # The run's directory is kept until the end of the script, so that the animation below can read the frames
+    rundir = tempfile.TemporaryDirectory()
+    sim = run(rundir.name, ntracer=GALLERY["ntracer"], a_out=GALLERY["a_out"], tstop=GALLERY["tstop"], tstep_out=250.0)
+    data = sim.to_xarray("data").load()
 gmtiny = sim.param["GMTINY"]
 t_myr = data.time.values / 1e6
 m1au = largest_near(data, gmtiny, 1.0, 0.05) / MEARTH
@@ -208,6 +210,27 @@ fig.tight_layout()
 plt.show()
 
 # %%
+# The Disk in Motion
+# ------------------
+# Eccentricity against semimajor axis at every output. The color of a tracer is the radius of the planetesimals it
+# stands for, and that of a sub-embryo or embryo its own radius. A marker's area grows with the body's mass, so the
+# bodies that outgrow their tracers stand out among the tracers, which all have the same mass.
+
+fig_anim, ax = plt.subplots(figsize=(8, 4.5), constrained_layout=True)
+ax.grid(alpha=0.25)
+animation = swiftest.visualize.element_scatter(
+    sim,
+    "a",
+    "e",
+    color_by="radius_ps",
+    norm="log",
+    color_label="Radius (km)",
+    max_size=12.0,
+    xlim=(A_IN - 0.05, (A_OUT if rundir is None else GALLERY["a_out"]) + 0.05),  # the disk, without the giant planets
+    ax=ax,
+)
+
+# %%
 # What to Expect
 # --------------
 # The largest bodies near 1 AU run away from the 30 km planetesimals within the first 10,000 years. In the gallery run
@@ -218,3 +241,6 @@ plt.show()
 # largest bodies pass :math:`10^{-3}\,M_\oplus` near 0.1 Myr, slower than Chambers' :math:`t^3` once the
 # planetesimals grind down, and stop near the isolation mass, about 0.1 Earth masses at 1 AU, by 2 Myr. The short
 # gallery run covers only the runaway phase.
+
+if rundir is not None:
+    rundir.cleanup()
