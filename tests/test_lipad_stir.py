@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Viscous stirring in the SyMBA-LIPAD integrator: a cold ring of tracers is heated, the energy the encounters add is booked
+Viscous stirring with the LIPAD extension: a cold ring of tracers is heated, the energy the encounters add is booked
 to the "viscous_stirring" ledger entry, the z component of angular momentum is conserved, and the results do not depend
 on the number of threads or on a restart. The comparison with a direct N-body simulation is gallery example 6.3.
 """
@@ -37,7 +37,8 @@ def cold_ring(tmp_path: Path) -> Path:
     rng = np.random.default_rng(34)
     sim = swiftest.Simulation(
         simdir=tmp_path / "sim",
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=60.0,
         dt=0.005,
         istep_out=1200,
@@ -48,7 +49,7 @@ def cold_ring(tmp_path: Path) -> Path:
         verbose=False,
     )
     sim.clean()
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=4,
         density_ps=M_PS / (4 / 3 * np.pi * S_PS**3),
         radius_frag_min=S_PS / 10,

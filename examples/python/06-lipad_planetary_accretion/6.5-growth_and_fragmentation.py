@@ -72,7 +72,8 @@ def run_lipad(tmpdir, mtot, ntracer, radius_km, rho, a, e_rms, i_rms, tstop, dt,
     m_ps = 4 / 3 * np.pi * rho * s**3
     sim = swiftest.Simulation(
         simdir=tmpdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=dt,
         tstep_out=tstep_out,
@@ -83,7 +84,7 @@ def run_lipad(tmpdir, mtot, ntracer, radius_km, rho, a, e_rms, i_rms, tstop, dt,
         seed=seed,  # the collisions are random; a fixed seed makes the run repeatable
         verbose=False,
     )
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=2,
         density_ps=rho,
         radius_frag_min=S_FRAG,

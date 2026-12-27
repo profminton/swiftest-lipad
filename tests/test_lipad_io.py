@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Input and output of the SyMBA-LIPAD integrator: the LIPAD_* parameter keys, and the planetesimal size of each body
+Input and output of the LIPAD extension: the LIPAD_* parameter keys, and the planetesimal size of each body
 (mass_ps and radius_ps in pl_states.arrows).
 """
 
@@ -55,7 +55,7 @@ def _patch(param: Path, updates: dict[str, str]) -> None:
 
 def _run(simdir: Path, param_file: str) -> subprocess.CompletedProcess:
     # The driver stops the process it runs in on an error, so run it in its own
-    code = f"from swiftest.core import driver; driver('lipad', '{param_file}', 'QUIET')"
+    code = f"from swiftest.core import driver; driver('symba', '{param_file}', 'QUIET')"
     return subprocess.run([sys.executable, "-c", code], cwd=simdir, capture_output=True, text=True, timeout=600)
 
 
@@ -66,6 +66,7 @@ def lipad_sim(tmp_path: Path) -> tuple[Path, dict[str, float]]:
     sim = swiftest.Simulation(
         simdir=simdir,
         integrator="symba",
+        extensions=["lipad"],
         tstop=2.0,
         dt=0.01,
         istep_out=50,

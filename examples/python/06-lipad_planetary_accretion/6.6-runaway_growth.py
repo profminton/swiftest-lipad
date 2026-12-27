@@ -117,7 +117,8 @@ def run_lipad(tmpdir, ntracer, tstop, seed):
     rng = np.random.default_rng(seed[1])
     sim = swiftest.Simulation(
         simdir=tmpdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=0.0025,
         tstep_out=0.0025,
@@ -128,7 +129,7 @@ def run_lipad(tmpdir, ntracer, tstop, seed):
         verbose=False,
     )
     sim.set_parameter(gmtiny=sim.GU * mtr * (1 + 1e-9), verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=1,
         density_ps=RHO,
         radius_frag_min=0.1 * s0,

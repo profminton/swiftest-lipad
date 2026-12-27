@@ -16,7 +16,7 @@ so the drift peaks at :math:`\eta v_K` for :math:`\mathrm{St} = 1`, which is met
 (:math:`\mathrm{St} \gg 1`) barely feel the gas.
 
 This example places tracers from 10 microns to 10 km on circular orbits at 1 AU in a minimum-mass (Hayashi) nebula and
-measures how fast each drifts. The LIPAD integrator handles this span of stopping times, from far below the time
+measures how fast each drifts. The LIPAD extension handles this span of stopping times, from far below the time
 step to thousands of orbits, by moving each tracer in one of three ways: with drag in the statistical step, with its
 drift cut into substeps shorter than its stopping time, or at its terminal velocity. The theory curve uses the same drag
 law as the integrator (LIPAD's, from Levison et al. 2012, Section 2.4.1). The stopping time of bodies larger than the
@@ -115,7 +115,8 @@ gmtiny = GM_SUN * 1e-9
 with tempfile.TemporaryDirectory() as tmpdir:
     sim = swiftest.Simulation(
         simdir=f"{tmpdir}/drift",
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=2.0,
         dt=0.01,
         istep_out=5,
@@ -124,7 +125,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         general_relativity=False,
         verbose=False,
     )
-    sim.set_lipad(gas_density0=RHO_G0, density_ps=RHO_P, nstat_ratio=3, collisional_damping=False, viscous_stirring=False)
+    sim.lipad.set_parameter(gas_density0=RHO_G0, density_ps=RHO_P, nstat_ratio=3, collisional_damping=False, viscous_stirring=False)
     sim.add_solar_system_body("Sun")
     sim.add_body(
         name=names,
@@ -153,7 +154,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
     z0 = 0.5 * ZS0
     sim2 = swiftest.Simulation(
         simdir=f"{tmpdir}/settle",
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=3.0,
         dt=0.005,
         istep_out=4,
@@ -162,7 +164,9 @@ with tempfile.TemporaryDirectory() as tmpdir:
         general_relativity=False,
         verbose=False,
     )
-    sim2.set_lipad(gas_density0=RHO_G0, density_ps=RHO_P, nstat_ratio=3, collisional_damping=False, viscous_stirring=False)
+    sim2.lipad.set_parameter(
+        gas_density0=RHO_G0, density_ps=RHO_P, nstat_ratio=3, collisional_damping=False, viscous_stirring=False
+    )
     sim2.add_solar_system_body("Sun")
     snames = [f"S{i}" for i in range(settle.size)]
     vgas = np.sqrt(GM_SUN / np.hypot(1.0, z0)) * (1 - gas_state(1.0)[2])

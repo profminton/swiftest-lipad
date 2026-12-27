@@ -132,7 +132,8 @@ def run(simdir, inc):
     """Runs two embryos of inclination inc in the pebble stream and returns the output."""
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=TSTOP,
         dt=0.05,
         istep_out=60,
@@ -143,7 +144,7 @@ def run(simdir, inc):
         seed=[15, 2015],
         verbose=False,
     )
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         gas_density0=RHO0,
         gas_density_index=RHO_INDEX,
         gas_scale_height0=ZS0,

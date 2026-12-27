@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Accretion of tracers by sub-embryos and embryos in the SyMBA-LIPAD integrator. As in LIPAD (routine
+Accretion of tracers by sub-embryos and embryos with the LIPAD extension. As in LIPAD (routine
 discard_mass_merge5_mtiny_nogen), a tracer that hits a larger body is always accreted whole, whatever the collision model.
 A sub-embryo keeps its own velocity when it accretes a tracer, since the tracers have no direct dynamical effect on it;
 the energy and angular momentum this takes from the system are booked to the "subembryo_accretion" ledger entry. A full
@@ -33,7 +33,8 @@ def _pair(simdir: Path, collision_model: str = "merge", with_tracer: bool = True
     """A sub-embryo on a circular orbit at 1 AU, and a tracer just outside it that falls straight onto it."""
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=0.05,
         dt=0.0005,
         istep_out=10,
@@ -45,7 +46,7 @@ def _pair(simdir: Path, collision_model: str = "merge", with_tracer: bool = True
     )
     sim.clean()
     sim.set_parameter(gmtiny=sim.GU * 7e-9, verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         mass_embryo=1e-7,
         collisional_damping=False,
         viscous_stirring=False,

@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Type I migration and damping by the gas disk in the SyMBA-LIPAD integrator. As in LIPAD (routine a_typeI), a body in the
+Type I migration and damping by the gas disk with the LIPAD extension. As in LIPAD (routine a_typeI), a body in the
 gas disk feels the acceleration of Papaloizou & Larwood (2000) with the migration and damping times of Tanaka et al.
 (2002) and Tanaka & Ward (2004). An embryo alone in the disk is compared with an independent integration of the same
 equations of motion, and the energy and angular momentum the disk takes are booked to the "type1" ledger entry.
@@ -39,7 +39,8 @@ def _embryo(simdir: Path, rin: float = 0.0, edge: float = 0.0) -> tuple[Path, fl
     """An Earth-mass embryo on an eccentric, inclined orbit in a gas disk, with Type I as the only process."""
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=TSTOP,
         dt=0.01,
         tstep_out=50.0,
@@ -51,7 +52,7 @@ def _embryo(simdir: Path, rin: float = 0.0, edge: float = 0.0) -> tuple[Path, fl
     )
     sim.clean()
     sim.set_parameter(gmtiny=sim.GU * 1e-9, verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         mass_embryo=1e-7,
         gas_density0=RHO0,
         gas_density_index=ALPHA,

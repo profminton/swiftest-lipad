@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Mass transfer between size bins in the SyMBA-LIPAD integrator (LIPAD_MASS_TRANSFER; LIPAD's mxfer): a tracer whose
+Mass transfer between size bins with the LIPAD extension (LIPAD_MASS_TRANSFER; LIPAD's mxfer): a tracer whose
 planetesimals have grown by sweeping up planetesimals at least two size bins smaller turns tracers of those bins into
 copies of its size, so that the mass it accreted leaves them.
 """
@@ -49,7 +49,8 @@ def _ring(simdir: Path, nbig, nsmall, tstop, dt, seed, fragmentation=True, **lip
     n = nbig + nsmall
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=dt,
         istep_out=int(round(tstop / dt / 4)),
@@ -62,7 +63,7 @@ def _ring(simdir: Path, nbig, nsmall, tstop, dt, seed, fragmentation=True, **lip
         verbose=False,
     )
     sim.clean()
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=2,
         density_ps=RHO,
         radius_frag_min=S_MIN,

@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Gaps opened in the gas disk by embryos in the SyMBA-LIPAD integrator (LIPAD_GAPS). As in LIPAD (routines gaps_gen,
+Gaps opened in the gas disk by embryos with the LIPAD extension (LIPAD_GAPS). As in LIPAD (routines gaps_gen,
 gaps_test and gaps_replu), a body that meets the gap-opening criterion of Crida, Morbidelli & Masset (2006) clears the gas
 from an annulus around its orbit: there is no gas drag and no Type I migration in it, and, with LIPAD_GAPS_REPULSIVE, the
 pressure gradient of the gas just outside the gap is reversed, so solids drifting in from outside are pushed back out.
@@ -61,7 +61,8 @@ def _jupiter(
     """A Jupiter-mass embryo at 5.2 AU in a Hayashi gas disk with gaps, and optionally a grain on a circular orbit."""
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=0.05,
         tstep_out=tstop / 10,
@@ -73,7 +74,7 @@ def _jupiter(
     )
     sim.clean()
     sim.set_parameter(gmtiny=sim.GU * 1e-9, verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         gas_density0=RHO0,
         gas_density_index=ALPHA,
         gas_scale_height0=ZS0,

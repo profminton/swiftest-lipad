@@ -14,7 +14,7 @@ scattering, which pumps up their eccentricities and inclinations:
   initial rms values of :math:`7 \times 10^{-5}`, but its figure starts both at about :math:`1.2 \times 10^{-5}`, which
   is used here.
 
-The LIPAD integrator handles the scattering statistically. Each tracer stands for several planetesimals; at each
+The LIPAD extension handles the scattering statistically. Each tracer stands for several planetesimals; at each
 statistical step it has :math:`p = n \sigma w f_g \, \delta t` encounters with the planetesimals of each size bin, within
 two Hill radii, where :math:`n` is their number density, :math:`\sigma` the part of the encounter circle the disk's
 thickness allows, :math:`w` the encounter speed including the shear, and :math:`f_g` the gravitational focusing. For
@@ -105,7 +105,8 @@ def run_lipad(case, tmpdir):
     n = case["ntracer"]
     sim = swiftest.Simulation(
         simdir=tmpdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=TSTOP,
         dt=0.005,
         tstep_out=TSTOP / 40,
@@ -115,7 +116,7 @@ def run_lipad(case, tmpdir):
         seed=[2012, 34],  # the encounters are random; a fixed seed makes the run repeatable
         verbose=False,
     )
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=4,
         density_ps=m_ps / (4 / 3 * np.pi * s**3),
         radius_frag_min=s / 10,

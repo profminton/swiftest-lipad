@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Planetesimal-driven migration of sub-embryos in the SyMBA-LIPAD integrator (LIPAD routines smem_migr*, migr_*). A
+Planetesimal-driven migration of sub-embryos with the LIPAD extension (LIPAD routines smem_migr*, migr_*). A
 sub-embryo in a cold ring of tracers several times its mass migrates through statistical encounters with the
 planetesimals the tracers stand for. The tangential acceleration that drives it is booked to the "subembryo_migration"
 ledger entry, which closes the books; the deviates are named by body, step and event, so the run does not depend on
@@ -36,7 +36,8 @@ def _ring(simdir: Path, e_sigma: float = 1e-3, tstop: float = 100.0) -> Path:
     rng = np.random.default_rng(2)
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=0.01,
         istep_out=1000,
@@ -49,7 +50,7 @@ def _ring(simdir: Path, e_sigma: float = 1e-3, tstop: float = 100.0) -> Path:
     )
     sim.clean()
     sim.set_parameter(gmtiny=sim.GU * 0.5 * (M_EMB + M_TR), verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         mass_embryo=10 * M_EMB,
         collisional_damping=False,
         viscous_stirring=False,

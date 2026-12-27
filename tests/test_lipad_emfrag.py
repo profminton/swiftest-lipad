@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Embryo fragmentation in the SyMBA-LIPAD integrator (LIPAD_EMBRYO_FRAGMENTATION, LIPAD's lemfrag; routines
+Embryo fragmentation with the LIPAD extension (LIPAD_EMBRYO_FRAGMENTATION, LIPAD's lemfrag; routines
 discard_mass_merge5_mtiny_nogen and _mtiny, emfrac_bounce and emfrac_update_nogen and _gen of Levison et al.'s
 swift_lipadBC.f). A collision of two sub-embryos, or of a tracer with an embryo, either merges, bounces with an exchange
 of mass once the bodies have separated, or disrupts both bodies into tracers. These tests set up head-on collisions of
@@ -51,7 +51,8 @@ def _pair(
     """Body A on a circular orbit at 1 AU, and body B just outside it moving straight at it with speed dv (AU/y)."""
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=DT,
         istep_out=istep_out,
@@ -63,7 +64,7 @@ def _pair(
     )
     sim.clean()
     sim.set_parameter(gmtiny=sim.GU * MTINY, verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         mass_embryo=1e-7,
         collisional_damping=False,
         viscous_stirring=False,

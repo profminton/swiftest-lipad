@@ -76,7 +76,8 @@ hill = (2 * MTOT / NBODY / 3) ** (1 / 3)  # reduced Hill radius of a body of the
 with tempfile.TemporaryDirectory() as tmpdir:
     sim = swiftest.Simulation(
         simdir=tmpdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=SNAPSHOTS[-1],
         dt=0.01,
         tstep_out=100.0,
@@ -87,7 +88,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         verbose=False,
     )
     sim.set_parameter(gmtiny=sim.GU * MTR * (1 + 1e-7))
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         mass_embryo=1e-3,
         density_ps=RHO,
         rmin_disk=0.95,

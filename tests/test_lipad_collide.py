@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Statistical collisions in the SyMBA-LIPAD integrator: collisional damping of a ring of tracers, its "collisional_damping"
+Statistical collisions with the LIPAD extension: collisional damping of a ring of tracers, its "collisional_damping"
 ledger entry, conservation of the z component of angular momentum, and results that do not depend on the number of
 threads or on a restart. The comparison with a direct simulation of colliding bodies is gallery example 6.2.
 """
@@ -31,7 +31,7 @@ MASS = 1e-13  # solar masses: too small to stir the ring
 
 
 def _run(simdir: Path, param_file: str, threads: int = 2) -> subprocess.CompletedProcess:
-    code = f"from swiftest.core import driver; driver('lipad', '{param_file}', 'QUIET')"
+    code = f"from swiftest.core import driver; driver('symba', '{param_file}', 'QUIET')"
     env = {**os.environ, "OMP_NUM_THREADS": str(threads)}
     return subprocess.run([sys.executable, "-c", code], cwd=simdir, capture_output=True, text=True, timeout=600, env=env)
 
@@ -66,7 +66,8 @@ def ring(tmp_path: Path) -> Path:
     rng = np.random.default_rng(12)
     sim = swiftest.Simulation(
         simdir=tmp_path / "sim",
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=1000.0,
         dt=0.2,
         istep_out=500,
@@ -77,7 +78,7 @@ def ring(tmp_path: Path) -> Path:
         verbose=False,
     )
     sim.clean()
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=1,
         density_ps=MASS / (4 / 3 * np.pi * RADIUS**3),
         radius_frag_min=RADIUS / 10,

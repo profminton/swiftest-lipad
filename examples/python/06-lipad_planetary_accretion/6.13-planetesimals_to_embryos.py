@@ -73,7 +73,8 @@ def run(simdir, ntracer=N_TRACER, a_out=A_OUT, tstop=2.0e6, tstep_out=1.0e4, dt=
     hill = (2 * m_ps / 3) ** (1 / 3)  # reduced Hill radius of a planetesimal
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=dt,
         tstep_out=tstep_out,
@@ -86,7 +87,7 @@ def run(simdir, ntracer=N_TRACER, a_out=A_OUT, tstop=2.0e6, tstep_out=1.0e4, dt=
         verbose=False,
     )
     sim.set_parameter(gmtiny=sim.GU * mtr * (1 + 1e-7))
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         density_ps=RHO,
         radius_frag_min=1e2 / AU_CM,  # 1 m; smaller fragments are dust and leave the run
         embryo_fragmentation=True,

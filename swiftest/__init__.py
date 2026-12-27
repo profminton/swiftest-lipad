@@ -17,7 +17,8 @@ install_core_finder()
 
 from . import (
     extensions,
-    lipad,  # registers the SyMBA-LIPAD integrator
+    lipad,  # registers the LIPAD extension
+    ringmoons,  # registers the ringmoons extension
     visualize,  # matplotlib is imported only when a plot is drawn
 )
 from ._solver import SolverError, SolverWarning
