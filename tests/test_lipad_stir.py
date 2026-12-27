@@ -7,7 +7,7 @@ as published by the Free Software Foundation, either version 3 of the License, o
 
 Viscous stirring in the SyMBA-LIPAD integrator: a cold ring of tracers is heated, the energy the encounters add is booked
 to the "viscous_stirring" ledger entry, the z component of angular momentum is conserved, and the results do not depend
-on the number of threads or on a restart. The comparison with a direct N-body simulation is gallery example 5.3.
+on the number of threads or on a restart. The comparison with a direct N-body simulation is gallery example 6.3.
 """
 
 import shutil

@@ -200,6 +200,9 @@ def test_mixed_disk_budget_threads_and_restart(mixed_disk, tmp_path):
         assert _read(split / "data.swiftest" / name).equals(ref)
 
 
+STRIP_TRACER_MASS = 1e-10  # solar masses
+
+
 def _pebble_strip(simdir: Path) -> Path:
     """A sub-embryo of 1e-8 solar masses on a circular orbit at 1 AU, with 200 tracers of 30 cm pebbles in a strip just
     outside and ahead of it. The sub-embryo outruns the sub-Keplerian pebbles, which drift inward across its orbit. Gas
@@ -217,8 +220,8 @@ def _pebble_strip(simdir: Path) -> Path:
         capom=np.zeros(n),
         omega=np.zeros(n),
         capm=rng.uniform(0.2, 2.0, n),
-        mass=np.full(n, 1e-10),
-        radius=np.full(n, _radius(1e-10)),
+        mass=np.full(n, STRIP_TRACER_MASS),
+        radius=np.full(n, _radius(STRIP_TRACER_MASS)),
         radius_ps=np.full(n, S_PEB),
     )
     sim.save()
@@ -250,8 +253,8 @@ def pebble_strip(tmp_path: Path) -> Path:
 def test_bondi_capture_and_deferred_angular_momentum(pebble_strip, tmp_path):
     """Drag inside the N-body step lets the sub-embryo capture some pebbles on its own; with LIPAD_BONDI it captures more,
     at the gas-assisted radius. In both runs the sub-embryo is owed the z angular momentum of the coupled pebbles it
-    accreted, less than its own since they orbit below the Keplerian speed, and receives part of it at each statistical
-    step: the "pebble_angmom" ledger books a loss of L_z, and what is still owed is saved with the body. The energy budget
+    accreted and receives part of it at each statistical step. The Bondi run loses L_z. For geometric capture,
+    scattering before impact can change the sign of the transfer, so check the amount released and still owed. The energy budget
     closes, and the Bondi run does not depend on the number of threads or on a restart.
     """
     bondi = tmp_path / "bondi"
@@ -277,12 +280,30 @@ def test_bondi_capture_and_deferred_angular_momentum(pebble_strip, tmp_path):
         npl[simdir] = _read(out / "frames.arrows")["npl"].to_pylist()[-1]
         assert _energy_closure(out) < 1e-10
         _, L = _ledger(out, "pebble_angmom")
-        assert L[-1][2] < 0
         states = _read(out / "pl_states.arrows")
         ids = np.array(states["id"].to_pylist())
         lz = np.array(states["lz_pending"].to_pylist())
         owed = lz[ids == 1]  # the sub-embryo
-        assert owed[-1] < 0
+        if simdir == bondi:
+            assert L[-1][2] < 0
+            assert owed[-1] < 0
+        else:
+            # Each geometric capture sets the tracer velocity to the sub-embryo's. Reverse that kick
+            # and account for the separation of the two bodies at impact to recover the L_z owed.
+            # The kick ledger is barycentric while the deferred transfer is heliocentric.
+            _, kick = _ledger(out, "subembryo_accretion")
+            bodies = _read(out / "collision_bodies.arrows")
+            before = np.array(bodies["stage"]) == 0
+            ids_before = np.array(bodies["id"])[before].reshape(-1, 2)
+            assert np.all(np.sum(ids_before == 1, axis=1) == 1)
+            r = np.array(bodies["rh"].to_pylist())[before]
+            v = np.array(bodies["vh"].to_pylist())[before]
+            h = np.cross(r, v)[:, 2].reshape(-1, 2)
+            offset = STRIP_TRACER_MASS * np.sum(h[ids_before != 1] - h[ids_before == 1])
+            expected = offset - kick[-1][2]
+            assert abs(expected) > 1e-14
+            np.testing.assert_allclose(L[-1][2] + owed[-1], expected, rtol=1e-6)
+            assert 0 < L[-1][2] / expected < 1
     assert npl[bondi] < npl[pebble_strip] < 201
 
     ref = bondi / "data.swiftest"

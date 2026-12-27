@@ -8,7 +8,7 @@ as published by the Free Software Foundation, either version 3 of the License, o
 Dynamical friction in the SyMBA-LIPAD integrator: heavy bodies in a swarm of light planetesimals lose random velocity
 whether they are tracers or sub-embryos, the energy taken from them is booked to the "dynamical_friction" ledger
 entry, the z component of angular momentum is conserved, and the results do not depend on the number of threads or on
-a restart. The comparison with a direct N-body simulation is gallery example 5.4.
+a restart. The comparison with a direct N-body simulation is gallery example 6.4.
 """
 
 import shutil

@@ -8,8 +8,8 @@ as published by the Free Software Foundation, either version 3 of the License, o
 Growth and fragmentation in the SyMBA-LIPAD integrator: fast collisions grind tracers down to dust at the rate the
 particle-in-a-box estimate gives, gentle ones merge planetesimals, the tracers' masses never change, and the results do
 not depend on the number of threads or on a restart. The comparison with Levison, Duncan & Thommes (2012, Section 3.2)
-is gallery example 5.5. The product test kernel of Wetherill (1990) reproduces the analytic solution of the
-coagulation equation; the runaway growth test of Levison et al. (Section 3.3) is gallery example 5.6.
+is gallery example 6.5. The product test kernel of Wetherill (1990) reproduces the analytic solution of the
+coagulation equation; the runaway growth test of Levison et al. (Section 3.3) is gallery example 6.6.
 """
 
 import shutil

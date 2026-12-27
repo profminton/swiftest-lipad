@@ -8,6 +8,13 @@ scipy
 pyshtools>=4.13.1
 bottleneck
 matplotlib
+pyvista>=0.47
+trame
+trame-vtk
+trame-vuetify
+trame-client
+trame-server
+trame-pyvista
 astropy>=6
 pyyaml>=6
 astroquery
@@ -16,6 +23,7 @@ cython>=3.1.0
 ipykernel
 sphinx
 sphinx-gallery
+sphinxcontrib-video
 sphinx-book-theme >= 0.3.0
 sphinx-copybutton
 sphinx-design

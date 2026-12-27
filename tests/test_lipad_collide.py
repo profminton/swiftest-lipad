@@ -7,7 +7,7 @@ as published by the Free Software Foundation, either version 3 of the License, o
 
 Statistical collisions in the SyMBA-LIPAD integrator: collisional damping of a ring of tracers, its "collisional_damping"
 ledger entry, conservation of the z component of angular momentum, and results that do not depend on the number of
-threads or on a restart. The comparison with a direct simulation of colliding bodies is gallery example 5.2.
+threads or on a restart. The comparison with a direct simulation of colliding bodies is gallery example 6.2.
 """
 
 import os
