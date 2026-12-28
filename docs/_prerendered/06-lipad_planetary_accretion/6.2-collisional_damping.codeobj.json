@@ -1961,6 +1961,36 @@
    "name": "Simulation.add_solar_system_body"
   }
  ],
+ "sim.lipad.set_parameter": [
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest.lipad",
+   "module_short": "swiftest.lipad",
+   "name": "LipadExtension.set_parameter"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest",
+   "module_short": "swiftest",
+   "name": "LipadExtension.set_parameter"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest.extensions",
+   "module_short": "swiftest.extensions",
+   "name": "Extension.set_parameter"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest",
+   "module_short": "swiftest",
+   "name": "Extension.set_parameter"
+  }
+ ],
  "sim.run": [
   {
    "is_class": false,
@@ -1975,22 +2005,6 @@
    "module": "swiftest",
    "module_short": "swiftest",
    "name": "Simulation.run"
-  }
- ],
- "sim.set_lipad": [
-  {
-   "is_class": false,
-   "is_explicit": false,
-   "module": "swiftest.simulation",
-   "module_short": "swiftest",
-   "name": "Simulation.set_lipad"
-  },
-  {
-   "is_class": false,
-   "is_explicit": false,
-   "module": "swiftest",
-   "module_short": "swiftest",
-   "name": "Simulation.set_lipad"
   }
  ],
  "sim.to_xarray": [

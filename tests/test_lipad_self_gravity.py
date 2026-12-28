@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Radial self-gravity of the tracer disk in the SyMBA-LIPAD integrator (LIPAD_SELF_GRAVITY). Tracers do not attract one
+Radial self-gravity of the tracer disk with the LIPAD extension (LIPAD_SELF_GRAVITY). Tracers do not attract one
 another in the N-body integration, so LIPAD adds the radial force of the tracer disk by a particle-mesh (PM) method
 (Levison, Duncan & Thommes 2012, Section 2.2). Here a thin disk of tracers on circular orbits, with surface density
 proportional to 1/r between 1 and 10 AU, is run for one statistical block with and without self-gravity. The difference
@@ -41,7 +41,8 @@ def _disk(simdir: Path, ecc: float = 0.0, nblock: int = 1) -> tuple[Path, float]
     """
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=nblock * NSTAT * DT,
         dt=DT,
         tstep_out=nblock * NSTAT * DT / min(nblock, 10),
@@ -53,7 +54,7 @@ def _disk(simdir: Path, ecc: float = 0.0, nblock: int = 1) -> tuple[Path, float]
     )
     sim.clean()
     sim.set_parameter(gmtiny=sim.GU * 1e-7, verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=NSTAT,
         collisional_damping=False,
         viscous_stirring=False,

@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Pebbles in the SyMBA-LIPAD integrator (LIPAD's short stopping times, LIPAD_SHORT_TSTOP): size bins whose planetesimals
+Pebbles with the LIPAD extension (LIPAD's short stopping times, LIPAD_SHORT_TSTOP): size bins whose planetesimals
 move with the gas exert no dynamical friction, since they return to the gas flow faster than an encounter lasts; and
 a run with pebbles, planetesimals and every statistical process closes its energy budget, and does not depend on the
 number of threads or on a restart. With LIPAD_BONDI a sub-embryo captures pebbles at the gas-assisted (Bondi) radius,
@@ -59,7 +59,8 @@ def _orbits(rng: np.random.Generator, n: int, rms: float) -> dict[str, np.ndarra
 def _new_sim(simdir: Path, tstop: float) -> swiftest.Simulation:
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=0.01,
         istep_out=100,

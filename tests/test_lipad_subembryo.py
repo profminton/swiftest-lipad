@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Close encounters between sub-embryos and tracers in the SyMBA-LIPAD integrator. As in LIPAD (routine symba6_kick), a
+Close encounters between sub-embryos and tracers with the LIPAD extension. As in LIPAD (routine symba6_kick), a
 tracer in a close encounter with a sub-embryo is pulled by it, while the sub-embryo feels nothing from the tracer. The
 sub-embryo therefore stirs the tracers about as a full embryo of the same mass does, and the energy and angular momentum
 that this one-way force changes are booked to the "subembryo_encounters" ledger entry, which closes the books exactly.
@@ -42,7 +42,8 @@ def _ring(simdir: Path) -> Path:
     rng = np.random.default_rng(1)
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=300.0,
         dt=0.005,
         istep_out=6000,
@@ -54,7 +55,7 @@ def _ring(simdir: Path) -> Path:
     )
     sim.clean()
     sim.set_parameter(gmtiny=sim.GU * 1e-9, verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         mass_embryo=1e-7,
         collisional_damping=False,
         viscous_stirring=False,

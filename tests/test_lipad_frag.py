@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Growth and fragmentation in the SyMBA-LIPAD integrator: fast collisions grind tracers down to dust at the rate the
+Growth and fragmentation with the LIPAD extension: fast collisions grind tracers down to dust at the rate the
 particle-in-a-box estimate gives, gentle ones merge planetesimals, the tracers' masses never change, and the results do
 not depend on the number of threads or on a restart. The comparison with Levison, Duncan & Thommes (2012, Section 3.2)
 is gallery example 6.5. The product test kernel of Wetherill (1990) reproduces the analytic solution of the
@@ -40,7 +40,8 @@ def _ring(simdir: Path, ntracer, nps, radius_km, a, e_rms, i_rms, tstop, dt, see
     m_ps = 4 / 3 * np.pi * RHO * s**3
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=dt,
         istep_out=int(round(tstop / dt / 10)),
@@ -52,7 +53,7 @@ def _ring(simdir: Path, ntracer, nps, radius_km, a, e_rms, i_rms, tstop, dt, see
         verbose=False,
     )
     sim.clean()
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=2,
         density_ps=RHO,
         radius_frag_min=S_MIN,
@@ -184,7 +185,8 @@ def test_promotion(tmp_path):
     rng = np.random.default_rng(3)
     sim = swiftest.Simulation(
         simdir=tmp_path / "promo",
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=1.0,
         dt=0.01,
         istep_out=10,
@@ -199,7 +201,7 @@ def test_promotion(tmp_path):
     gmtiny = sim.GU * m_tr * (1 + 1e-10)
     sim.set_parameter(gmtiny=gmtiny, verbose=False)
     sim.clean()
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         density_ps=RHO,
         radius_frag_min=S_MIN,
         collisional_damping=False,
@@ -266,7 +268,8 @@ def _product_kernel_ring(simdir: Path, ntracer: int, tstop: float) -> Path:
     s0 = (3 * m0 / (4 * np.pi * RHO)) ** (1 / 3)
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=tstop,
         dt=0.01,
         istep_out=int(round(tstop / 0.01)),
@@ -278,7 +281,7 @@ def _product_kernel_ring(simdir: Path, ntracer: int, tstop: float) -> Path:
     )
     sim.clean()
     sim.set_parameter(gmtiny=sim.GU * mtr * (1 + 1e-9), verbose=False)
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=1,
         density_ps=RHO,
         radius_frag_min=0.1 * s0,

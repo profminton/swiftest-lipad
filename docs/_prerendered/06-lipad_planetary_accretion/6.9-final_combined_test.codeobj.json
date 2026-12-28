@@ -17,6 +17,64 @@
    "name": "dict"
   }
  ],
+ "LogNorm": [
+  {
+   "is_class": true,
+   "is_explicit": false,
+   "module": "matplotlib.colors",
+   "module_short": "matplotlib.colors",
+   "name": "LogNorm"
+  },
+  {
+   "is_class": true,
+   "is_explicit": false,
+   "module": "matplotlib",
+   "module_short": "matplotlib",
+   "name": "LogNorm"
+  },
+  {
+   "is_class": true,
+   "is_explicit": false,
+   "module": "matplotlib.colors",
+   "module_short": "matplotlib.colors",
+   "name": "Normalize"
+  },
+  {
+   "is_class": true,
+   "is_explicit": false,
+   "module": "matplotlib",
+   "module_short": "matplotlib",
+   "name": "Normalize"
+  },
+  {
+   "is_class": true,
+   "is_explicit": false,
+   "module": "matplotlib.colors",
+   "module_short": "matplotlib.colors",
+   "name": "Norm"
+  },
+  {
+   "is_class": true,
+   "is_explicit": false,
+   "module": "matplotlib",
+   "module_short": "matplotlib",
+   "name": "Norm"
+  },
+  {
+   "is_class": true,
+   "is_explicit": false,
+   "module": "abc",
+   "module_short": "abc",
+   "name": "ABC"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "matplotlib.colors",
+   "module_short": "matplotlib.colors",
+   "name": "LogNorm"
+  }
+ ],
  "MBNL09_FIG14": [
   {
    "is_class": false,
@@ -96,6 +154,22 @@
    "module": "builtins",
    "module_short": "builtins",
    "name": "list"
+  }
+ ],
+ "animation": [
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "matplotlib.animation",
+   "module_short": "matplotlib.animation",
+   "name": "FuncAnimation"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "matplotlib",
+   "module_short": "matplotlib",
+   "name": "FuncAnimation"
   }
  ],
  "ax": [
@@ -2062,6 +2136,22 @@
    "name": "Figure"
   }
  ],
+ "fig_anim": [
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "matplotlib.figure",
+   "module_short": "matplotlib.figure",
+   "name": "Figure"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "matplotlib",
+   "module_short": "matplotlib",
+   "name": "Figure"
+  }
+ ],
  "gm_out": [
   {
    "is_class": false,
@@ -2420,6 +2510,33 @@
    "name": "Generator.uniform"
   }
  ],
+ "rundir": [
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "tempfile",
+   "module_short": "tempfile",
+   "name": "TemporaryDirectory"
+  }
+ ],
+ "rundir.cleanup": [
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "tempfile",
+   "module_short": "tempfile",
+   "name": "TemporaryDirectory.cleanup"
+  }
+ ],
+ "rundir.name": [
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "builtins",
+   "module_short": "builtins",
+   "name": "str"
+  }
+ ],
  "sim": [
   {
    "is_class": false,
@@ -2484,6 +2601,36 @@
    "name": "Simulation.add_solar_system_body"
   }
  ],
+ "sim.lipad.set_parameter": [
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest.lipad",
+   "module_short": "swiftest.lipad",
+   "name": "LipadExtension.set_parameter"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest",
+   "module_short": "swiftest",
+   "name": "LipadExtension.set_parameter"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest.extensions",
+   "module_short": "swiftest.extensions",
+   "name": "Extension.set_parameter"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest",
+   "module_short": "swiftest",
+   "name": "Extension.set_parameter"
+  }
+ ],
  "sim.param": [
   {
    "is_class": false,
@@ -2514,22 +2661,6 @@
    "module": "swiftest",
    "module_short": "swiftest",
    "name": "Simulation.run"
-  }
- ],
- "sim.set_lipad": [
-  {
-   "is_class": false,
-   "is_explicit": false,
-   "module": "swiftest.simulation",
-   "module_short": "swiftest",
-   "name": "Simulation.set_lipad"
-  },
-  {
-   "is_class": false,
-   "is_explicit": false,
-   "module": "swiftest",
-   "module_short": "swiftest",
-   "name": "Simulation.set_lipad"
   }
  ],
  "sim.set_parameter": [
@@ -2605,6 +2736,22 @@
    "name": "Simulation"
   }
  ],
+ "swiftest.visualize.element_scatter": [
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "builtins",
+   "module_short": "builtins",
+   "name": "function"
+  },
+  {
+   "is_class": false,
+   "is_explicit": false,
+   "module": "swiftest.visualize",
+   "module_short": "swiftest.visualize",
+   "name": "element_scatter"
+  }
+ ],
  "t": [
   {
    "is_class": false,
@@ -2637,15 +2784,6 @@
    "module": "tempfile",
    "module_short": "tempfile",
    "name": "TemporaryDirectory"
-  }
- ],
- "tmpdir": [
-  {
-   "is_class": false,
-   "is_explicit": false,
-   "module": "builtins",
-   "module_short": "builtins",
-   "name": "str"
   }
  ]
 }

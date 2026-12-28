@@ -153,7 +153,8 @@ def run(simdir, masses, replicas):
     """Runs one set of embryos in the pebble stream and returns its output."""
     sim = swiftest.Simulation(
         simdir=simdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=TSTOP,
         dt=0.05,
         istep_out=60,
@@ -164,7 +165,7 @@ def run(simdir, masses, replicas):
         seed=[14, 2014],
         verbose=False,
     )
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         gas_density0=RHO0,
         gas_density_index=RHO_INDEX,
         gas_scale_height0=ZS0,

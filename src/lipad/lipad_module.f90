@@ -10,7 +10,7 @@
 module lipad
    !! author: David A. Minton
    !!
-   !! Definition of classes and methods specific to the SyMBA-LIPAD integrator.
+   !! Definition of classes and methods specific to the LIPAD extension on SyMBA.
    !!
    !! LIPAD follows a planetesimal disk with a modest number of *tracers*. Each tracer stands for many planetesimals of the
    !! same size on nearly the same orbit. Tracers interact gravitationally with the large bodies (embryos) through the

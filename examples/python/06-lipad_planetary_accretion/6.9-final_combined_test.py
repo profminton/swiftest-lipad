@@ -49,55 +49,57 @@ print(f"Total mass {MTOT / 3.0034896e-6:.3f} Earth masses; each tracer stands fo
 
 rng = np.random.default_rng(1)
 hill = (2 * MPS / 3) ** (1 / 3)  # reduced Hill radius of a planetesimal
-with tempfile.TemporaryDirectory() as tmpdir:
-    sim = swiftest.Simulation(
-        simdir=tmpdir,
-        integrator="lipad",
-        tstop=SNAPSHOTS[-1],
-        dt=0.02,
-        tstep_out=1000.0,
-        dump_cadence=0,
-        general_relativity=False,
-        collision_model="merge",
-        seed=[1, 2],  # the statistical processes are random; a fixed seed makes the run repeatable
-        verbose=False,
-    )
-    sim.set_parameter(gmtiny=sim.GU * MTR * (1 + 1e-7))
-    sim.set_lipad(
-        mass_embryo=1e-3,
-        density_ps=RHO,
-        radius_frag_min=10e2 / AU_CM,  # 10 m
-        migration=False,
-        gas_density0=1.18e-9 * AU_CM**3 / MSUN_G,
-        gas_density_index=2.25,
-        gas_scale_height0=0.05,
-        gas_flare=1.25,
-        rmin_disk=0.8,
-        rmax_disk=1.2,
-        nbin_r=40,
-        nbin_s=20,
-    )
-    sim.add_solar_system_body("Sun")
-    sim.add_body(
-        name=[f"T{i:04d}" for i in range(NTRACER)],
-        a=rng.uniform(0.915, 1.085, NTRACER),
-        e=rng.rayleigh(2 * hill / np.sqrt(2), NTRACER),
-        inc=np.rad2deg(rng.rayleigh(hill / np.sqrt(2), NTRACER)),
-        capom=rng.uniform(0, 360, NTRACER),
-        omega=rng.uniform(0, 360, NTRACER),
-        capm=rng.uniform(0, 360, NTRACER),
-        mass=np.full(NTRACER, MTR),
-        radius=np.full(NTRACER, (3 * MTR / (4 * np.pi * RHO)) ** (1 / 3)),
-        mass_ps=np.full(NTRACER, MPS),
-    )
-    sim.run()
-    data = sim.to_xarray("data")
-    t_out = data.time.values
-    mass_out = data.mass.values
-    mps_out = data.mass_ps.values
-    gm_out = data.Gmass.values
-    gmtiny = sim.param["GMTINY"]
-    is_cb = data.particle_type.values == "Central Body"
+# The run's directory is kept until the end of the script, so that the animation below can read the frames.
+rundir = tempfile.TemporaryDirectory()
+sim = swiftest.Simulation(
+    simdir=rundir.name,
+    integrator="symba",
+    extensions=["lipad"],
+    tstop=SNAPSHOTS[-1],
+    dt=0.02,
+    tstep_out=500.0,
+    dump_cadence=0,
+    general_relativity=False,
+    collision_model="merge",
+    seed=[1, 2],  # the statistical processes are random; a fixed seed makes the run repeatable
+    verbose=False,
+)
+sim.set_parameter(gmtiny=sim.GU * MTR * (1 + 1e-7))
+sim.lipad.set_parameter(
+    mass_embryo=1e-3,
+    density_ps=RHO,
+    radius_frag_min=10e2 / AU_CM,  # 10 m
+    migration=False,
+    gas_density0=1.18e-9 * AU_CM**3 / MSUN_G,
+    gas_density_index=2.25,
+    gas_scale_height0=0.05,
+    gas_flare=1.25,
+    rmin_disk=0.8,
+    rmax_disk=1.2,
+    nbin_r=40,
+    nbin_s=20,
+)
+sim.add_solar_system_body("Sun")
+sim.add_body(
+    name=[f"T{i:04d}" for i in range(NTRACER)],
+    a=rng.uniform(0.915, 1.085, NTRACER),
+    e=rng.rayleigh(2 * hill / np.sqrt(2), NTRACER),
+    inc=np.rad2deg(rng.rayleigh(hill / np.sqrt(2), NTRACER)),
+    capom=rng.uniform(0, 360, NTRACER),
+    omega=rng.uniform(0, 360, NTRACER),
+    capm=rng.uniform(0, 360, NTRACER),
+    mass=np.full(NTRACER, MTR),
+    radius=np.full(NTRACER, (3 * MTR / (4 * np.pi * RHO)) ** (1 / 3)),
+    mass_ps=np.full(NTRACER, MPS),
+)
+sim.run()
+data = sim.to_xarray("data")
+t_out = data.time.values
+mass_out = data.mass.values
+mps_out = data.mass_ps.values
+gm_out = data.Gmass.values
+gmtiny = sim.param["GMTINY"]
+is_cb = data.particle_type.values == "Central Body"
 
 
 def cumulative(k):
@@ -245,6 +247,31 @@ for t in SNAPSHOTS:
     print(f"t = {t:6.0f} yr  sub-embryos {sub.sum():3d}  N(>1e23 g) {big:6.1f}  largest {m[0]:.2e} g")
 
 # %%
+# The Disk in Motion
+# ------------------
+# Eccentricity against semimajor axis every 500 years, as in the animation of Figure 13 of the paper. The color of a
+# tracer is the radius of the planetesimals it stands for, and that of a sub-embryo its own radius. A marker's area
+# grows with the body's mass, so the sub-embryos stand out among the tracers, which all have the same mass. The color
+# scale starts at the smallest fragment, 10 m: dust tracers, whose planetesimals have ground below it, take its color.
+
+from matplotlib.colors import LogNorm  # noqa: E402
+
+fig_anim, ax = plt.subplots(figsize=(8, 4.5), constrained_layout=True)
+ax.grid(alpha=0.25)
+animation = swiftest.visualize.element_scatter(
+    sim,
+    "a",
+    "e",
+    animate=True,
+    color_by="radius_ps",
+    norm=LogNorm(1e-2, 2e3),  # km
+    color_label="Radius (km)",
+    max_size=12.0,
+    xlim=(0.89, 1.11),
+    ax=ax,
+)
+
+# %%
 # From 5000 years on the run follows the original LIPAD closely, including its departures from MBNL09: like the
 # original, it has fewer bodies of :math:`10^{23}` to :math:`10^{24}` g than MBNL09 at 5000 and 10,000 years, and at
 # 50,000 years its largest bodies, like the original's, are 4 to 5 times as massive as MBNL09's. In the first thousand
@@ -264,3 +291,4 @@ for t in SNAPSHOTS:
 # - Morbidelli, A., Bottke, W. F., Nesvorny, D., Levison, H. F., 2009. Asteroids were born big. Icarus 204, 558-573.
 
 plt.show()
+rundir.cleanup()

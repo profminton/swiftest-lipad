@@ -12,7 +12,7 @@ as their Section 3. Twenty bodies of :math:`10^{-8}` solar masses with rms eccen
 :math:`10^{-3}`, all between 0.95 and 1.05 AU. The planetesimals stir each other and the heavy bodies stir them, while
 the heavy bodies are slowed down by the swarm.
 
-The LIPAD integrator applies dynamical friction as Chandrasekhar's deceleration of a body moving through a swarm
+The LIPAD extension applies dynamical friction as Chandrasekhar's deceleration of a body moving through a swarm
 with a Maxwellian velocity distribution about the local circular velocity, for each size bin of the disk. The heavy
 bodies are run in the two ways LIPAD can hold them:
 
@@ -88,7 +88,8 @@ def rms_history(sim, prefix):
 def run_lipad(tmpdir, subembryo, friction=True):
     sim = swiftest.Simulation(
         simdir=tmpdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=TSTOP,
         dt=0.01,
         tstep_out=TSTOP / 30,
@@ -99,11 +100,10 @@ def run_lipad(tmpdir, subembryo, friction=True):
         seed=[5, 6],  # the encounters are random; a fixed seed makes the run repeatable
         verbose=False,
     )
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=4,
         density_ps=RHO * AU_CM**3 / MSUN_G,
         radius_frag_min=30e5 / AU_CM,
-        radius_ps_max=3000e5 / AU_CM,
         collisional_damping=False,
         viscous_stirring=True,
         dynamical_friction=friction,

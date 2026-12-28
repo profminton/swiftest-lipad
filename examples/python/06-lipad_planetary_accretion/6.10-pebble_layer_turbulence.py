@@ -87,7 +87,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
     for alpha in ALPHAS:
         sim = swiftest.Simulation(
             simdir=f"{tmpdir}/alpha{alpha:g}",
-            integrator="lipad",
+            integrator="symba",
+            extensions=["lipad"],
             tstop=TSTOP,
             dt=0.05,
             istep_out=30,
@@ -102,7 +103,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         lipad |= {"radius_frag_min": 1e-16, "radius_dust": 1e-17}
         if alpha > 0:
             lipad |= {"turbulence": True, "turb_alpha": alpha}
-        sim.set_lipad(**lipad)
+        sim.lipad.set_parameter(**lipad)
         sim.add_solar_system_body("Sun")
         sim.add_body(
             name=names,

@@ -556,8 +556,9 @@ contains
             end select
          case default
             ! Blocks of the dust reservoir and the cancelled entries, read with the generation file (lipad_gen_read_system)
+            ! LIPAD itself is the switch, read by swiftest_extension_construct_system
             if ((index(name, "LIPAD_DUST_RESERVOIR_") /= 1) .and. (index(name, "LIPAD_GEN_CANCEL_") /= 1) &
-                .and. (trim(name) /= "LIPAD_DUST_SEEDED")) then
+                .and. (trim(name) /= "LIPAD_DUST_SEEDED") .and. (trim(name) /= "LIPAD")) then
                write(*,*) "Unknown LIPAD parameter: ", trim(name)
                call base_util_exit(FAILURE, param%display_unit)
             end if
@@ -866,14 +867,17 @@ contains
       !!
       !! Builds a SyMBA-LIPAD system: a SyMBA system whose massive bodies are LIPAD's, with the LIPAD add-on, which reads
       !! the LIPAD parameters in its setup hook, before any body is set up or read (lipad_addon_setup). Called from
-      !! swiftest_extension_construct_system in place of SyMBA's own constructor. The run reports the integrator name
-      !! LIPAD_INTEGRATOR, which it keeps in param%extension.
+      !! swiftest_extension_construct_system in place of SyMBA's own constructor when LIPAD = T. The run reports the
+      !! integrator name LIPAD_INTEGRATOR, which it keeps in param%extension. The add-on is appended to the system's list,
+      !! so that add-ons switched on by other parameters (Ringmoons) stack after it: LIPAD's half steps bracket theirs.
       implicit none
       ! Arguments
       class(swiftest_nbody_system), allocatable, target, intent(inout) :: nbody_system
          !! Swiftest nbody system object, to be allocated
       class(swiftest_parameters),                intent(inout) :: param
          !! Current run configuration parameters
+      ! Internals
+      type(lipad_addon) :: addon_mold
 
       allocate(symba_nbody_system :: nbody_system)
       select type(nbody_system)
@@ -886,8 +890,7 @@ contains
          allocate(lipad_pl :: nbody_system%pl_adds)
          allocate(lipad_pl :: nbody_system%pl_discards)
 
-         allocate(nbody_system%addons(1))
-         allocate(lipad_addon :: nbody_system%addons(1)%item)
+         call nbody_system%append_addon(addon_mold)
 
          allocate(symba_list_pltp     :: nbody_system%pltp_encounter)
          allocate(symba_list_plpl     :: nbody_system%plpl_encounter)
@@ -2097,7 +2100,10 @@ contains
          !! Current run configuration parameters
       ! Internals
       integer(I4B) :: i, nunsized
+      real(DP) :: radius_ps
       class(lipad_pl), pointer :: pl
+      real(DP), parameter :: RADIUS_PS_RTOL = 1e-12_DP
+         !! Relative tolerance for keeping a saved planetesimal radius
 
       call self%register_ledger_entries(nbody_system, param)
 
@@ -2120,7 +2126,11 @@ contains
                nunsized = nunsized + 1
             end if
             pl%mass_ps_comp(i) = 0.0_DP
-            pl%radius_ps(i) = (3 * pl%mass_ps(i) / (4 * PI * pl%density(i)))**THIRD
+            ! A restart frame stores the radius the run had. Keep it when it matches the planetesimal mass, so that
+            ! a restart reproduces the uninterrupted run bit for bit: the scalar and vectorized forms of this
+            ! expression can differ in the last bit (e.g. vector cbrt/pow with AVX-512).
+            radius_ps = (3 * pl%mass_ps(i) / (4 * PI * pl%density(i)))**THIRD
+            if (abs(pl%radius_ps(i) - radius_ps) > RADIUS_PS_RTOL * radius_ps) pl%radius_ps(i) = radius_ps
          end do
          if (nunsized > 0) then
             write(*, '(A,I0,A)') " LIPAD: ", nunsized, " tracers have no planetesimal size (mass_ps or radius_ps in the " &

@@ -10,7 +10,7 @@
 submodule(lipad) s_lipad_step
    !! author: David A. Minton
    !!
-   !! Time stepping for the SyMBA-LIPAD integrator.
+   !! Time stepping for the LIPAD extension on SyMBA.
    use swiftest
 contains
 

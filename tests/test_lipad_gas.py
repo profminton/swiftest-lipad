@@ -5,7 +5,7 @@ This file is part of Swiftest.
 Swiftest is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-Gas drag in the SyMBA-LIPAD integrator: the orbit of a drag-coupled tracer against an accurate integration of the same
+Gas drag with the LIPAD extension: the orbit of a drag-coupled tracer against an accurate integration of the same
 force, the "gas_drag" ledger entry against the energy and angular momentum the system loses, and restarts.
 """
 
@@ -88,6 +88,7 @@ def single_tracer(tmp_path: Path) -> Path:
     sim = swiftest.Simulation(
         simdir=tmp_path / "sim",
         integrator="symba",
+        extensions=["lipad"],
         tstop=10.0,
         dt=0.005,
         istep_out=200,

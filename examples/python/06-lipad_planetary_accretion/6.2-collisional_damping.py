@@ -10,7 +10,7 @@ the question the test answers is how the ratio :math:`e_{rms} / i_{rms}` evolves
 that it stays at 2, but with a zero coefficient of restitution there is nothing to couple :math:`e` and :math:`i`, and
 Levison et al. found that it falls.
 
-The LIPAD integrator handles collisions statistically. Each tracer stands for many planetesimals; at every
+The LIPAD extension handles collisions statistically. Each tracer stands for many planetesimals; at every
 statistical step it collides with probability :math:`p = n \sigma w \, \delta t` with the planetesimals around it,
 from the local number density :math:`n`, the cross-section :math:`\sigma` and the encounter speed :math:`w`
 (the particle-in-a-box approximation), and an impactor is drawn from a tracer passing through the same part of the disk.
@@ -71,7 +71,8 @@ def rms_e_and_sini(e, inc_deg):
 with tempfile.TemporaryDirectory() as tmpdir:
     sim = swiftest.Simulation(
         simdir=tmpdir,
-        integrator="lipad",
+        integrator="symba",
+        extensions=["lipad"],
         tstop=TSTOP,
         dt=0.2,
         tstep_out=TSTOP / 40,
@@ -81,7 +82,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         seed=[2012, 3],  # LIPAD's collisions are random; a fixed seed makes the run repeatable
         verbose=False,
     )
-    sim.set_lipad(
+    sim.lipad.set_parameter(
         nstat_ratio=1,
         density_ps=MASS / (4 / 3 * np.pi * RADIUS**3),
         radius_frag_min=RADIUS / 10,

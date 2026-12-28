@@ -66,7 +66,8 @@ def lipad_run(seed):
     with tempfile.TemporaryDirectory() as tmpdir:
         sim = swiftest.Simulation(
             simdir=tmpdir,
-            integrator="lipad",
+            integrator="symba",
+            extensions=["lipad"],
             tstop=TSTOP,
             dt=0.01,
             istep_out=7000,
@@ -78,7 +79,7 @@ def lipad_run(seed):
             verbose=False,
         )
         sim.set_parameter(gmtiny=sim.GU * 0.5 * (M_EMB + m_tr), verbose=False)
-        sim.set_lipad(
+        sim.lipad.set_parameter(
             mass_embryo=10 * M_EMB,
             collisional_damping=False,
             viscous_stirring=False,
@@ -159,8 +160,13 @@ for k, (t, a) in enumerate(runs):
     ax.plot(t, (a - a[0]) / RHILL, color="0.6", lw=1, label="Swiftest-LIPAD, 1000 tracers" if k == 0 else None)
 ax.plot(DIRECT_T, (DIRECT_A - DIRECT_A[0]) / RHILL, color="k", lw=2, label="Swiftest SyMBA, 200,000 planetesimals")
 ax.plot(FIG11_T, (FIG11_SYMBA - FIG11_SYMBA[0]) / RHILL, color="#17becf", lw=2, label="SyMBA (LDT12 Fig. 11)")
-ax.plot(FIG11_T[: len(FIG11_LIPAD)], (FIG11_LIPAD - FIG11_SYMBA[0]) / RHILL, color="#d62728", lw=2,
-        label="LIPAD (legacy), LDT12 Fig. 11")
+ax.plot(
+    FIG11_T[: len(FIG11_LIPAD)],
+    (FIG11_LIPAD - FIG11_SYMBA[0]) / RHILL,
+    color="#d62728",
+    lw=2,
+    label="LIPAD (legacy), LDT12 Fig. 11",
+)
 ax.axhline(0, color="k", lw=0.5)
 ax.set_xlabel("Time (yr)")
 ax.set_ylabel(r"$\Delta a / r_H$")
@@ -180,8 +186,9 @@ bx.legend(loc="lower center", fontsize=9)
 bx.grid(alpha=0.25)
 
 print(f"|da| / r_H at 3500 yr: LIPAD {', '.join(f'{x:.1f}' for x in moved)} (median {np.median(moved):.1f})")
-print(f"  direct SyMBA {abs(DIRECT_A[-1] - DIRECT_A[0]) / RHILL:.1f}; LDT12 SyMBA "
-      f"{abs(FIG11_SYMBA[-1] - FIG11_SYMBA[0]) / RHILL:.1f}")
+print(
+    f"  direct SyMBA {abs(DIRECT_A[-1] - DIRECT_A[0]) / RHILL:.1f}; LDT12 SyMBA {abs(FIG11_SYMBA[-1] - FIG11_SYMBA[0]) / RHILL:.1f}"
+)
 
 # %%
 # In both codes the sub-embryo migrates by many Hill radii in 3500 yr, which it could not do in LIPAD without the
