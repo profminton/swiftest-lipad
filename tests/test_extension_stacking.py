@@ -135,12 +135,14 @@ def test_lipad_and_ringmoons_stack_on_symba(tmp_path: Path):
         e=[0.01, 0.02],
         mass=[1e-13, 1e-13],
         radius=[1e-5, 1e-5],
+        radius_ps=[10.0 * sim.M2DU] * 2,
         rot=[[0, 0, 0]] * 2,
         Ip=[[0.4] * 3] * 2,
     )
     _run(sim)
 
-    # The tracers are swarms, outside the ring, so Ringmoons leaves them alone though they are far lighter than a fragment
+    # The tracers are swarms of 10 m planetesimals outside the ring, so Ringmoons leaves them alone though they are far
+    # lighter than a fragment
     assert _final_bodies(sim) == {"Mars", "Moon", "T1", "T2"}
     assert _final_seeds(sim.simdir, min_mass=1e-15).num_rows == 0
 
@@ -182,3 +184,30 @@ def test_tracers_enter_the_ring_by_planetesimal_size(tmp_path: Path):
     assert seeds.num_rows == 1
     np.testing.assert_allclose(seeds["mass"].to_numpy(), [m], rtol=1e-12)
     assert abs(seeds["a"].to_numpy()[0] - 3.0) < 0.01
+
+
+def test_bodies_ringmoons_makes_are_single_planetesimals(tmp_path: Path):
+    """
+    Seeds that the ring spawns turn into bodies, here lighter than GMTINY. LIPAD takes each of them as a tracer of one
+    planetesimal of its own size, as it does a tracer given no size, rather than as dust of no size. Such a tracer is one
+    coherent body, not a swarm, so Ringmoons keeps it a body rather than turning it back into a seed.
+    """
+    sim = _stacked_sim(tmp_path / "sim", tstop=40 * 1e-4)
+    sim.ring["sigma"] = sim.ring.sigma * 0.0 + 1.05e5 * 2 / 115.7181 * sim.KG2MU / sim.M2DU**2
+    gm = sim.init_cond["Gmass"].values.ravel()[0]
+    sim.set_parameter(minimum_fragment_gmass=1e-14 * gm, gmtiny=1e-3 * gm, seed=12345, verbose=False)
+    sim.run()
+
+    data = sim.to_xarray("data")
+    names = sorted(n for n in _final_bodies(sim) if n.startswith("Seed"))
+    assert names
+    made = data.sel(name=names).transpose("time", "name", ...)
+    present = np.isfinite(made.rh.sel(space="x").values)
+    # Each stays a body from the first frame it appears in
+    for k in range(len(names)):
+        first = np.argmax(present[:, k])
+        assert np.all(present[first:, k])
+    gmass = made.Gmass.values[present]
+    assert np.all(gmass < 1e-3 * gm)
+    np.testing.assert_allclose(made.mass_ps.values[present], made.mass.values[present], rtol=1e-12)
+    np.testing.assert_allclose(made.radius_ps.values[present], made.radius.values[present], rtol=1e-12)
