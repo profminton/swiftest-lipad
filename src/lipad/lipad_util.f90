@@ -2100,7 +2100,10 @@ contains
          !! Current run configuration parameters
       ! Internals
       integer(I4B) :: i, nunsized
+      real(DP) :: radius_ps
       class(lipad_pl), pointer :: pl
+      real(DP), parameter :: RADIUS_PS_RTOL = 1e-12_DP
+         !! Relative tolerance for keeping a saved planetesimal radius
 
       call self%register_ledger_entries(nbody_system, param)
 
@@ -2123,7 +2126,11 @@ contains
                nunsized = nunsized + 1
             end if
             pl%mass_ps_comp(i) = 0.0_DP
-            pl%radius_ps(i) = (3 * pl%mass_ps(i) / (4 * PI * pl%density(i)))**THIRD
+            ! A restart frame stores the radius the run had. Keep it when it matches the planetesimal mass, so that
+            ! a restart reproduces the uninterrupted run bit for bit: the scalar and vectorized forms of this
+            ! expression can differ in the last bit (e.g. vector cbrt/pow with AVX-512).
+            radius_ps = (3 * pl%mass_ps(i) / (4 * PI * pl%density(i)))**THIRD
+            if (abs(pl%radius_ps(i) - radius_ps) > RADIUS_PS_RTOL * radius_ps) pl%radius_ps(i) = radius_ps
          end do
          if (nunsized > 0) then
             write(*, '(A,I0,A)') " LIPAD: ", nunsized, " tracers have no planetesimal size (mass_ps or radius_ps in the " &
