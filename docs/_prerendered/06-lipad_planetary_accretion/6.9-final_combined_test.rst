@@ -38,13 +38,14 @@ The cumulative number of planetesimals, :math:`N(>m)`, is compared with Figure 1
 both the result of MBNL09's code and that of the original LIPAD. A tracer counts the planetesimals it stands for, and
 a sub-embryo counts one. The run takes about an hour.
 
-.. GENERATED FROM PYTHON SOURCE LINES 22-30
+.. GENERATED FROM PYTHON SOURCE LINES 22-31
 
 .. code-block:: Python
 
 
     import tempfile
 
+    import astropy.units as u
     import matplotlib.pyplot as plt
     import numpy as np
 
@@ -57,25 +58,27 @@ a sub-embryo counts one. The run takes about an hour.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 31-34
+.. GENERATED FROM PYTHON SOURCE LINES 32-35
 
 Units and the Planetesimals
 ---------------------------
-Units are AU, solar masses and years.
+Units are AU, solar masses and years; the masses below are converted to solar masses.
 
-.. GENERATED FROM PYTHON SOURCE LINES 34-44
+.. GENERATED FROM PYTHON SOURCE LINES 35-47
 
 .. code-block:: Python
 
 
-    AU_CM = 1.495978707e13
-    MSUN_G = 1.98847e33
-    RHO = 2.0 * AU_CM**3 / MSUN_G  # 2 g/cm^3
-    NREAL, MPS, NTRACER = 8.3e8, 4.8e18 / MSUN_G, 1000
+    RHO = 2.0 * u.g / u.cm**3
+    NREAL, MPS, NTRACER = 8.3e8, (4.8e18 * u.g).to_value(u.M_sun), 1000
     SNAPSHOTS = [1000, 5000, 10000, 50000]
     MTOT = NREAL * MPS
     MTR = MTOT / NTRACER
-    print(f"Total mass {MTOT / 3.0034896e-6:.3f} Earth masses; each tracer stands for {NREAL / NTRACER:.2e} planetesimals")
+    MTR_G = (MTR * u.M_sun).to_value(u.g)  # tracer mass in grams, for the plots
+    print(
+        f"Total mass {(MTOT * u.M_sun).to_value(u.M_earth):.3f} Earth masses; "
+        f"each tracer stands for {NREAL / NTRACER:.2e} planetesimals"
+    )
 
 
 
@@ -90,14 +93,14 @@ Units are AU, solar masses and years.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 45-49
+.. GENERATED FROM PYTHON SOURCE LINES 48-52
 
 The LIPAD Run
 -------------
 Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its whole mass is promoted to a sub-embryo.
 ``mass_embryo`` is set high so that every body that grows stays a sub-embryo, as in the paper.
 
-.. GENERATED FROM PYTHON SOURCE LINES 49-117
+.. GENERATED FROM PYTHON SOURCE LINES 52-120
 
 .. code-block:: Python
 
@@ -123,9 +126,9 @@ Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its who
     sim.lipad.set_parameter(
         mass_embryo=1e-3,
         density_ps=RHO,
-        radius_frag_min=10e2 / AU_CM,  # 10 m
+        radius_frag_min=10 * u.m,
         migration=False,
-        gas_density0=1.18e-9 * AU_CM**3 / MSUN_G,
+        gas_density0=1.18e-9 * u.g / u.cm**3,
         gas_density_index=2.25,
         gas_scale_height0=0.05,
         gas_flare=1.25,
@@ -144,7 +147,7 @@ Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its who
         omega=rng.uniform(0, 360, NTRACER),
         capm=rng.uniform(0, 360, NTRACER),
         mass=np.full(NTRACER, MTR),
-        radius=np.full(NTRACER, (3 * MTR / (4 * np.pi * RHO)) ** (1 / 3)),
+        radius=np.full(NTRACER, ((3 * MTR * u.M_sun / (4 * np.pi * RHO)) ** (1 / 3)).to_value(u.km)) * u.km,
         mass_ps=np.full(NTRACER, MPS),
     )
     sim.run()
@@ -163,7 +166,7 @@ Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its who
         """
         ok = np.isfinite(mass_out[:, k]) & (mass_out[:, k] > 0) & ~is_cb
         sub = ok & (gm_out[:, k] >= gmtiny)
-        m = np.where(sub, mass_out[:, k], mps_out[:, k])[ok] * MSUN_G
+        m = (np.where(sub, mass_out[:, k], mps_out[:, k])[ok] * u.M_sun).to_value(u.g)
         num = np.where(sub, 1.0, mass_out[:, k] / mps_out[:, k])[ok]
         order = np.argsort(-m)
         return m[order], np.cumsum(num[order]), sub[ok][order]
@@ -176,7 +179,7 @@ Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its who
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 118-124
+.. GENERATED FROM PYTHON SOURCE LINES 121-127
 
 The Published Results
 ---------------------
@@ -185,7 +188,7 @@ Levison et al. (2012), digitized from the figure (good to about 5% in m and N). 
 only the main part of each curve was digitized.
 fmt: off
 
-.. GENERATED FROM PYTHON SOURCE LINES 124-218
+.. GENERATED FROM PYTHON SOURCE LINES 127-221
 
 .. code-block:: Python
 
@@ -290,12 +293,12 @@ fmt: off
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 219-221
+.. GENERATED FROM PYTHON SOURCE LINES 222-224
 
 Results
 -------
 
-.. GENERATED FROM PYTHON SOURCE LINES 221-249
+.. GENERATED FROM PYTHON SOURCE LINES 224-252
 
 .. code-block:: Python
 
@@ -308,7 +311,7 @@ Results
         ax.plot(*LIPAD_FIG14[t], "--", color="0.45", lw=1.5, label="LIPAD (legacy), LDT12 Fig. 14")
         ax.step(m, n, where="post", color="k", lw=1.5, label="Swiftest-LIPAD")
         ax.plot(m[sub], n[sub], "o", color="k", ms=4, label="sub-embryos")
-        ax.axvline(MTR * MSUN_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
+        ax.axvline(MTR_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_xlim(1e13, 1e27)
@@ -340,15 +343,15 @@ Results
 
  .. code-block:: none
 
-    t =   1000 yr  sub-embryos   0  N(>1e23 g)    0.0  largest 2.74e+21 g
-    t =   5000 yr  sub-embryos   0  N(>1e23 g)    6.2  largest 6.43e+23 g
-    t =  10000 yr  sub-embryos   1  N(>1e23 g)  119.9  largest 1.20e+25 g
-    t =  50000 yr  sub-embryos   9  N(>1e23 g)  123.7  largest 7.57e+25 g
+    t =   1000 yr  sub-embryos   0  N(>1e23 g)    0.0  largest 1.01e+21 g
+    t =   5000 yr  sub-embryos   0  N(>1e23 g)   51.8  largest 1.71e+23 g
+    t =  10000 yr  sub-embryos   2  N(>1e23 g)  101.5  largest 7.97e+24 g
+    t =  50000 yr  sub-embryos   7  N(>1e23 g)  196.4  largest 6.37e+25 g
 
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 250-261
+.. GENERATED FROM PYTHON SOURCE LINES 253-264
 
 The Disk in Motion
 ------------------
@@ -362,7 +365,7 @@ A body that moves at that speed along a circle is at the aphelion of an orbit wi
 is the eccentricity of the gas's own motion, not of the dust being stirred. :math:`\eta` grows as :math:`r^{1/2}` in
 this disk, so the line hardly rises across it.
 
-.. GENERATED FROM PYTHON SOURCE LINES 261-279
+.. GENERATED FROM PYTHON SOURCE LINES 264-282
 
 .. code-block:: Python
 
@@ -399,7 +402,7 @@ this disk, so the line hardly rises across it.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 280-297
+.. GENERATED FROM PYTHON SOURCE LINES 283-300
 
 From 5000 years on the run follows the original LIPAD closely, including its departures from MBNL09: like the
 original, it has fewer bodies of :math:`10^{23}` to :math:`10^{24}` g than MBNL09 at 5000 and 10,000 years, and at
@@ -419,7 +422,7 @@ References:
   (LIPAD). AJ 144, 119.
 - Morbidelli, A., Bottke, W. F., Nesvorny, D., Levison, H. F., 2009. Asteroids were born big. Icarus 204, 558-573.
 
-.. GENERATED FROM PYTHON SOURCE LINES 297-300
+.. GENERATED FROM PYTHON SOURCE LINES 300-303
 
 .. code-block:: Python
 
@@ -436,7 +439,7 @@ References:
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (98 minutes 38.203 seconds)
+   **Total running time of the script:** (61 minutes 36.669 seconds)
 
 
 .. _sphx_glr_download_auto_examples_06-lipad_planetary_accretion_6.9-final_combined_test.py:
