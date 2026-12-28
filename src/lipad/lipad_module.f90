@@ -690,7 +690,7 @@ module lipad
       procedure :: body_counts      => lipad_addon_body_counts
          !! Counts the embryos, sub-embryos, tracers, and dust tracers, for the run's status report
       procedure :: swarm_bodies     => lipad_addon_swarm_bodies
-         !! Marks the tracers and dust tracers as swarms of planetesimals of radius radius_ps
+         !! Marks the tracers and dust tracers of more than one planetesimal as swarms of planetesimals of radius radius_ps
       procedure :: prepare_snapshot => lipad_addon_prepare_snapshot
          !! Takes the evolving LIPAD_* keys (restart_keys) into the frame's copy of the add-on
       procedure :: output_streams   => lipad_io_output_streams

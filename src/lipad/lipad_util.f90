@@ -1158,6 +1158,9 @@ contains
       !!
       !! In LIPAD the class is implicit in a body's position in an array sorted by mass, so the array is re-sorted whenever
       !! a body changes class. Here the class is an explicit flag and no reordering is needed.
+      !!
+      !! A body below GMTINY with no planetesimal size, such as one another add-on (Ringmoons) made during the run, stands
+      !! for one planetesimal of its own size, as a tracer given no size in the initial conditions does.
       implicit none
       ! Arguments
       class(lipad_pl),            intent(inout) :: self
@@ -1175,10 +1178,18 @@ contains
                pl%lipad_class(i) = LIPAD_CLASS_EMBRYO
             else if (pl%Gmass(i) >= param%GMTINY) then
                pl%lipad_class(i) = LIPAD_CLASS_SUBEMBRYO
-            else if (pl%radius_ps(i) < lipad_param%radius_frag_min) then
-               pl%lipad_class(i) = LIPAD_CLASS_DUST
             else
-               pl%lipad_class(i) = LIPAD_CLASS_TRACER
+               ! A body with no planetesimal size is one planetesimal
+               if ((pl%mass_ps(i) <= 0.0_DP) .and. (pl%radius(i) > 0.0_DP)) then
+                  pl%mass_ps(i) = pl%mass(i)
+                  pl%mass_ps_comp(i) = 0.0_DP
+                  pl%radius_ps(i) = pl%radius(i)
+               end if
+               if (pl%radius_ps(i) < lipad_param%radius_frag_min) then
+                  pl%lipad_class(i) = LIPAD_CLASS_DUST
+               else
+                  pl%lipad_class(i) = LIPAD_CLASS_TRACER
+               end if
             end if
 
             if ((pl%lipad_class(i) == LIPAD_CLASS_EMBRYO) .or. (pl%lipad_class(i) == LIPAD_CLASS_SUBEMBRYO)) then
@@ -1952,7 +1963,9 @@ contains
       !! author: David A. Minton
       !!
       !! Marks the tracers and dust tracers as swarms: each stands for many planetesimals of radius radius_ps, not for one
-      !! coherent body. Embryos and sub-embryos are coherent bodies, and so are bodies not classified yet.
+      !! coherent body. A tracer of a single planetesimal (its planetesimal mass is its whole mass, as for a tracer given
+      !! no size or a body another add-on made below GMTINY) is one coherent body, and so are embryos, sub-embryos and
+      !! bodies not classified yet.
       implicit none
       ! Arguments
       class(lipad_addon),                   intent(in)    :: self
@@ -1971,6 +1984,7 @@ contains
          if (.not. (allocated(pl%lipad_class) .and. allocated(pl%radius_ps))) return
          do i = 1, min(pl%nbody, size(lswarm))
             if ((pl%lipad_class(i) /= LIPAD_CLASS_TRACER) .and. (pl%lipad_class(i) /= LIPAD_CLASS_DUST)) cycle
+            if (pl%mass_ps(i) >= pl%mass(i)) cycle
             lswarm(i) = .true.
             radius_member(i) = pl%radius_ps(i)
          end do

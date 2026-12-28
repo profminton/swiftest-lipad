@@ -49,7 +49,8 @@ contains
       real(DP),                             intent(in)    :: dt
          !! Step size
       ! Internals
-      real(DP) :: dt_stat
+      real(DP)                 :: dt_stat
+      class(lipad_pl), pointer :: pl
 
       dt_stat = self%lipad_param%nstat_ratio * dt
 
@@ -95,10 +96,16 @@ contains
       real(DP),                             intent(in)    :: dt
          !! Step size
       ! Internals
-      real(DP) :: dt_stat
+      real(DP)                 :: dt_stat
+      class(lipad_pl), pointer :: pl
 
       dt_stat = self%lipad_param%nstat_ratio * dt
       self%lfield_current = .false.
+
+      ! Classify the bodies made during the step, by collisions or by another add-on (Ringmoons runs its after_orbits
+      ! before this one), so that none is left without a class or a planetesimal size until the next statistical step
+      call lipad_parts(nbody_system, pl=pl)
+      if (pl%nbody > 0) call pl%classify(param, self%lipad_param)
 
       self%istat_step = self%istat_step + 1
       if (self%istat_step >= self%lipad_param%nstat_ratio) then
