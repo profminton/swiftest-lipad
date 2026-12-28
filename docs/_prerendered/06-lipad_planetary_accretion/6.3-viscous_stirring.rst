@@ -49,13 +49,14 @@ included mergers.)
 
 The four runs take a few minutes in all.
 
-.. GENERATED FROM PYTHON SOURCE LINES 33-41
+.. GENERATED FROM PYTHON SOURCE LINES 33-42
 
 .. code-block:: Python
 
 
     import tempfile
 
+    import astropy.units as u
     import matplotlib.pyplot as plt
     import numpy as np
 
@@ -68,38 +69,36 @@ The four runs take a few minutes in all.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 42-45
+.. GENERATED FROM PYTHON SOURCE LINES 43-47
 
 The Two Cases
 -------------
-Units are AU, solar masses and years. Each tracer stands for about four planetesimals, as in the paper.
+Units are AU, solar masses and years; the masses and radii of the paper are given as astropy Quantities, which
+Swiftest converts. Each tracer stands for about four planetesimals, as in the paper.
 
-.. GENERATED FROM PYTHON SOURCE LINES 45-94
+.. GENERATED FROM PYTHON SOURCE LINES 47-93
 
 .. code-block:: Python
 
 
-    MEARTH = 3.0034896e-6  # solar masses
-    AU_KM = 1.495978707e8
-    GM_SUN = 4 * np.pi**2
     TSTOP = 2000.0
 
     CASES = {
         "dispersion": {
             "title": "Dispersion-dominated (LDT12 Fig. 9)",
-            "mass": 0.26 * MEARTH,
+            "mass": 0.26 * u.M_earth,
             "nps": 800,
             "ntracer": 200,
-            "radius_km": 540.0,
+            "radius": 540.0 * u.km,
             "a": (0.94, 1.06),
             "rms0": 3e-5,
         },
         "shear": {
             "title": "Shear-dominated (LDT12 Fig. 10)",
-            "mass": 0.001 * MEARTH,
+            "mass": 0.001 * u.M_earth,
             "nps": 610,
             "ntracer": 152,
-            "radius_km": 93.0,
+            "radius": 93.0 * u.km,
             "a": (0.944, 1.056),
             "rms0": 1.2e-5,
         },
@@ -134,7 +133,7 @@ Units are AU, solar masses and years. Each tracer stands for about four planetes
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 95-100
+.. GENERATED FROM PYTHON SOURCE LINES 94-99
 
 The LIPAD Runs
 --------------
@@ -142,14 +141,14 @@ Each tracer carries the mass of ``nps / ntracer`` planetesimals and their indivi
 damping, dynamical friction and fragmentation are switched off, so viscous stirring is the only statistical process.
 ``gmtiny`` puts every tracer below the N-body threshold, so they feel each other only through the statistical model.
 
-.. GENERATED FROM PYTHON SOURCE LINES 100-145
+.. GENERATED FROM PYTHON SOURCE LINES 99-144
 
 .. code-block:: Python
 
 
 
     def run_lipad(case, tmpdir):
-        s = case["radius_km"] / AU_KM
+        s = case["radius"]
         m_ps = case["mass"] / case["nps"]
         n = case["ntracer"]
         sim = swiftest.Simulation(
@@ -160,7 +159,7 @@ damping, dynamical friction and fragmentation are switched off, so viscous stirr
             dt=0.005,
             tstep_out=TSTOP / 40,
             dump_cadence=0,
-            gmtiny=GM_SUN * 1e-8,
+            gmtiny=1e-8 * u.Msun,
             general_relativity=False,
             seed=[2012, 34],  # the encounters are random; a fixed seed makes the run repeatable
             verbose=False,
@@ -183,9 +182,9 @@ damping, dynamical friction and fragmentation are switched off, so viscous stirr
         sim.add_body(
             name=names,
             **initial_orbits(case, n, np.random.default_rng(34)),
-            mass=np.full(n, case["mass"] / n),
-            radius=np.full(n, s),
-            mass_ps=np.full(n, m_ps),
+            mass=np.repeat(case["mass"] / n, n),
+            radius=np.repeat(s, n),
+            mass_ps=np.repeat(m_ps, n),
         )
         sim.run()
         return rms_history(sim, names)
@@ -198,14 +197,14 @@ damping, dynamical friction and fragmentation are switched off, so viscous stirr
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 146-150
+.. GENERATED FROM PYTHON SOURCE LINES 145-149
 
 The Direct Runs
 ---------------
 Every planetesimal is an N-body particle, with its radius reduced a hundredfold so that few of them touch. Those that
 do merge.
 
-.. GENERATED FROM PYTHON SOURCE LINES 150-191
+.. GENERATED FROM PYTHON SOURCE LINES 149-190
 
 .. code-block:: Python
 
@@ -229,8 +228,8 @@ do merge.
         sim.add_body(
             name=names,
             **initial_orbits(case, n, np.random.default_rng(340)),
-            mass=np.full(n, case["mass"] / n),
-            radius=np.full(n, case["radius_km"] / AU_KM / 100),
+            mass=np.repeat(case["mass"] / n, n),
+            radius=np.repeat(case["radius"] / 100, n),
         )
         sim.run()
         return rms_history(sim, names)
@@ -259,24 +258,24 @@ do merge.
  .. code-block:: none
 
     Dispersion-dominated (LDT12 Fig. 9), after 2000 years:
-      lipad   e_rms 5.80e-03   i_rms 3.09e-03
-      direct  e_rms 5.32e-03   i_rms 2.49e-03
-      800 of 800 planetesimals left unmerged in the direct run
+      lipad   e_rms 6.30e-03   i_rms 2.94e-03
+      direct  e_rms 5.18e-03   i_rms 2.50e-03
+      797 of 800 planetesimals left unmerged in the direct run
     Shear-dominated (LDT12 Fig. 10), after 2000 years:
-      lipad   e_rms 3.07e-04   i_rms 8.54e-05
-      direct  e_rms 3.03e-04   i_rms 4.99e-05
+      lipad   e_rms 2.85e-04   i_rms 7.88e-05
+      direct  e_rms 2.88e-04   i_rms 4.35e-05
       610 of 610 planetesimals left unmerged in the direct run
 
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 192-195
+.. GENERATED FROM PYTHON SOURCE LINES 191-194
 
 Compare with Levison et al. (2012)
 ----------------------------------
 The points below were read by eye from Figures 9 and 10 of the paper, for their LIPAD runs and their SyMBA runs.
 
-.. GENERATED FROM PYTHON SOURCE LINES 195-233
+.. GENERATED FROM PYTHON SOURCE LINES 194-232
 
 .. code-block:: Python
 
@@ -333,7 +332,7 @@ The points below were read by eye from Figures 9 and 10 of the paper, for their 
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (16 minutes 11.243 seconds)
+   **Total running time of the script:** (4 minutes 35.267 seconds)
 
 
 .. _sphx_glr_download_auto_examples_06-lipad_planetary_accretion_6.3-viscous_stirring.py:

@@ -47,13 +47,14 @@ The radius is kept small enough that the Keplerian shear across a colliding pair
 stays below the random velocities. Levison et al. used SyMBA with perfect mergers and radii of 0.01 AU, which keeps the
 merged body near circular velocity but removes a body at each collision.
 
-.. GENERATED FROM PYTHON SOURCE LINES 31-41
+.. GENERATED FROM PYTHON SOURCE LINES 31-42
 
 .. code-block:: Python
 
 
     import tempfile
 
+    import astropy.units as u
     import matplotlib.pyplot as plt
     import numpy as np
     from scipy.spatial import cKDTree
@@ -68,14 +69,14 @@ merged body near circular velocity but removes a body at each collision.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 42-46
+.. GENERATED FROM PYTHON SOURCE LINES 43-47
 
 Initial Conditions
 ------------------
 Semimajor axes are uniform between 4 and 6 AU, and eccentricities and inclinations follow Rayleigh distributions with
 rms values 0.005 and 0.0025 radians. Units are AU, solar masses and years.
 
-.. GENERATED FROM PYTHON SOURCE LINES 46-64
+.. GENERATED FROM PYTHON SOURCE LINES 47-64
 
 .. code-block:: Python
 
@@ -84,7 +85,6 @@ rms values 0.005 and 0.0025 radians. Units are AU, solar masses and years.
     RADIUS = 0.0015
     MASS = 1e-13
     TSTOP = 10000.0
-    GM_SUN = 4 * np.pi**2
 
     rng = np.random.default_rng(31)
     a = rng.uniform(4.0, 6.0, NBODY)
@@ -126,7 +126,7 @@ damping is the only statistical process.
             dt=0.2,
             tstep_out=TSTOP / 40,
             dump_cadence=0,
-            gmtiny=GM_SUN * 1e-6,
+            gmtiny=1e-6 * u.Msun,
             general_relativity=False,
             seed=[2012, 3],  # LIPAD's collisions are random; a fixed seed makes the run repeatable
             verbose=False,
@@ -175,15 +175,16 @@ damping is the only statistical process.
 
 The Direct Simulation
 ---------------------
-The same bodies, moved along their Keplerian orbits in steps of 0.05 years. After each step, pairs closer than two
-radii that are approaching each other collide.
+The same bodies, moved along their Keplerian orbits in steps of 0.05 years, about a Sun with the G*mass of the LIPAD
+run's (``sim.GU``). After each step, pairs closer than two radii that are approaching each other collide.
 
-.. GENERATED FROM PYTHON SOURCE LINES 123-147
+.. GENERATED FROM PYTHON SOURCE LINES 123-148
 
 .. code-block:: Python
 
 
     DT_REF = 0.05
+    GM_SUN = sim.GU
     rh, vh = (np.array(x) for x in core.el2xv(np.full(NBODY, GM_SUN), a, e, inc, capom, omega, capm))
     nstep = int(round(TSTOP / DT_REF))
     every = nstep // 40
@@ -215,14 +216,14 @@ radii that are approaching each other collide.
  .. code-block:: none
 
     After 10000 years:
-      e_rms        LIPAD 0.00212   direct 0.00216
-      sin(i)_rms   LIPAD 0.00178   direct 0.00162
-      e_rms/i_rms  LIPAD 1.195     direct 1.332
+      e_rms        LIPAD 0.00212   direct 0.00218
+      sin(i)_rms   LIPAD 0.00178   direct 0.00163
+      e_rms/i_rms  LIPAD 1.195     direct 1.340
 
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 148-153
+.. GENERATED FROM PYTHON SOURCE LINES 149-154
 
 Compare with Levison et al. (2012)
 ----------------------------------
@@ -230,7 +231,7 @@ Levison et al. plotted :math:`e_{rms}/i_{rms}` against :math:`e_{rms}` (their Fi
 in the collision timescale; time runs from right to left. The points below were read by eye from that figure, for
 their LIPAD run and their SyMBA run with merging, which ended at :math:`e_{rms} \approx 0.0034`.
 
-.. GENERATED FROM PYTHON SOURCE LINES 153-197
+.. GENERATED FROM PYTHON SOURCE LINES 154-198
 
 .. code-block:: Python
 
@@ -293,7 +294,7 @@ their LIPAD run and their SyMBA run with merging, which ended at :math:`e_{rms} 
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (1 minutes 31.691 seconds)
+   **Total running time of the script:** (1 minutes 32.884 seconds)
 
 
 .. _sphx_glr_download_auto_examples_06-lipad_planetary_accretion_6.2-collisional_damping.py:

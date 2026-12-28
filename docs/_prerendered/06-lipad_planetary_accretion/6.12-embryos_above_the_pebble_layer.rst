@@ -43,13 +43,15 @@ pebbles, from a layer offset by :math:`z_e`:
 For :math:`a i \ll R_C` the embryo never leaves the layer's capture region and accretes as on a flat orbit; for
 :math:`a i \gg R_C` it crosses the layer twice per orbit, faster, and the rate falls roughly as :math:`R_C / (a i)`.
 
-.. GENERATED FROM PYTHON SOURCE LINES 27-36
+.. GENERATED FROM PYTHON SOURCE LINES 27-38
 
 .. code-block:: Python
 
 
     import tempfile
 
+    import astropy.constants as const
+    import astropy.units as u
     import matplotlib.pyplot as plt
     import numpy as np
     from scipy.optimize import brentq
@@ -63,7 +65,7 @@ For :math:`a i \ll R_C` the embryo never leaves the layer's capture region and a
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 37-46
+.. GENERATED FROM PYTHON SOURCE LINES 39-49
 
 LKD15's Fiducial Disk
 ---------------------
@@ -74,38 +76,40 @@ a bulk density of 1 g/cm^3, and 1% of the gas mass. The layer is set to LKD15's 
 0.0016 rad: for a Gaussian layer of scale length :math:`h_p` the vertical amplitudes have mean
 :math:`\sqrt\pi h_p/2`, so :math:`h_p = 2 a \langle i \rangle/\sqrt\pi`. The turbulent diffusion of LIPAD_TURB_ALPHA
 holds a layer of rms height :math:`h_p/\sqrt2` with :math:`\alpha = 6\tau (h_p/z_s)^2` (see the previous example).
+As there, the theory works in the simulation's units.
 
-.. GENERATED FROM PYTHON SOURCE LINES 46-97
+.. GENERATED FROM PYTHON SOURCE LINES 49-106
 
 .. code-block:: Python
 
 
-    AU = float(swiftest.constants.AU2M)  # the constants are long doubles, which np.interp refuses on x86
-    MSUN = float(swiftest.constants.MSun)
-    MEARTH = float(swiftest.constants.MEarth) / MSUN
-    GCC = 1e3 * AU**3 / MSUN
-    GM = 4 * np.pi**2
+    MEARTH = u.M_earth.to(u.Msun)
+    GM = (const.G * const.M_sun).to_value(u.au**3 / u.yr**2)  # the simulation's G M_sun (sim.GU)
     GAMMA = 1.4
-    MFP_COEF = 8.85e-15 / (4 * np.pi**2)
+    # LIPAD's mean free path times gas density, 8.85e-15 in its units of G M_sun / AU^2 with G M_sun = 4 pi^2 AU^3/yr^2
+    # and its solar mass of 1.98892e30 kg, here in solar masses per AU^2
+    MFP_COEF = (8.85e-15 / (4 * np.pi**2) * 1.98892e30 * u.kg / u.au**2).to_value(u.Msun / u.au**2)
 
-    SIGMA0 = 7200 * 10 * AU**2 / MSUN
-    ZS0 = 0.047
+    SIGMA0 = 7200 * u.g / u.cm**2  # at 1 AU
+    ZS0 = 0.047 * u.au
     FLARE = 9 / 7
     RHO_INDEX = 1 + FLARE
     RHO0 = SIGMA0 / (np.sqrt(np.pi) * ZS0)
-    R0 = 5.0
-    RHO_P = 1.0 * GCC
+    R0 = 5.0  # AU
+    RHO_P = 1.0 * u.g / u.cm**3
     SOLIDS = 0.01
+    sigma0, zs0, rho0 = SIGMA0.to_value(u.Msun / u.au**2), ZS0.to_value(u.au), RHO0.to_value(u.Msun / u.au**3)
+    rho_p = RHO_P.to_value(u.Msun / u.au**3)
     TAU_TARGET = 0.6
     INC_PEB = 0.0016
 
 
     def gas(r):
         """Midplane density, adiabatic sound speed, pressure support and scale length of the gas, as in LIPAD."""
-        zs = ZS0 * r**FLARE
+        zs = zs0 * r**FLARE
         cs = np.sqrt(0.5 * GAMMA * GM / r) * zs / r
         eta = -0.5 * (zs / (np.sqrt(2) * r)) ** 2 * (2 * FLARE - 3 - RHO_INDEX)
-        return RHO0 * r**-RHO_INDEX, cs, eta, zs
+        return rho0 * r**-RHO_INDEX, cs, eta, zs
 
 
     def stopping_time(s, r, v):
@@ -118,17 +122,22 @@ holds a layer of rms height :math:`h_p/\sqrt2` with :math:`\alpha = 6\tau (h_p/z
             cd_fluid = 0.44 + 1.56 * mach**2
         else:
             cd_fluid = 2 * mach**2 + (1 - mach**2) * 24 * (1 + 0.15 * re**0.687) / re
-        return 8 * RHO_P * s / (3 * min(cd_fluid, cd_free) * rho * v)
+        return 8 * rho_p * s / (3 * min(cd_fluid, cd_free) * rho * v)
 
 
     rho_g, cs, eta, zs = gas(R0)
     omega, vk = np.sqrt(GM / R0**3), np.sqrt(GM / R0)
-    S_PEB = brentq(lambda s: stopping_time(s, R0, eta * vk) * omega - TAU_TARGET, 1e-3 / AU, 10 / AU)
+    # Pebble radius (AU) of the target Stokes number, searched between 1 mm and 10 m
+    s_lo, s_hi = (1 * u.mm).to_value(u.au), (10 * u.m).to_value(u.au)
+    S_PEB = brentq(lambda s: stopping_time(s, R0, eta * vk) * omega - TAU_TARGET, s_lo, s_hi)
     TS = stopping_time(S_PEB, R0, eta * vk)
     TAU = TS * omega
     HP = 2 * R0 * INC_PEB / np.sqrt(np.pi)
     ALPHA = 6 * TAU * (HP / zs) ** 2
-    print(f"At {R0} AU: pebbles {S_PEB * AU:.2f} m across, Stokes number {TAU:.2f}; layer {HP:.2e} AU, alpha {ALPHA:.1e}")
+    print(
+        f"At {R0} AU: pebbles {(S_PEB * u.au).to_value(u.m):.2f} m in radius, Stokes number {TAU:.2f}; "
+        f"layer {HP:.2e} AU, alpha {ALPHA:.1e}"
+    )
 
 
 
@@ -138,12 +147,12 @@ holds a layer of rms height :math:`h_p/\sqrt2` with :math:`\alpha = 6\tau (h_p/z
 
  .. code-block:: none
 
-    At 5.0 AU: pebbles 1.24 m across, Stokes number 0.64; layer 9.03e-03 AU, alpha 2.3e-03
+    At 5.0 AU: pebbles 1.24 m in radius, Stokes number 0.64; layer 9.03e-03 AU, alpha 2.3e-03
 
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 98-106
+.. GENERATED FROM PYTHON SOURCE LINES 107-115
 
 Fewer, Lighter Pebbles, and Inclined Embryos
 --------------------------------------------
@@ -154,7 +163,7 @@ between 4.7 and 6.2 AU and more join at 6.2 AU; those that drift inside 4.5 AU a
 Embryos sharing an orbit stir one another at their encounters, which changes the inclinations under test. So each
 inclination gets its own run, with two embryos on opposite sides of the orbit and random nodes.
 
-.. GENERATED FROM PYTHON SOURCE LINES 106-235
+.. GENERATED FROM PYTHON SOURCE LINES 115-244
 
 .. code-block:: Python
 
@@ -162,12 +171,12 @@ inclination gets its own run, with two embryos on opposite sides of the orbit an
     MTR = 1e-11
     NTR = 3000
     RIN, ROUT = 4.7, 6.2
-    TSTOP = 400.0
+    TSTOP = 400.0  # yr
     TSPIN = 40.0
     M_EMB = 0.1
     INCS = np.array([0.0, 0.003, 0.006, 0.009, 0.012, 0.018])
 
-    sigma_r = SOLIDS * SIGMA0
+    sigma_r = SOLIDS * sigma0
     scale = NTR * MTR / (2 * np.pi * sigma_r * (ROUT - RIN))
     _, _, eta_out, _ = gas(ROUT)
     tau_out = stopping_time(S_PEB, ROUT, eta_out * np.sqrt(GM / ROUT)) * np.sqrt(GM / ROUT**3)
@@ -189,12 +198,12 @@ inclination gets its own run, with two embryos on opposite sides of the orbit an
             simdir=simdir,
             integrator="symba",
             extensions=["lipad"],
-            tstop=TSTOP,
-            dt=0.05,
+            tstop=TSTOP * u.yr,
+            dt=0.05 * u.yr,
             istep_out=60,
             dump_cadence=0,
-            gmtiny=GM * 1e-10,
-            rmax=8.0,
+            gmtiny=1e-10 * u.Msun,
+            rmax=8.0 * u.au,
             general_relativity=False,
             seed=[15, 2015],
             verbose=False,
@@ -213,13 +222,13 @@ inclination gets its own run, with two embryos on opposite sides of the orbit an
             bondi=True,
             turbulence=True,
             turb_alpha=ALPHA,
-            radius_frag_min=1e-16,
-            radius_dust=1e-17,
-            rmin_disk=4.0,
-            rmax_disk=8.5,
-            gmembryo=GM * 1.0001e-10,
+            radius_frag_min=1e-16 * u.au,  # far below the pebbles, so that no pebble counts as a fragment or as dust
+            radius_dust=1e-17 * u.au,
+            rmin_disk=4.0 * u.au,
+            rmax_disk=8.5 * u.au,
+            gmembryo=1.0001e-10 * u.Msun,
             gen_file="gen.in",
-            gen_mass=MTR,
+            gen_mass=MTR * u.Msun,
         )
         sim.add_solar_system_body("Sun")
         sim.add_body(
@@ -230,26 +239,26 @@ inclination gets its own run, with two embryos on opposite sides of the orbit an
             capom=rng.uniform(0, 360, 2),
             omega=[0.0, 0.0],
             capm=[0.0, 180.0],
-            mass=np.full(2, M_EMB * MEARTH),
-            radius=np.full(2, (3 * M_EMB * MEARTH / (4 * np.pi * RHO_P)) ** (1 / 3)),
+            mass=np.full(2, M_EMB) * u.M_earth,
+            radius=np.ones(2) * (3 * M_EMB * u.M_earth / (4 * np.pi * RHO_P)) ** (1 / 3),
         )
         xv = np.concatenate([pebbles(1, a) for a in rng.uniform(RIN, ROUT, NTR)])
         sim.add_body(
             name=[f"P{i:05d}" for i in range(NTR)],
             rh=xv[:, :3],
             vh=xv[:, 3:],
-            mass=np.full(NTR, MTR),
-            radius=np.full(NTR, (3 * MTR / (4 * np.pi * RHO_P)) ** (1 / 3)),
+            mass=np.full(NTR, MTR) * u.Msun,
+            radius=np.ones(NTR) * (3 * MTR * u.Msun / (4 * np.pi * RHO_P)) ** (1 / 3),
             radius_ps=np.full(NTR, S_PEB),
         )
         # Adding bodies resets rmin to the radius of the central body, so it is set after the last one
-        sim.set_parameter(rmin=4.5)
+        sim.set_parameter(rmin=4.5 * u.au)
         sim.save()
         ngen = int(flux / MTR * TSTOP)
         tgen = np.sort(rng.uniform(0.0, TSTOP, ngen))
         xv = pebbles(ngen, ROUT)
         with (sim.simdir / "gen.in").open("w") as f:
-            f.write("# t  radius_ps  x y z vx vy vz\n")
+            f.write("# t  radius_ps  x y z vx vy vz\n")  # in the simulation's units
             for k in range(ngen):
                 f.write(" ".join(repr(float(x)) for x in [tgen[k], S_PEB, *xv[k]]) + "\n")
         sim.run()
@@ -294,7 +303,7 @@ inclination gets its own run, with two embryos on opposite sides of the orbit an
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 236-250
+.. GENERATED FROM PYTHON SOURCE LINES 245-259
 
 What to Expect
 --------------
@@ -311,12 +320,12 @@ density, its scale length (from the rms height) and the mean inclination of the 
 the mass it gained after the spin-up, in tracers, and the theory for it uses its mean inclination and the layer of
 its run. Rates are scaled to LKD15's pebble surface density, 1% of the gas.
 
-.. GENERATED FROM PYTHON SOURCE LINES 250-305
+.. GENERATED FROM PYTHON SOURCE LINES 259-314
 
 .. code-block:: Python
 
 
-    sig_lkd = SOLIDS * SIGMA0 / R0
+    sig_lkd = SOLIDS * sigma0 / R0
     inc_mean, captured, rate, expected, expected_lipad, hp_all, ipeb_all = [], [], [], [], [], [], []
     with tempfile.TemporaryDirectory() as tmpdir:
         for k, i0 in enumerate(INCS):
@@ -383,12 +392,12 @@ its run. Rates are scaled to LKD15's pebble surface density, 1% of the gas.
 
  .. code-block:: none
 
-    i = 0.000 rad: [40 54] pebbles captured; Eq. 3 expects 19.6, LIPAD's capture radius 11.5; layer 8.99e-03 AU, mean pebble inclination 1.6e-03 rad
-    i = 0.003 rad: [30 31] pebbles captured; Eq. 3 expects 19.1, LIPAD's capture radius 11.2; layer 9.03e-03 AU, mean pebble inclination 1.6e-03 rad
-    i = 0.006 rad: [29 36] pebbles captured; Eq. 3 expects 14.5, LIPAD's capture radius 8.7; layer 8.97e-03 AU, mean pebble inclination 1.6e-03 rad
-    i = 0.009 rad: [23 22] pebbles captured; Eq. 3 expects 5.0, LIPAD's capture radius 7.3; layer 9.01e-03 AU, mean pebble inclination 1.6e-03 rad
-    i = 0.012 rad: [13 11] pebbles captured; Eq. 3 expects 1.6, LIPAD's capture radius 2.5; layer 9.01e-03 AU, mean pebble inclination 1.6e-03 rad
-    i = 0.018 rad: [2 0] pebbles captured; Eq. 3 expects 0.1, LIPAD's capture radius 0.2; layer 9.00e-03 AU, mean pebble inclination 1.6e-03 rad
+    i = 0.000 rad: [39 44] pebbles captured; Eq. 3 expects 19.6, LIPAD's capture radius 11.5; layer 9.01e-03 AU, mean pebble inclination 1.6e-03 rad
+    i = 0.003 rad: [30 45] pebbles captured; Eq. 3 expects 19.1, LIPAD's capture radius 11.1; layer 9.03e-03 AU, mean pebble inclination 1.6e-03 rad
+    i = 0.006 rad: [35 33] pebbles captured; Eq. 3 expects 14.5, LIPAD's capture radius 8.7; layer 9.03e-03 AU, mean pebble inclination 1.6e-03 rad
+    i = 0.009 rad: [27 31] pebbles captured; Eq. 3 expects 5.0, LIPAD's capture radius 7.3; layer 9.01e-03 AU, mean pebble inclination 1.6e-03 rad
+    i = 0.012 rad: [15  8] pebbles captured; Eq. 3 expects 1.6, LIPAD's capture radius 2.5; layer 8.98e-03 AU, mean pebble inclination 1.6e-03 rad
+    i = 0.018 rad: [0 2] pebbles captured; Eq. 3 expects 0.1, LIPAD's capture radius 0.2; layer 8.98e-03 AU, mean pebble inclination 1.6e-03 rad
 
 
 
@@ -396,7 +405,7 @@ its run. Rates are scaled to LKD15's pebble surface density, 1% of the gas.
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (4 minutes 13.366 seconds)
+   **Total running time of the script:** (4 minutes 14.289 seconds)
 
 
 .. _sphx_glr_download_auto_examples_06-lipad_planetary_accretion_6.12-embryos_above_the_pebble_layer.py:

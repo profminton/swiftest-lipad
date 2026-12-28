@@ -21,6 +21,7 @@ submodule(lipad) s_lipad_pm
    !! interpolated potential at r / 1.01 and 1.01 r. The kernels are in lipad_kernels_pm.f90.
    !!
    !! Adapted from LIPAD routines pm_kick, getar_pm, and grid_init (swift_lipadBC.f).
+   use omp_tuning, only: omp_tuning_nthreads
    use swiftest
    implicit none
 
@@ -107,6 +108,12 @@ contains
       real(DP),                   intent(in)    :: dt
          !! Time interval over which the kick acts
       ! Internals
+      integer(I8B), parameter :: WORK_SUBEMBRYO_LOOP = 1_I8B
+         !! Work per body of the loop over sub-embryos, in pair units (about 1 in the gallery examples)
+      integer(I8B), parameter :: WORK_TRACER_LOOP = 150_I8B
+         !! Work per body of the loop over tracers, in pair units (about 150 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, npl, n
       real(DP) :: rcyl, ar
       real(DP), dimension(:),   allocatable :: mb, pot_all, u
@@ -153,7 +160,9 @@ contains
 
       associate(pm => self%pm)
          ! Sub-embryos feel the tracers
-         !$omp parallel do default(shared) schedule(static) private(i, rcyl, ar)
+         nthr = 1
+         !$ nthr = omp_tuning_nthreads(WORK_SUBEMBRYO_LOOP * int(npl, I8B))
+         !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(static) private(i, rcyl, ar)
          do i = 1, npl
             if (.not. lsub(i)) cycle
             rcyl = sqrt(pl%rh(1, i)**2 + pl%rh(2, i)**2)
@@ -175,7 +184,9 @@ contains
          end do
          call lipad_kernel_pm_potential(pm%gt, pm%sqrpoi, mb, pot_all)
 
-         !$omp parallel do default(shared) schedule(static) private(i, rcyl, ar)
+         nthr = 1
+         !$ nthr = omp_tuning_nthreads(WORK_TRACER_LOOP * int(npl, I8B))
+         !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(static) private(i, rcyl, ar)
          do i = 1, npl
             if (.not. ltracer(i)) cycle
             rcyl = sqrt(pl%rh(1, i)**2 + pl%rh(2, i)**2)

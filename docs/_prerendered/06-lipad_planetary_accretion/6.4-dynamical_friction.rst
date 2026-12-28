@@ -43,13 +43,14 @@ bodies are run in the two ways LIPAD can hold them:
 These are compared with a direct N-body simulation with Swiftest's ``symba`` integrator, and with a tracer run without
 friction. The four runs take about three minutes in all, most of it the direct run.
 
-.. GENERATED FROM PYTHON SOURCE LINES 27-35
+.. GENERATED FROM PYTHON SOURCE LINES 27-36
 
 .. code-block:: Python
 
 
     import tempfile
 
+    import astropy.units as u
     import matplotlib.pyplot as plt
     import numpy as np
 
@@ -62,21 +63,18 @@ friction. The four runs take about three minutes in all, most of it the direct r
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 36-39
+.. GENERATED FROM PYTHON SOURCE LINES 37-40
 
 The Swarm
 ---------
 Units are AU, solar masses and years. Every body has a density of 3 g/cm³.
 
-.. GENERATED FROM PYTHON SOURCE LINES 39-80
+.. GENERATED FROM PYTHON SOURCE LINES 40-79
 
 .. code-block:: Python
 
 
-    AU_CM = 1.495978707e13
-    MSUN_G = 1.98847e33
-    RHO = 3.0
-    GM_SUN = 4 * np.pi**2
+    RHO = 3.0 * u.g / u.cm**3
     TSTOP = 300.0
     NB, MB = 20, 1e-8  # heavy bodies
     NS, MS = 2000, 1e-9  # planetesimals
@@ -84,7 +82,8 @@ Units are AU, solar masses and years. Every body has a density of 3 g/cm³.
 
 
     def radius(m):
-        return (m * MSUN_G / (4 / 3 * np.pi * RHO)) ** (1 / 3) / AU_CM
+        """Radius of a body of mass m (solar masses) and density RHO."""
+        return ((m * u.Msun / (4 / 3 * np.pi * RHO)) ** (1 / 3)).to(u.AU)
 
 
     def orbits(n, rms, rng):
@@ -120,7 +119,7 @@ Units are AU, solar masses and years. Every body has a density of 3 g/cm³.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 81-86
+.. GENERATED FROM PYTHON SOURCE LINES 80-85
 
 The LIPAD Runs
 --------------
@@ -128,7 +127,7 @@ Each tracer stands for four planetesimals. Collisional damping and fragmentation
 dynamical friction are the only statistical processes. With ``gmtiny`` above the heavy mass every body is a tracer;
 with it between the two masses the heavy bodies are sub-embryos.
 
-.. GENERATED FROM PYTHON SOURCE LINES 86-130
+.. GENERATED FROM PYTHON SOURCE LINES 85-129
 
 .. code-block:: Python
 
@@ -143,7 +142,7 @@ with it between the two masses the heavy bodies are sub-embryos.
             dt=0.01,
             tstep_out=TSTOP / 30,
             dump_cadence=0,
-            gmtiny=GM_SUN * (0.5 * MB if subembryo else 2 * MB),
+            gmtiny=(0.5 * MB if subembryo else 2 * MB) * u.Msun,
             general_relativity=False,
             collision_model="merge",
             seed=[5, 6],  # the encounters are random; a fixed seed makes the run repeatable
@@ -151,8 +150,8 @@ with it between the two masses the heavy bodies are sub-embryos.
         )
         sim.lipad.set_parameter(
             nstat_ratio=4,
-            density_ps=RHO * AU_CM**3 / MSUN_G,
-            radius_frag_min=30e5 / AU_CM,
+            density_ps=RHO,
+            radius_frag_min=30 * u.km,
             collisional_damping=False,
             viscous_stirring=True,
             dynamical_friction=friction,
@@ -163,13 +162,13 @@ with it between the two masses the heavy bodies are sub-embryos.
             nbin_s=4,
         )
         sim.add_solar_system_body("Sun")
-        sim.add_body(name=HEAVY_NAMES, **HEAVY, mass=np.full(NB, MB), radius=np.full(NB, radius(MB)), mass_ps=np.full(NB, MB))
+        sim.add_body(name=HEAVY_NAMES, **HEAVY, mass=np.full(NB, MB), radius=np.repeat(radius(MB), NB), mass_ps=np.full(NB, MB))
         nt = NS // NPS
         sim.add_body(
             name=[f"S{i:04d}" for i in range(nt)],
             **orbits(nt, 1e-3, np.random.default_rng(2)),
             mass=np.full(nt, NPS * MS),
-            radius=np.full(nt, radius(MS)),
+            radius=np.repeat(radius(MS), nt),
             mass_ps=np.full(nt, MS),
         )
         sim.run()
@@ -183,13 +182,13 @@ with it between the two masses the heavy bodies are sub-embryos.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 131-134
+.. GENERATED FROM PYTHON SOURCE LINES 130-133
 
 The Direct Run
 --------------
 Every planetesimal is an N-body particle with its physical radius. The few that touch merge.
 
-.. GENERATED FROM PYTHON SOURCE LINES 134-176
+.. GENERATED FROM PYTHON SOURCE LINES 133-175
 
 .. code-block:: Python
 
@@ -208,12 +207,12 @@ Every planetesimal is an N-body particle with its physical radius. The few that 
             verbose=False,
         )
         sim.add_solar_system_body("Sun")
-        sim.add_body(name=HEAVY_NAMES, **HEAVY, mass=np.full(NB, MB), radius=np.full(NB, radius(MB)))
+        sim.add_body(name=HEAVY_NAMES, **HEAVY, mass=np.full(NB, MB), radius=np.repeat(radius(MB), NB))
         sim.add_body(
             name=[f"S{i:04d}" for i in range(NS)],
             **orbits(NS, 1e-3, np.random.default_rng(2)),
             mass=np.full(NS, MS),
-            radius=np.full(NS, radius(MS)),
+            radius=np.repeat(radius(MS), NS),
         )
         sim.run()
         return rms_history(sim, "B"), rms_history(sim, "S")
@@ -244,15 +243,15 @@ Every planetesimal is an N-body particle with its physical radius. The few that 
  .. code-block:: none
 
     After 300 years (rms e / rms i):
-      Swiftest symba                       heavy 3.42e-03 / 2.37e-03   swarm 5.25e-03 / 2.47e-03
-      Swiftest-LIPAD, heavy bodies as tracers heavy 4.04e-03 / 3.22e-03   swarm 6.24e-03 / 3.04e-03
-      Swiftest-LIPAD, heavy bodies as sub-embryos heavy 4.28e-03 / 3.31e-03   swarm 6.09e-03 / 3.12e-03
+      Swiftest symba                       heavy 4.25e-03 / 2.60e-03   swarm 5.19e-03 / 2.41e-03
+      Swiftest-LIPAD, heavy bodies as tracers heavy 3.90e-03 / 3.17e-03   swarm 6.02e-03 / 3.10e-03
+      Swiftest-LIPAD, heavy bodies as sub-embryos heavy 4.26e-03 / 3.16e-03   swarm 6.01e-03 / 3.09e-03
       Swiftest-LIPAD, tracers, no friction heavy 6.29e-03 / 4.79e-03   swarm 6.25e-03 / 2.93e-03
 
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 177-183
+.. GENERATED FROM PYTHON SOURCE LINES 176-182
 
 Results
 -------
@@ -261,7 +260,7 @@ they keep their initial random velocities. The swarm is heated by its own encoun
 the heavy bodies are sub-embryos they do not stir the tracers, so the swarm runs somewhat cooler than in the
 direct run.
 
-.. GENERATED FROM PYTHON SOURCE LINES 183-201
+.. GENERATED FROM PYTHON SOURCE LINES 182-200
 
 .. code-block:: Python
 
@@ -298,7 +297,7 @@ direct run.
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (3 minutes 0.871 seconds)
+   **Total running time of the script:** (2 minutes 21.073 seconds)
 
 
 .. _sphx_glr_download_auto_examples_06-lipad_planetary_accretion_6.4-dynamical_friction.py:

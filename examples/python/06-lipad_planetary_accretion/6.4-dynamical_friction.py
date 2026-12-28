@@ -27,6 +27,7 @@ friction. The four runs take about three minutes in all, most of it the direct r
 
 import tempfile
 
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -37,10 +38,7 @@ import swiftest
 # ---------
 # Units are AU, solar masses and years. Every body has a density of 3 g/cm³.
 
-AU_CM = 1.495978707e13
-MSUN_G = 1.98847e33
-RHO = 3.0
-GM_SUN = 4 * np.pi**2
+RHO = 3.0 * u.g / u.cm**3
 TSTOP = 300.0
 NB, MB = 20, 1e-8  # heavy bodies
 NS, MS = 2000, 1e-9  # planetesimals
@@ -48,7 +46,8 @@ NPS = 4  # planetesimals per tracer
 
 
 def radius(m):
-    return (m * MSUN_G / (4 / 3 * np.pi * RHO)) ** (1 / 3) / AU_CM
+    """Radius of a body of mass m (solar masses) and density RHO."""
+    return ((m * u.Msun / (4 / 3 * np.pi * RHO)) ** (1 / 3)).to(u.AU)
 
 
 def orbits(n, rms, rng):
@@ -94,7 +93,7 @@ def run_lipad(tmpdir, subembryo, friction=True):
         dt=0.01,
         tstep_out=TSTOP / 30,
         dump_cadence=0,
-        gmtiny=GM_SUN * (0.5 * MB if subembryo else 2 * MB),
+        gmtiny=(0.5 * MB if subembryo else 2 * MB) * u.Msun,
         general_relativity=False,
         collision_model="merge",
         seed=[5, 6],  # the encounters are random; a fixed seed makes the run repeatable
@@ -102,8 +101,8 @@ def run_lipad(tmpdir, subembryo, friction=True):
     )
     sim.lipad.set_parameter(
         nstat_ratio=4,
-        density_ps=RHO * AU_CM**3 / MSUN_G,
-        radius_frag_min=30e5 / AU_CM,
+        density_ps=RHO,
+        radius_frag_min=30 * u.km,
         collisional_damping=False,
         viscous_stirring=True,
         dynamical_friction=friction,
@@ -114,13 +113,13 @@ def run_lipad(tmpdir, subembryo, friction=True):
         nbin_s=4,
     )
     sim.add_solar_system_body("Sun")
-    sim.add_body(name=HEAVY_NAMES, **HEAVY, mass=np.full(NB, MB), radius=np.full(NB, radius(MB)), mass_ps=np.full(NB, MB))
+    sim.add_body(name=HEAVY_NAMES, **HEAVY, mass=np.full(NB, MB), radius=np.repeat(radius(MB), NB), mass_ps=np.full(NB, MB))
     nt = NS // NPS
     sim.add_body(
         name=[f"S{i:04d}" for i in range(nt)],
         **orbits(nt, 1e-3, np.random.default_rng(2)),
         mass=np.full(nt, NPS * MS),
-        radius=np.full(nt, radius(MS)),
+        radius=np.repeat(radius(MS), nt),
         mass_ps=np.full(nt, MS),
     )
     sim.run()
@@ -146,12 +145,12 @@ def run_direct(tmpdir):
         verbose=False,
     )
     sim.add_solar_system_body("Sun")
-    sim.add_body(name=HEAVY_NAMES, **HEAVY, mass=np.full(NB, MB), radius=np.full(NB, radius(MB)))
+    sim.add_body(name=HEAVY_NAMES, **HEAVY, mass=np.full(NB, MB), radius=np.repeat(radius(MB), NB))
     sim.add_body(
         name=[f"S{i:04d}" for i in range(NS)],
         **orbits(NS, 1e-3, np.random.default_rng(2)),
         mass=np.full(NS, MS),
-        radius=np.full(NS, radius(MS)),
+        radius=np.repeat(radius(MS), NS),
     )
     sim.run()
     return rms_history(sim, "B"), rms_history(sim, "S")

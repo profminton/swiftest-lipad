@@ -49,6 +49,7 @@ submodule(lipad) s_lipad_stir
    !! (lipad_disk_find_isolation), and the bin does not stir it at all if that limit exceeds the encounter radius.
    !!
    !! Prototype limitation: the gas-coupled velocities LIPAD uses for bodies with short stopping times are not applied.
+   use omp_tuning, only: omp_tuning_nthreads
    use swiftest
    implicit none
 
@@ -103,6 +104,10 @@ contains
       real(DP),                   intent(in)    :: dt
          !! Time interval covered by this application of the operator
       ! Internals
+      integer(I8B), parameter :: WORK_PER_BODY = 2000_I8B
+         !! Work of one body in the parallel loop, in pair units (1200-3300 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, k, npl
       integer(I8B) :: step_word
       integer(I8B), dimension(2) :: key
@@ -128,7 +133,9 @@ contains
          sini(i) = lipad_collide_sine_inclination(pl%rh(:, i), pl%vh(:, i))
       end do
 
-      !$omp parallel do default(shared) schedule(dynamic) private(i)
+      nthr = 1
+      !$ nthr = omp_tuning_nthreads(WORK_PER_BODY * int(npl, I8B))
+      !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(dynamic) private(i)
       do i = 1, npl
          call stir_one(self, nbody_system, pl, param, i, dt, key, step_word, sini, dv(:, i), tir(i), dlzk(:, i), lkicked(i))
       end do

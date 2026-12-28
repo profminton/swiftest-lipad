@@ -23,6 +23,7 @@ hours, and so is given as a table) and with Figure 11 of the paper.
 
 import tempfile
 
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -31,14 +32,11 @@ import swiftest
 # %%
 # Units and the Disk
 # ------------------
-# Units are AU, solar masses and years.
+# Units are AU, solar masses and years; the masses below are converted to solar masses.
 
-MEARTH = 3.0034896e-6
-AU_CM = 1.495978707e13
-MSUN_G = 1.98847e33
-RHO = 3.0 * AU_CM**3 / MSUN_G  # 3 g/cm^3
-M_EMB = 6.8e-4 * MEARTH
-MDISK = 0.6 * MEARTH
+RHO = 3.0 * u.g / u.cm**3
+M_EMB = (6.8e-4 * u.M_earth).to_value(u.M_sun)
+MDISK = (0.6 * u.M_earth).to_value(u.M_sun)
 NTRACER, NDIRECT = 1000, 200000
 TSTOP = 3500.0
 SEEDS = range(1, 9)
@@ -48,7 +46,8 @@ print(f"Sub-embryo / tracer mass {M_EMB / m_tr:.2f}; sub-embryo / planetesimal m
 
 
 def radius(m):
-    return (3 * m / (4 * np.pi * RHO)) ** (1 / 3)
+    """Radius of a body of mass m (solar masses) and density RHO."""
+    return (3 * m * u.M_sun / (4 * np.pi * RHO)) ** (1 / 3)
 
 
 # %%
@@ -100,7 +99,7 @@ def lipad_run(seed):
             omega=rng.uniform(0, 360, NTRACER),
             capm=rng.uniform(0, 360, NTRACER),
             mass=np.full(NTRACER, m_tr),
-            radius=np.full(NTRACER, radius(m_tr)),
+            radius=np.full(NTRACER, radius(m_tr).to_value(u.km)) * u.km,
             mass_ps=np.full(NTRACER, MDISK / NDIRECT),
         )
         sim.run()

@@ -27,6 +27,7 @@ environment variable ``WL19_SIMDIR`` to the directory of a longer run made with 
 import os
 import tempfile
 
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -35,14 +36,11 @@ import swiftest
 # %%
 # Units and the Nominal Disk
 # --------------------------
-# Units are AU, solar masses and years.
+# Units are AU, solar masses and years; the disk mass below is converted to solar masses.
 
-AU_CM = 1.495978707e13
-MSUN_G = 1.98847e33
-MEARTH = 3.0034896e-6
-RHO = 3.0 * AU_CM**3 / MSUN_G  # 3 g/cm^3
-R_PS, SIGMA_R_PS = 30e5 / AU_CM, 3e5 / AU_CM  # 30 +- 3 km
-A_IN, A_OUT, M_DISK, N_TRACER = 0.7, 3.0, 3.32 * MEARTH, 5000
+RHO = 3.0 * u.g / u.cm**3
+R_PS, SIGMA_R_PS = 30 * u.km, 3 * u.km
+A_IN, A_OUT, M_DISK, N_TRACER = 0.7, 3.0, (3.32 * u.M_earth).to_value(u.M_sun), 5000
 
 # Gallery run: the same surface density, with fewer tracers over the inner part of the disk, for a short time
 GALLERY = {"ntracer": 1000, "a_out": 1.3, "tstop": 2.0e4}
@@ -69,7 +67,7 @@ def run(simdir, ntracer=N_TRACER, a_out=A_OUT, tstop=2.0e6, tstep_out=1.0e4, dt=
     """
     rng = np.random.default_rng(seed)
     mtr = disk_mass(a_out) / ntracer
-    m_ps = 4 * np.pi * RHO * R_PS**3 / 3
+    m_ps = (4 * np.pi * RHO * R_PS**3 / 3).to_value(u.M_sun)
     hill = (2 * m_ps / 3) ** (1 / 3)  # reduced Hill radius of a planetesimal
     sim = swiftest.Simulation(
         simdir=simdir,
@@ -89,14 +87,14 @@ def run(simdir, ntracer=N_TRACER, a_out=A_OUT, tstop=2.0e6, tstep_out=1.0e4, dt=
     sim.set_parameter(gmtiny=sim.GU * mtr * (1 + 1e-7))
     sim.lipad.set_parameter(
         density_ps=RHO,
-        radius_frag_min=1e2 / AU_CM,  # 1 m; smaller fragments are dust and leave the run
+        radius_frag_min=1 * u.m,  # smaller fragments are dust and leave the run
         embryo_fragmentation=True,
         self_gravity=True,
-        gas_density0=1.4e-9 * AU_CM**3 / MSUN_G,
+        gas_density0=1.4e-9 * u.g / u.cm**3,
         gas_density_index=2.25,
         gas_scale_height0=0.05,
         gas_flare=1.25,
-        gas_tdecay=2.0e6,
+        gas_tdecay=2.0 * u.Myr,
         type1=True,
         type1_ca=0.0,  # damping only
         rmin_disk=0.3,
@@ -114,22 +112,22 @@ def run(simdir, ntracer=N_TRACER, a_out=A_OUT, tstop=2.0e6, tstep_out=1.0e4, dt=
         capom=[0.0, 0.0],
         omega=[0.0, 0.0],
         capm=[0.0, 180.0],
-        mass=[MEARTH, MEARTH],
-        radius=[4.26e-5, 4.26e-5],
+        mass=[1.0, 1.0] * u.M_earth,
+        radius=[1.0, 1.0] * u.R_earth,
     )
     # Semimajor axes drawn from the r^(-3/2) surface density: the mass inside a grows as sqrt(a)
-    u = rng.uniform(np.sqrt(A_IN), np.sqrt(a_out), ntracer)
-    radius_ps = np.clip(rng.normal(R_PS, SIGMA_R_PS, ntracer), 0.5 * R_PS, 1.5 * R_PS)
+    sqrt_a = rng.uniform(np.sqrt(A_IN), np.sqrt(a_out), ntracer)
+    radius_ps = np.clip(R_PS + SIGMA_R_PS * rng.standard_normal(ntracer), 0.5 * R_PS, 1.5 * R_PS)
     sim.add_body(
         name=[f"T{i:05d}" for i in range(ntracer)],
-        a=u**2,
+        a=sqrt_a**2,
         e=rng.rayleigh(e_hill * hill / np.sqrt(2), ntracer),
         inc=np.rad2deg(rng.rayleigh(i_hill * hill / np.sqrt(2), ntracer)),
         capom=rng.uniform(0, 360, ntracer),
         omega=rng.uniform(0, 360, ntracer),
         capm=rng.uniform(0, 360, ntracer),
         mass=np.full(ntracer, mtr),
-        radius=np.full(ntracer, (3 * mtr / (4 * np.pi * RHO)) ** (1 / 3)),
+        radius=np.full(ntracer, ((3 * mtr * u.M_sun / (4 * np.pi * RHO)) ** (1 / 3)).to_value(u.km)) * u.km,
         mass_ps=4 * np.pi * RHO * radius_ps**3 / 3,
     )
     sim.run()
@@ -169,8 +167,8 @@ else:
     sim = run(rundir.name, ntracer=GALLERY["ntracer"], a_out=GALLERY["a_out"], tstop=GALLERY["tstop"], tstep_out=250.0)
     data = sim.to_xarray("data").load()
 gmtiny = sim.param["GMTINY"]
-t_myr = data.time.values / 1e6
-m1au = largest_near(data, gmtiny, 1.0, 0.05) / MEARTH
+t_myr = (data.time.values * u.yr).to_value(u.Myr)
+m1au = (largest_near(data, gmtiny, 1.0, 0.05) * u.M_sun).to_value(u.M_earth)
 
 # %%
 # The Published Results

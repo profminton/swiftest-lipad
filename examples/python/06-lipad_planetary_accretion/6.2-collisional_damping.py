@@ -31,6 +31,7 @@ merged body near circular velocity but removes a body at each collision.
 
 import tempfile
 
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.spatial import cKDTree
@@ -48,7 +49,6 @@ NBODY = 1660
 RADIUS = 0.0015
 MASS = 1e-13
 TSTOP = 10000.0
-GM_SUN = 4 * np.pi**2
 
 rng = np.random.default_rng(31)
 a = rng.uniform(4.0, 6.0, NBODY)
@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         dt=0.2,
         tstep_out=TSTOP / 40,
         dump_cadence=0,
-        gmtiny=GM_SUN * 1e-6,
+        gmtiny=1e-6 * u.Msun,
         general_relativity=False,
         seed=[2012, 3],  # LIPAD's collisions are random; a fixed seed makes the run repeatable
         verbose=False,
@@ -118,10 +118,11 @@ with tempfile.TemporaryDirectory() as tmpdir:
 # %%
 # The Direct Simulation
 # ---------------------
-# The same bodies, moved along their Keplerian orbits in steps of 0.05 years. After each step, pairs closer than two
-# radii that are approaching each other collide.
+# The same bodies, moved along their Keplerian orbits in steps of 0.05 years, about a Sun with the G*mass of the LIPAD
+# run's (``sim.GU``). After each step, pairs closer than two radii that are approaching each other collide.
 
 DT_REF = 0.05
+GM_SUN = sim.GU
 rh, vh = (np.array(x) for x in core.el2xv(np.full(NBODY, GM_SUN), a, e, inc, capom, omega, capm))
 nstep = int(round(TSTOP / DT_REF))
 every = nstep // 40

@@ -27,6 +27,7 @@ the paper. The run takes about ten minutes.
 
 import tempfile
 
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -35,35 +36,35 @@ import swiftest
 # %%
 # Units and the Planetesimals
 # ---------------------------
-# Units are AU, solar masses and years.
+# Units are AU, solar masses and years; the masses below are converted to solar masses.
 
-AU_CM = 1.495978707e13
-MSUN_G = 1.98847e33
-RHO = 2.0 * AU_CM**3 / MSUN_G  # 2 g/cm^3
-MMIN, MMAX, SLOPE = 2e23 / MSUN_G, 2e24 / MSUN_G, 2.6  # mass range and dN/dm ~ m^-SLOPE
+RHO = 2.0 * u.g / u.cm**3
+MMIN, MMAX = (np.array([2e23, 2e24]) * u.g).to_value(u.M_sun)  # mass range
+SLOPE = 2.6  # dN/dm ~ m^-SLOPE
 NBODY, NTRACER = 4000, 425
 SNAPSHOTS = [0, 500, 5000, 10000]
 
 
 def body_masses():
     """The masses of the 4000 bodies: the midpoints of 4000 equal steps in the cumulative number distribution."""
-    u = (np.arange(NBODY) + 0.5) / NBODY
+    q = (np.arange(NBODY) + 0.5) / NBODY
     p = 1 - SLOPE
-    return (MMIN**p + u * (MMAX**p - MMIN**p)) ** (1 / p)
+    return (MMIN**p + q * (MMAX**p - MMIN**p)) ** (1 / p)
 
 
 def tracer_planetesimals():
     """The planetesimal mass of each tracer: the midpoints of NTRACER equal steps in the cumulative mass distribution,
     so that each tracer carries the same mass.
     """
-    u = (np.arange(NTRACER) + 0.5) / NTRACER
+    q = (np.arange(NTRACER) + 0.5) / NTRACER
     p = 2 - SLOPE
-    return (MMIN**p + u * (MMAX**p - MMIN**p)) ** (1 / p)
+    return (MMIN**p + q * (MMAX**p - MMIN**p)) ** (1 / p)
 
 
 MTOT = body_masses().sum()
 MTR = MTOT / NTRACER
-print(f"Total mass {MTOT / 3.0034896e-6:.3f} Earth masses; tracer mass {MTR * MSUN_G:.2e} g")
+MTR_G = (MTR * u.M_sun).to_value(u.g)  # tracer mass in grams, for the plots
+print(f"Total mass {(MTOT * u.M_sun).to_value(u.M_earth):.3f} Earth masses; tracer mass {MTR_G:.2e} g")
 
 # %%
 # The LIPAD Run
@@ -106,7 +107,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         omega=rng.uniform(0, 360, NTRACER),
         capm=rng.uniform(0, 360, NTRACER),
         mass=np.full(NTRACER, MTR),
-        radius=np.full(NTRACER, (3 * MTR / (4 * np.pi * RHO)) ** (1 / 3)),
+        radius=np.full(NTRACER, ((3 * MTR * u.M_sun / (4 * np.pi * RHO)) ** (1 / 3)).to_value(u.km)) * u.km,
         mass_ps=rng.permutation(tracer_planetesimals()),
     )
     sim.run()
@@ -125,7 +126,7 @@ def cumulative(k):
     """
     ok = np.isfinite(mass_out[:, k]) & (mass_out[:, k] > 0) & ~is_cb
     sub = ok & (gm_out[:, k] >= gmtiny)
-    m = np.where(sub, mass_out[:, k], mps_out[:, k])[ok] * MSUN_G
+    m = (np.where(sub, mass_out[:, k], mps_out[:, k])[ok] * u.M_sun).to_value(u.g)
     num = np.where(sub, 1.0, mass_out[:, k] / mps_out[:, k])[ok]
     order = np.argsort(-m)
     return m[order], np.cumsum(num[order]), sub[ok][order]
@@ -177,7 +178,7 @@ SYMBA_FIG12 = {
 # Results
 # -------
 
-m0 = body_masses()[::-1] * MSUN_G
+m0 = (body_masses()[::-1] * u.M_sun).to_value(u.g)
 fig, axes = plt.subplots(2, 2, figsize=(11, 8), sharex=True, sharey=True, constrained_layout=True)
 for ax, t in zip(axes.flat, SNAPSHOTS, strict=True):
     k = int(np.argmin(np.abs(t_out - t)))
@@ -188,7 +189,7 @@ for ax, t in zip(axes.flat, SNAPSHOTS, strict=True):
         ax.plot(*SYMBA_FIG12[t], "-", color="#d62728", lw=1.5, label="SyMBA, 4000 bodies (LDT12 Fig. 12)")
     ax.step(m, n, where="post", color="k", lw=1.5, label="Swiftest-LIPAD")
     ax.plot(m[sub], n[sub], "o", color="k", ms=4, label="sub-embryos")
-    ax.axvline(MTR * MSUN_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
+    ax.axvline(MTR_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlim(1e23, 3e25)
@@ -220,7 +221,7 @@ ax.step(m0, np.arange(1, NBODY + 1), where="post", color="0.7", lw=1.2, label="t
 (symba_line,) = ax.plot([], [], "-", color="#d62728", lw=1.5, label="SyMBA (LDT12 Fig. 12)")
 (lipad_line,) = ax.step([], [], where="post", color="k", lw=1.5, label="Swiftest-LIPAD")
 (sub_points,) = ax.plot([], [], "o", color="k", ms=4, label="sub-embryos")
-ax.axvline(MTR * MSUN_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
+ax.axvline(MTR_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
 ax.set(xscale="log", yscale="log", xlim=(1e23, 3e25), ylim=(1, 5000), xlabel="Mass (g)", ylabel="N(>m)")
 ax.grid(alpha=0.25)
 title = ax.set_title("")

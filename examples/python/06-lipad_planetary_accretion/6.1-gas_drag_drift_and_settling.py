@@ -30,6 +30,8 @@ direct integration of gravity plus the same drag force.
 
 import tempfile
 
+import astropy.constants as const
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.integrate import solve_ivp
@@ -43,20 +45,23 @@ import swiftest
 # Units are AU, solar masses and years. The nebula is Hayashi's: midplane density
 # :math:`\rho_g = 1.4 \times 10^{-9} \, \mathrm{g\,cm^{-3}} \, (r / 1 \, \mathrm{AU})^{-2.75}`, Gaussian in height with
 # scale height :math:`z_s = 0.047 \, \mathrm{AU} \, (r / 1 \, \mathrm{AU})^{1.25}`, which are the integrator's defaults
-# apart from the density. The planetesimals have a density of 3 g/cm^3.
+# apart from the density. The planetesimals have a density of 3 g/cm^3. The theory below works in the simulation's
+# units, so the densities are converted to solar masses per AU^3 for it.
 
-GCC = 1e3 * swiftest.constants.AU2M**3 / swiftest.constants.MSun  # 1 g/cm^3 in solar masses per AU^3
-RHO_G0 = 1.4e-9 * GCC
-RHO_P = 3.0 * GCC
-ALPHA, ZS0, FLARE, GAMMA = 2.75, 0.047, 1.25, 1.4
-MFP_RHO = 8.85e-15 / (4 * np.pi**2)  # mean free path times gas density (molecular hydrogen), in Msun / AU^2
-GM_SUN = 4 * np.pi**2
+RHO_G0 = 1.4e-9 * u.g / u.cm**3
+RHO_P = 3.0 * u.g / u.cm**3
+rho_g0, rho_p = RHO_G0.to_value(u.Msun / u.au**3), RHO_P.to_value(u.Msun / u.au**3)
+ALPHA, ZS0, FLARE, GAMMA = 2.75, 0.047, 1.25, 1.4  # ZS0 in AU
+GM_SUN = (const.G * const.M_sun).to_value(u.au**3 / u.yr**2)  # the simulation's G M_sun (sim.GU)
+# LIPAD's mean free path times gas density (molecular hydrogen), 8.85e-15 in its units of G M_sun / AU^2 with
+# G M_sun = 4 pi^2 AU^3/yr^2 and its solar mass of 1.98892e30 kg, here in solar masses per AU^2
+MFP_RHO = (8.85e-15 / (4 * np.pi**2) * 1.98892e30 * u.kg / u.au**2).to_value(u.Msun / u.au**2)
 
 
 def gas_state(r, z=0.0):
     """Gas density, sound speed, and the fraction eta by which the gas orbits slower than Keplerian, at (r, z)."""
     zs = ZS0 * r**FLARE
-    rho = RHO_G0 * r**-ALPHA * np.exp(-((z / zs) ** 2))
+    rho = rho_g0 * r**-ALPHA * np.exp(-((z / zs) ** 2))
     cs = np.sqrt(0.5 * GAMMA * GM_SUN / r) * zs / r
     eta = 0.25 * (ALPHA - 2 * FLARE + 3) * (zs / r) ** 2
     return rho, cs, eta
@@ -78,7 +83,7 @@ def drag_coefficient(mach, knudsen):
 def stopping_time(s, vrel, rho, cs):
     """Stopping time of a sphere of radius s moving at vrel through gas of density rho and sound speed cs."""
     vrel = max(vrel, 1e-8 * cs)
-    return 8 * RHO_P * s / (3 * drag_coefficient(vrel / cs, MFP_RHO / (rho * s)) * rho * vrel)
+    return 8 * rho_p * s / (3 * drag_coefficient(vrel / cs, MFP_RHO / (rho * s)) * rho * vrel)
 
 
 def steady_drift(s, r=1.0):
@@ -102,30 +107,36 @@ def steady_drift(s, r=1.0):
 # Run the Drift Experiment
 # ------------------------
 # Each tracer is a body below ``gmtiny``, so tracers do not attract each other, and its planetesimal radius is set with
-# ``radius_ps``. Collisions between the planetesimals are switched off, so that drag is the only process at work. Tracers start on circular orbits at 1 AU, spread in longitude. The run lasts two years; the first
-# half year lets the largest-drift bodies settle into their steady drift before the fit.
+# ``radius_ps``. Collisions between the planetesimals are switched off, so that drag is the only process at work.
+# Tracers start on circular orbits at 1 AU, spread in longitude. The run lasts two years; the first half year lets the
+# largest-drift bodies settle into their steady drift before the fit.
 
-AU_PER_YR_TO_M_PER_S = swiftest.constants.AU2M / swiftest.constants.YR2S
 sizes_m = np.logspace(-5, 4, 28)
-sizes = sizes_m / swiftest.constants.AU2M
+sizes = sizes_m * u.m
 ntr = sizes.size
 names = [f"T{i:02d}" for i in range(ntr)]
-gmtiny = GM_SUN * 1e-9
+gmtiny = 1e-9 * u.Msun
 
 with tempfile.TemporaryDirectory() as tmpdir:
     sim = swiftest.Simulation(
         simdir=f"{tmpdir}/drift",
         integrator="symba",
         extensions=["lipad"],
-        tstop=2.0,
-        dt=0.01,
+        tstop=2.0 * u.yr,
+        dt=0.01 * u.yr,
         istep_out=5,
         dump_cadence=0,
         gmtiny=gmtiny,
         general_relativity=False,
         verbose=False,
     )
-    sim.lipad.set_parameter(gas_density0=RHO_G0, density_ps=RHO_P, nstat_ratio=3, collisional_damping=False, viscous_stirring=False)
+    sim.lipad.set_parameter(
+        gas_density0=RHO_G0,
+        density_ps=RHO_P,
+        nstat_ratio=3,
+        collisional_damping=False,
+        viscous_stirring=False,
+    )
     sim.add_solar_system_body("Sun")
     sim.add_body(
         name=names,
@@ -133,7 +144,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         e=np.zeros(ntr),
         inc=np.zeros(ntr),
         capm=np.linspace(0, 360, ntr, endpoint=False),
-        mass=np.full(ntr, 1e-15),
+        mass=np.full(ntr, 1e-15) * u.Msun,
         radius=sizes,
         radius_ps=sizes,
     )
@@ -142,7 +153,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
     t = data.time.values
     rcyl = np.hypot(data.rh.sel(name=names, space="x"), data.rh.sel(name=names, space="y")).values
     late = t >= 0.5
-    drift = np.array([np.polyfit(t[late], rcyl[i, late], 1)[0] for i in range(ntr)]) * AU_PER_YR_TO_M_PER_S
+    drift = np.array([np.polyfit(t[late], rcyl[i, late], 1)[0] for i in range(ntr)])
+    drift = (drift * u.au / u.yr).to_value(u.m / u.s)
 
     # %%
     # Run the Settling Experiment
@@ -150,14 +162,14 @@ with tempfile.TemporaryDirectory() as tmpdir:
     # Four grains, from 1 cm to 1 m, start at rest relative to the gas 0.5 scale heights above the midplane. The 1 cm grain
     # moves at its terminal velocity, and the others with their drift cut into substeps.
     settle_m = np.array([0.01, 0.1, 0.3, 1.0])
-    settle = settle_m / swiftest.constants.AU2M
+    settle = settle_m * u.m
     z0 = 0.5 * ZS0
     sim2 = swiftest.Simulation(
         simdir=f"{tmpdir}/settle",
         integrator="symba",
         extensions=["lipad"],
-        tstop=3.0,
-        dt=0.005,
+        tstop=3.0 * u.yr,
+        dt=0.005 * u.yr,
         istep_out=4,
         dump_cadence=0,
         gmtiny=gmtiny,
@@ -174,7 +186,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         name=snames,
         rh=[[np.cos(p), np.sin(p), z0] for p in np.linspace(0, 2 * np.pi, settle.size, endpoint=False)],
         vh=[[-vgas * np.sin(p), vgas * np.cos(p), 0.0] for p in np.linspace(0, 2 * np.pi, settle.size, endpoint=False)],
-        mass=np.full(settle.size, 1e-15),
+        mass=np.full(settle.size, 1e-15) * u.Msun,
         radius=settle,
         radius_ps=settle,
     )
@@ -200,13 +212,13 @@ def eom(_, y, s):
 
 
 z_ref = []
-for s, p in zip(settle, np.linspace(0, 2 * np.pi, settle.size, endpoint=False), strict=True):
+for s, p in zip(settle.to_value(u.au), np.linspace(0, 2 * np.pi, settle.size, endpoint=False), strict=True):
     y0 = [np.cos(p), np.sin(p), z0, -vgas * np.sin(p), vgas * np.cos(p), 0.0]
     sol = solve_ivp(eom, (0, t2[-1]), y0, method="Radau", t_eval=t2, rtol=1e-10, atol=1e-13, args=(s,))
     z_ref.append(sol.y[2])
 
-theory = np.array([steady_drift(s) for s in sizes])
-v_theory, st = theory[:, 0] * AU_PER_YR_TO_M_PER_S, theory[:, 1]
+theory = np.array([steady_drift(s) for s in sizes.to_value(u.au)])
+v_theory, st = (theory[:, 0] * u.au / u.yr).to_value(u.m / u.s), theory[:, 1]
 err = np.abs(drift - v_theory) / np.abs(v_theory)
 print(f"Peak drift speed: {-drift.min():.1f} m/s (theory {-v_theory.min():.1f} m/s, eta v_K)")
 print(f"Largest relative difference from steady-state theory: {err.max():.1e}")
@@ -222,7 +234,7 @@ ax = axes[0]
 fine = np.logspace(-5, 4, 300)
 ax.loglog(
     fine,
-    [-steady_drift(s / swiftest.constants.AU2M)[0] * AU_PER_YR_TO_M_PER_S for s in fine],
+    (-np.array([steady_drift(s)[0] for s in (fine * u.m).to_value(u.au)]) * u.au / u.yr).to_value(u.m / u.s),
     "k-",
     lw=1.5,
     label="Steady-state theory",

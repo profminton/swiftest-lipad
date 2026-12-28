@@ -95,6 +95,7 @@ submodule(lipad) s_lipad_collide
    !!
    !!    Wetherill, G. W., 1990. Comparison of analytical and physical modeling of planetesimal accumulation. Icarus 88,
    !!    336-354.
+   use omp_tuning, only: omp_tuning_nthreads
    use swiftest
    implicit none
 
@@ -150,6 +151,10 @@ contains
       real(DP),                   intent(in)    :: dt
          !! Time interval covered by this application of the operator
       ! Internals
+      integer(I8B), parameter :: WORK_PER_BODY = 400_I8B
+         !! Work of one body in the parallel loop, in pair units (280-700 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, npl
       integer(I8B) :: step_word
       integer(I8B), dimension(2) :: key
@@ -182,7 +187,9 @@ contains
          sini(i) = lipad_collide_sine_inclination(pl%rh(:, i), pl%vh(:, i))
       end do
 
-      !$omp parallel do default(shared) schedule(dynamic) private(i)
+      nthr = 1
+      !$ nthr = omp_tuning_nthreads(WORK_PER_BODY * int(npl, I8B))
+      !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(dynamic) private(i)
       do i = 1, npl
          call collide_one(self, nbody_system, pl, param, i, dt, fac, key, step_word, sini, dv(:, i), tcell(i), lkicked(i), mps(i), &
                           mps_comp(i), lsize(i), frac(i), dmx(:, i), lmx_reset(i))
@@ -269,6 +276,10 @@ contains
       real(DP),                   intent(in)    :: dt
          !! Time interval covered by this application of the operator
       ! Internals
+      integer(I8B), parameter :: WORK_PER_TRACER = 2000_I8B
+         !! Work of one tracer in the parallel loop, in pair units (about 2200 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, n, k, nt, npl, isub
       integer(I8B) :: step_word
       integer(I8B), dimension(2) :: key
@@ -367,7 +378,9 @@ contains
          end if
 
          ! The collisions of every tracer against the state at the start of the substep
-         !$omp parallel do default(shared) schedule(dynamic) private(n)
+         nthr = 1
+         !$ nthr = omp_tuning_nthreads(WORK_PER_TRACER * int(nt, I8B))
+         !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(dynamic) private(n)
          do n = 1, nt
             gain(n) = grow_one(n)
          end do
