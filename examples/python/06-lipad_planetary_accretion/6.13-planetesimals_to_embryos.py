@@ -214,7 +214,10 @@ plt.show()
 # ------------------
 # Eccentricity against semimajor axis at every output. The color of a tracer is the radius of the planetesimals it
 # stands for, and that of a sub-embryo or embryo its own radius. A marker's area grows with the body's mass, so the
-# bodies that outgrow their tracers stand out among the tracers, which all have the same mass.
+# bodies that outgrow their tracers stand out among the tracers, which all have the same mass. Planetesimals ground
+# below 1 km take the color at the bottom of the scale.
+
+from matplotlib.colors import LogNorm  # noqa: E402
 
 fig_anim, ax = plt.subplots(figsize=(8, 4.5), constrained_layout=True)
 ax.grid(alpha=0.25)
@@ -222,8 +225,9 @@ animation = swiftest.visualize.element_scatter(
     sim,
     "a",
     "e",
+    animate=True,
     color_by="radius_ps",
-    norm="log",
+    norm=LogNorm(1.0, 3e3),  # km
     color_label="Radius (km)",
     max_size=12.0,
     xlim=(A_IN - 0.05, (A_OUT if rundir is None else GALLERY["a_out"]) + 0.05),  # the disk, without the giant planets

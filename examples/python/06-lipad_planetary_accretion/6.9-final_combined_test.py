@@ -251,12 +251,24 @@ for t in SNAPSHOTS:
 # ------------------
 # Eccentricity against semimajor axis every 500 years, as in the animation of Figure 13 of the paper. The color of a
 # tracer is the radius of the planetesimals it stands for, and that of a sub-embryo its own radius. A marker's area
-# grows with the body's mass, so the sub-embryos stand out among the tracers, which all have the same mass.
+# grows with the body's mass, so the sub-embryos stand out among the tracers, which all have the same mass. The color
+# scale starts at the smallest fragment, 10 m: dust tracers, whose planetesimals have ground below it, take its color.
+
+from matplotlib.colors import LogNorm  # noqa: E402
 
 fig_anim, ax = plt.subplots(figsize=(8, 4.5), constrained_layout=True)
 ax.grid(alpha=0.25)
 animation = swiftest.visualize.element_scatter(
-    sim, "a", "e", color_by="radius_ps", norm="log", color_label="Radius (km)", max_size=12.0, xlim=(0.89, 1.11), ax=ax
+    sim,
+    "a",
+    "e",
+    animate=True,
+    color_by="radius_ps",
+    norm=LogNorm(1e-2, 2e3),  # km
+    color_label="Radius (km)",
+    max_size=12.0,
+    xlim=(0.89, 1.11),
+    ax=ax,
 )
 
 # %%
