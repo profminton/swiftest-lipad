@@ -216,6 +216,7 @@ module base
       logical :: lfigure_response = .false.
          !! Some bodies with an attitude deform in response to their spin and the tides (swiftest_figure_deform). Set when
          !! the initial conditions give one a relaxation time
+      integer(I4B) :: nfacet_state = 0
       integer(I4B) :: nfigure_mode = 0
          !! The most relaxation modes of any figure that responds, which sets the width of the deformation columns of the
          !! frames (swiftest_figure)
@@ -235,6 +236,10 @@ module base
          !! length of the step, dt
       logical :: ltides         = .false.
          !! Include tidal dissipation
+      logical :: lfacet_radiation_request = .true.
+         !! FACET_RADIATION: resolve photon forces and torques on the illuminated rotating meshes wherever they apply
+      logical :: lfacet_radiation = .false.
+         !! Whether the run resolves them: FACET_RADIATION, resolved against the run by swiftest_facet_radiation_resolve
       logical :: lradiation     = .false.
          !! Include radiation pressure and Poynting-Robertson drag from the luminous bodies, on the massive bodies and on the
          !! test particles that have a size
@@ -289,7 +294,7 @@ module base
          !! output frame
       logical           :: lringmoons           = .false.
          !! RINGMOONS: a Ringmoons ring and seeds ride on the system as an add-on, under SyMBA or under IAS15 with
-         !! CHK_CLOSE. The integrator names ringmoons and ringmoons-symba are aliases of SyMBA that turn it on
+         !! CHK_CLOSE
       logical           :: lringmoons_conversions = .false.
          !! RINGMOONS_CONVERSIONS: seeds that grow past MIN_GMFRAG become massive bodies, and bodies that are too small or
          !! inside the rigid Roche limit become seeds. Without the keyword this is on whenever MIN_GMFRAG is positive
@@ -382,6 +387,8 @@ module base
          !! Logs the output to file instead of displaying it on the terminal
 
       ! Future features not implemented or in development
+      logical :: lbyorp = .false.
+         !! Apply the prescribed body-frame BYORP recoil of massive secondaries
       logical :: lyorp      = .false.
          !! Turn on YORP effect
       logical :: lyarkovsky_pl = .false.
@@ -920,7 +927,7 @@ module base
          character(*), parameter :: SUCCESS_MSG = '(/, "Normal termination of Swiftest (version ", A, ")")'
          character(*), parameter :: FAIL_MSG    = '(/, "Terminating Swiftest (version ", A, ") due to error!")'
          character(*), parameter :: USAGE_MSG = '("Usage: swiftest <param.yaml> [style]", /, "or: swiftest ' // &
-                                                '<whm|helio|rmvs|symba|ringmoons|ringmoons-symba|tu|tu4|ias15> ' // &
+                                                '<whm|helio|rmvs|symba|tu|tu4|ias15> ' // &
                                                 '<paramfile> [{progress}|classic|quiet]")'
          character(*), parameter :: HELP_MSG  = USAGE_MSG
          integer(I4B) :: iu
