@@ -19,6 +19,7 @@ from . import (
     extensions,
     lipad,  # registers the LIPAD extension
     ringmoons,  # registers the ringmoons extension
+    spice,
     visualize,  # matplotlib is imported only when a plot is drawn
 )
 from ._solver import SolverError, SolverWarning

@@ -43,13 +43,14 @@ the tracers through dynamical friction and planetesimal-driven migration, and it
 The cumulative mass distribution is compared with the direct SyMBA integration of the 4000 bodies shown in Figure 12 of
 the paper. The run takes about ten minutes.
 
-.. GENERATED FROM PYTHON SOURCE LINES 27-35
+.. GENERATED FROM PYTHON SOURCE LINES 27-36
 
 .. code-block:: Python
 
 
     import tempfile
 
+    import astropy.units as u
     import matplotlib.pyplot as plt
     import numpy as np
 
@@ -62,44 +63,44 @@ the paper. The run takes about ten minutes.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 36-39
+.. GENERATED FROM PYTHON SOURCE LINES 37-40
 
 Units and the Planetesimals
 ---------------------------
-Units are AU, solar masses and years.
+Units are AU, solar masses and years; the masses below are converted to solar masses.
 
-.. GENERATED FROM PYTHON SOURCE LINES 39-68
+.. GENERATED FROM PYTHON SOURCE LINES 40-69
 
 .. code-block:: Python
 
 
-    AU_CM = 1.495978707e13
-    MSUN_G = 1.98847e33
-    RHO = 2.0 * AU_CM**3 / MSUN_G  # 2 g/cm^3
-    MMIN, MMAX, SLOPE = 2e23 / MSUN_G, 2e24 / MSUN_G, 2.6  # mass range and dN/dm ~ m^-SLOPE
+    RHO = 2.0 * u.g / u.cm**3
+    MMIN, MMAX = (np.array([2e23, 2e24]) * u.g).to_value(u.M_sun)  # mass range
+    SLOPE = 2.6  # dN/dm ~ m^-SLOPE
     NBODY, NTRACER = 4000, 425
     SNAPSHOTS = [0, 500, 5000, 10000]
 
 
     def body_masses():
         """The masses of the 4000 bodies: the midpoints of 4000 equal steps in the cumulative number distribution."""
-        u = (np.arange(NBODY) + 0.5) / NBODY
+        q = (np.arange(NBODY) + 0.5) / NBODY
         p = 1 - SLOPE
-        return (MMIN**p + u * (MMAX**p - MMIN**p)) ** (1 / p)
+        return (MMIN**p + q * (MMAX**p - MMIN**p)) ** (1 / p)
 
 
     def tracer_planetesimals():
         """The planetesimal mass of each tracer: the midpoints of NTRACER equal steps in the cumulative mass distribution,
         so that each tracer carries the same mass.
         """
-        u = (np.arange(NTRACER) + 0.5) / NTRACER
+        q = (np.arange(NTRACER) + 0.5) / NTRACER
         p = 2 - SLOPE
-        return (MMIN**p + u * (MMAX**p - MMIN**p)) ** (1 / p)
+        return (MMIN**p + q * (MMAX**p - MMIN**p)) ** (1 / p)
 
 
     MTOT = body_masses().sum()
     MTR = MTOT / NTRACER
-    print(f"Total mass {MTOT / 3.0034896e-6:.3f} Earth masses; tracer mass {MTR * MSUN_G:.2e} g")
+    MTR_G = (MTR * u.M_sun).to_value(u.g)  # tracer mass in grams, for the plots
+    print(f"Total mass {(MTOT * u.M_sun).to_value(u.M_earth):.3f} Earth masses; tracer mass {MTR_G:.2e} g")
 
 
 
@@ -114,14 +115,14 @@ Units are AU, solar masses and years.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 69-73
+.. GENERATED FROM PYTHON SOURCE LINES 70-74
 
 The LIPAD Run
 -------------
 Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its whole mass is promoted to a sub-embryo.
 ``mass_embryo`` is set high so that, as in the paper, every body that grows stays a sub-embryo.
 
-.. GENERATED FROM PYTHON SOURCE LINES 73-134
+.. GENERATED FROM PYTHON SOURCE LINES 74-135
 
 .. code-block:: Python
 
@@ -161,7 +162,7 @@ Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its who
             omega=rng.uniform(0, 360, NTRACER),
             capm=rng.uniform(0, 360, NTRACER),
             mass=np.full(NTRACER, MTR),
-            radius=np.full(NTRACER, (3 * MTR / (4 * np.pi * RHO)) ** (1 / 3)),
+            radius=np.full(NTRACER, ((3 * MTR * u.M_sun / (4 * np.pi * RHO)) ** (1 / 3)).to_value(u.km)) * u.km,
             mass_ps=rng.permutation(tracer_planetesimals()),
         )
         sim.run()
@@ -180,7 +181,7 @@ Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its who
         """
         ok = np.isfinite(mass_out[:, k]) & (mass_out[:, k] > 0) & ~is_cb
         sub = ok & (gm_out[:, k] >= gmtiny)
-        m = np.where(sub, mass_out[:, k], mps_out[:, k])[ok] * MSUN_G
+        m = (np.where(sub, mass_out[:, k], mps_out[:, k])[ok] * u.M_sun).to_value(u.g)
         num = np.where(sub, 1.0, mass_out[:, k] / mps_out[:, k])[ok]
         order = np.argsort(-m)
         return m[order], np.cumsum(num[order]), sub[ok][order]
@@ -193,7 +194,7 @@ Tracers sit just below ``gmtiny``, so a tracer whose planetesimals reach its who
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 135-140
+.. GENERATED FROM PYTHON SOURCE LINES 136-141
 
 The Direct N-body Integration
 -----------------------------
@@ -201,7 +202,7 @@ The cumulative mass distributions of the direct SyMBA integration of the 4000 bo
 Levison et al. (2012), digitized from the figure (good to about 5% in m and N).
 fmt: off
 
-.. GENERATED FROM PYTHON SOURCE LINES 140-176
+.. GENERATED FROM PYTHON SOURCE LINES 141-177
 
 .. code-block:: Python
 
@@ -248,17 +249,17 @@ fmt: off
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 177-179
+.. GENERATED FROM PYTHON SOURCE LINES 178-180
 
 Results
 -------
 
-.. GENERATED FROM PYTHON SOURCE LINES 179-209
+.. GENERATED FROM PYTHON SOURCE LINES 180-210
 
 .. code-block:: Python
 
 
-    m0 = body_masses()[::-1] * MSUN_G
+    m0 = (body_masses()[::-1] * u.M_sun).to_value(u.g)
     fig, axes = plt.subplots(2, 2, figsize=(11, 8), sharex=True, sharey=True, constrained_layout=True)
     for ax, t in zip(axes.flat, SNAPSHOTS, strict=True):
         k = int(np.argmin(np.abs(t_out - t)))
@@ -269,7 +270,7 @@ Results
             ax.plot(*SYMBA_FIG12[t], "-", color="#d62728", lw=1.5, label="SyMBA, 4000 bodies (LDT12 Fig. 12)")
         ax.step(m, n, where="post", color="k", lw=1.5, label="Swiftest-LIPAD")
         ax.plot(m[sub], n[sub], "o", color="k", ms=4, label="sub-embryos")
-        ax.axvline(MTR * MSUN_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
+        ax.axvline(MTR_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_xlim(1e23, 3e25)
@@ -301,14 +302,14 @@ Results
  .. code-block:: none
 
     t =      0 yr  bodies  4000.0  sub-embryos   0  largest 1.99e+24 g
-    t =    500 yr  bodies  3856.3  sub-embryos   2  largest 3.86e+24 g
-    t =   5000 yr  bodies  3507.8  sub-embryos  12  largest 1.16e+25 g
-    t =  10000 yr  bodies  3399.3  sub-embryos  13  largest 1.16e+25 g
+    t =    500 yr  bodies  3861.3  sub-embryos   1  largest 3.86e+24 g
+    t =   5000 yr  bodies  3541.5  sub-embryos  11  largest 1.93e+25 g
+    t =  10000 yr  bodies  3404.3  sub-embryos  13  largest 3.47e+25 g
 
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 210-215
+.. GENERATED FROM PYTHON SOURCE LINES 211-216
 
 The Distribution in Motion
 --------------------------
@@ -316,7 +317,7 @@ The same distribution at every output, a hundred years apart, as in the animatio
 faint curve is the initial distribution of the 4000 bodies, and the red curve is the latest SyMBA distribution of
 Figure 12 that the run has reached.
 
-.. GENERATED FROM PYTHON SOURCE LINES 215-249
+.. GENERATED FROM PYTHON SOURCE LINES 216-250
 
 .. code-block:: Python
 
@@ -328,7 +329,7 @@ Figure 12 that the run has reached.
     (symba_line,) = ax.plot([], [], "-", color="#d62728", lw=1.5, label="SyMBA (LDT12 Fig. 12)")
     (lipad_line,) = ax.step([], [], where="post", color="k", lw=1.5, label="Swiftest-LIPAD")
     (sub_points,) = ax.plot([], [], "o", color="k", ms=4, label="sub-embryos")
-    ax.axvline(MTR * MSUN_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
+    ax.axvline(MTR_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
     ax.set(xscale="log", yscale="log", xlim=(1e23, 3e25), ylim=(1, 5000), xlabel="Mass (g)", ylabel="N(>m)")
     ax.grid(alpha=0.25)
     title = ax.set_title("")
@@ -369,7 +370,7 @@ Figure 12 that the run has reached.
 
 
 
-.. GENERATED FROM PYTHON SOURCE LINES 250-260
+.. GENERATED FROM PYTHON SOURCE LINES 251-261
 
 The distributions of the two codes agree while the bodies are tracers, which the statistical routines alone evolve.
 Once bodies reach the tracer mass and become sub-embryos, they can grow only by whole tracers, so they pile up at one
@@ -382,7 +383,7 @@ References:
 - Levison, H. F., Duncan, M. J., Thommes, E., 2012. A Lagrangian integrator for planetary accretion and dynamics
   (LIPAD). AJ 144, 119.
 
-.. GENERATED FROM PYTHON SOURCE LINES 260-262
+.. GENERATED FROM PYTHON SOURCE LINES 261-263
 
 .. code-block:: Python
 
@@ -398,7 +399,7 @@ References:
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (6 minutes 31.902 seconds)
+   **Total running time of the script:** (6 minutes 29.036 seconds)
 
 
 .. _sphx_glr_download_auto_examples_06-lipad_planetary_accretion_6.8-accretion_with_velocity_evolution.py:

@@ -30,6 +30,8 @@ run about ten minutes.
 
 import tempfile
 
+import astropy.constants as const
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.spatial import cKDTree
@@ -39,19 +41,15 @@ import swiftest
 # %%
 # Units and the Planetesimals
 # ---------------------------
-# Units are AU, solar masses and years.
+# Units are AU, solar masses and years; the masses, radii and densities of the paper are given as astropy Quantities,
+# which Swiftest converts.
 
-AU_CM = 1.495978707e13
-MSUN_G = 1.98847e33
-MEARTH = 3.0034896e-6  # solar masses
-GM_SUN = 4 * np.pi**2
-S_FRAG = 1e5 / AU_CM  # smallest fragment, 1 km; smaller fragments are dust
+S_FRAG = 1 * u.km  # smallest fragment; smaller fragments are dust
 
 
-def density(radius_km, mass_g):
-    """Bulk density, in solar masses per cubic AU, of a sphere of the given radius and mass."""
-    s = radius_km * 1e5 / AU_CM
-    return mass_g / MSUN_G / (4 / 3 * np.pi * s**3)
+def density(radius, mass):
+    """Bulk density of a sphere of the given radius and mass."""
+    return (mass / (4 / 3 * np.pi * radius**3)).to(u.g / u.cm**3)
 
 
 def orbits(n, a, e_rms, i_rms, rng):
@@ -66,10 +64,9 @@ def orbits(n, a, e_rms, i_rms, rng):
     }
 
 
-def run_lipad(tmpdir, mtot, ntracer, radius_km, rho, a, e_rms, i_rms, tstop, dt, tstep_out, seed):
+def run_lipad(tmpdir, mtot, ntracer, radius, rho, a, e_rms, i_rms, tstop, dt, tstep_out, seed):
     """A ring of tracers whose planetesimals only collide."""
-    s = radius_km * 1e5 / AU_CM
-    m_ps = 4 / 3 * np.pi * rho * s**3
+    m_ps = 4 / 3 * np.pi * rho * radius**3
     sim = swiftest.Simulation(
         simdir=tmpdir,
         integrator="symba",
@@ -78,7 +75,7 @@ def run_lipad(tmpdir, mtot, ntracer, radius_km, rho, a, e_rms, i_rms, tstop, dt,
         dt=dt,
         tstep_out=tstep_out,
         dump_cadence=0,
-        gmtiny=GM_SUN * 1.0001 * mtot / ntracer,  # every tracer stays below the N-body threshold
+        gmtiny=1.0001 * mtot / ntracer,  # every tracer stays below the N-body threshold
         general_relativity=False,
         collision_model="merge",
         seed=seed,  # the collisions are random; a fixed seed makes the run repeatable
@@ -101,9 +98,9 @@ def run_lipad(tmpdir, mtot, ntracer, radius_km, rho, a, e_rms, i_rms, tstop, dt,
     sim.add_body(
         name=[f"T{i:05d}" for i in range(ntracer)],
         **orbits(ntracer, a, e_rms, i_rms, np.random.default_rng(seed[1])),
-        mass=np.full(ntracer, mtot / ntracer),
-        radius=np.full(ntracer, s),
-        mass_ps=np.full(ntracer, m_ps),
+        mass=np.repeat(mtot / ntracer, ntracer),
+        radius=np.repeat(radius, ntracer),
+        mass_ps=np.repeat(m_ps, ntracer),
     )
     sim.run()
     data = sim.to_xarray("data")
@@ -115,7 +112,7 @@ def run_lipad(tmpdir, mtot, ntracer, radius_km, rho, a, e_rms, i_rms, tstop, dt,
 # --------
 # 2000 tracers, each standing for about 11,000 planetesimals of 30 km.
 
-GRIND = {"mtot": 1.3 * MEARTH, "radius_km": 30.0, "rho": 3.0 * AU_CM**3 / MSUN_G, "a": (2.25, 2.75)}  # 3 g/cm^3
+GRIND = {"mtot": 1.3 * u.M_earth, "radius": 30.0 * u.km, "rho": 3.0 * u.g / u.cm**3, "a": (2.25, 2.75)}
 GRIND.update({"e_rms": 0.2, "i_rms": 0.0075})
 
 
@@ -130,7 +127,7 @@ def collision_rate(case, nsample=400_000, nprobe=4000, eps=0.0075, seed=0):
     ecc_anom = mean.copy()
     for _ in range(30):
         ecc_anom -= (ecc_anom - e * np.sin(ecc_anom) - mean) / (1 - e * np.cos(ecc_anom))
-    n = np.sqrt(GM_SUN / a**3)
+    n = np.sqrt((const.G * const.M_sun).to_value(u.AU**3 / u.yr**2) / a**3)
     denom = 1 - e * np.cos(ecc_anom)
     pq = [a * (np.cos(ecc_anom) - e), a * np.sqrt(1 - e**2) * np.sin(ecc_anom)]
     vpq = [-a * n * np.sin(ecc_anom) / denom, a * n * np.sqrt(1 - e**2) * np.cos(ecc_anom) / denom]
@@ -148,9 +145,8 @@ def collision_rate(case, nsample=400_000, nprobe=4000, eps=0.0075, seed=0):
 
     r, v = rotate(*pq), rotate(*vpq)
     tree = cKDTree(r)
-    s = case["radius_km"] * 1e5 / AU_CM
-    m_ps = 4 / 3 * np.pi * case["rho"] * s**3
-    nreal = case["mtot"] / m_ps
+    s = case["radius"].to_value(u.AU)
+    nreal = (case["mtot"] / (4 / 3 * np.pi * case["rho"] * case["radius"] ** 3)).to_value(u.one)
     rates = []
     for i in rng.choice(nsample, nprobe, replace=False):
         near = [j for j in tree.query_ball_point(r[i], eps) if j != i]
@@ -161,7 +157,7 @@ def collision_rate(case, nsample=400_000, nprobe=4000, eps=0.0075, seed=0):
 
 with tempfile.TemporaryDirectory() as tmpdir:
     t_g, mass_g, mps_g, rps_g = run_lipad(tmpdir, ntracer=2000, tstop=50000.0, dt=2.5, tstep_out=1000.0, seed=[7, 8], **GRIND)
-frac_left = np.nansum(np.where(rps_g >= S_FRAG, mass_g, 0.0), axis=0) / GRIND["mtot"]
+frac_left = np.nansum(np.where(rps_g >= S_FRAG.to_value(u.AU), mass_g, 0.0), axis=0) / GRIND["mtot"].to_value(u.Msun)
 rate = collision_rate(GRIND)
 print(f"Grinding: collision rate {rate:.2e} per year; mass left after {t_g[-1]:.0f} years {frac_left[-1]:.3f}")
 
@@ -188,7 +184,7 @@ ax.legend()
 # ------------------------
 # 20,000 tracers, each standing for about 320 planetesimals of 50 km and :math:`1.5 \times 10^{21}` g.
 
-GROW = {"mtot": 1.6 * MEARTH, "radius_km": 50.0, "rho": density(50.0, 1.5e21), "a": (2.0, 3.0)}
+GROW = {"mtot": 1.6 * u.M_earth, "radius": 50.0 * u.km, "rho": density(50.0 * u.km, 1.5e21 * u.g), "a": (2.0, 3.0)}
 GROW.update({"e_rms": 0.01, "i_rms": 0.005})
 SNAPSHOTS = [2000, 10000, 50000, 200000]
 
@@ -198,7 +194,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
 
 def cumulative(k):
     """Cumulative number of planetesimals N(>m) in output frame k."""
-    m = mps_c[:, k] * MSUN_G
+    m = (mps_c[:, k] * u.Msun).to_value(u.g)
     num = mass_c[:, k] / mps_c[:, k]
     ok = np.isfinite(m) & (m > 0)
     order = np.argsort(-m[ok])
@@ -259,7 +255,7 @@ for ax, t in zip(axes.flat, SNAPSHOTS, strict=True):
     m, n = cumulative(k)
     ax.step(m, n, where="post", color="k", lw=1.5, label="Swiftest-LIPAD")
     ax.plot(*MBNL09_FIG5[t], "-", color="#d62728", lw=1.5, label="MBNL09 code (LDT12 Fig. 5)")
-    ax.plot(m_line, GROW["mtot"] / 20000 * MSUN_G / m_line, "-", color="#17becf", lw=1, label="one tracer")
+    ax.plot(m_line, (GROW["mtot"] / 20000).to_value(u.g) / m_line, "-", color="#17becf", lw=1, label="one tracer")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlim(1e13, 1e23)

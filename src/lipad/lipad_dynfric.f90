@@ -49,6 +49,7 @@ submodule(lipad) s_lipad_dynfric
    !! test). Each bin k then pulls the body's velocity toward its own flow w_k at the rate c_k = a_k / |v - w_k|, so the
    !! velocity relaxes toward the rate-weighted flow \( \sum c_k w_k / \sum c_k \) at the rate \( \sum c_k \), the exact
    !! solution for rates held fixed over the step; with one flow this is the decay above.
+   use omp_tuning, only: omp_tuning_nthreads
    use swiftest
    implicit none
 
@@ -73,6 +74,10 @@ contains
       real(DP),                   intent(in)    :: dt
          !! Time interval covered by this application of the operator
       ! Internals
+      integer(I8B), parameter :: WORK_PER_BODY = 150_I8B
+         !! Work of one body in the parallel loop, in pair units (70-260 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, k, npl
       real(DP), dimension(:,:), allocatable :: dv, dlzk
       real(DP), dimension(:),   allocatable :: dlz
@@ -93,7 +98,9 @@ contains
 
       allocate(dv(NDIM, npl), dlzk(self%disk%nbin_s, npl), tir(npl), lkicked(npl))
 
-      !$omp parallel do default(shared) schedule(dynamic) private(i)
+      nthr = 1
+      !$ nthr = omp_tuning_nthreads(WORK_PER_BODY * int(npl, I8B))
+      !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(dynamic) private(i)
       do i = 1, npl
          call dynfric_one(self, nbody_system, pl, param, i, dt, fac, dv(:, i), tir(i), dlzk(:, i), lkicked(i))
       end do

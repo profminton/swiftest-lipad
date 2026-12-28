@@ -48,6 +48,7 @@ submodule(lipad) s_lipad_gas
    !!    Laibe, G., Price, D.J., 2014. Dusty gas with one fluid. MNRAS 440, 2136-2146.
    !!
    !! Adapted from LIPAD routines a_drag1, dragcoef, and drift_one_drag (Levison, Duncan & Thommes 2012; swift_lipadBC.f).
+   use omp_tuning, only: omp_tuning_nthreads
    use swiftest
    integer(I4B), parameter :: STREAM_TURB_STAT  = 7
       !! Event stream of the random number counter for turbulent kicks in the statistical step
@@ -218,6 +219,10 @@ contains
       real(DP),                   intent(in)    :: t
          !! Simulation time
       ! Internals
+      integer(I8B), parameter :: WORK_PER_BODY = 100_I8B
+         !! Work of one body in the parallel loop, in pair units (70-230 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       real(DP), parameter :: STOKES_TERMINAL_MAX = 0.1_DP
          !! Largest Stokes number for the terminal velocity approximation
       integer(I4B) :: i, npl
@@ -238,7 +243,9 @@ contains
       gas = self%lipad_param
       GMcb = nbody_system%cb%Gmass
       dt_stat = gas%nstat_ratio * param%dt
-      !$omp parallel do default(shared) schedule(static) &
+      nthr = 1
+      !$ nthr = omp_tuning_nthreads(WORK_PER_BODY * int(npl, I8B))
+      !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(static) &
       !$omp private(i, rho_g, cs, mfp, vgas, lgas, s, rho_p, lsize, rate, ts, omega)
       do i = 1, npl
          if (pl%status(i) == INACTIVE) cycle
@@ -374,6 +381,10 @@ contains
       real(DP),                   intent(in)    :: t
          !! Simulation time
       ! Internals
+      integer(I8B), parameter :: WORK_PER_BODY = 100_I8B
+         !! Work of one body in the parallel loop, in pair units (110-120 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, npl
       real(DP) :: fac, GMcb, s, rho_p, vphi, vr
       logical :: lsize
@@ -389,7 +400,10 @@ contains
       if (fac <= 0.0_DP) return
       gas = self%lipad_param
       GMcb = nbody_system%cb%Gmass
-      !$omp parallel do default(shared) schedule(static) private(i, s, rho_p, lsize, vphi, vr)
+      nthr = 1
+      !$ nthr = omp_tuning_nthreads(WORK_PER_BODY * int(npl, I8B))
+      !$omp parallel do num_threads(nthr) if(nthr > 1) &
+      !$omp default(shared) schedule(static) private(i, s, rho_p, lsize, vphi, vr)
       do i = 1, npl
          if (pl%status(i) == INACTIVE) cycle
          if ((pl%lipad_class(i) /= LIPAD_CLASS_TRACER) .and. (pl%lipad_class(i) /= LIPAD_CLASS_DUST)) cycle
@@ -434,6 +448,10 @@ contains
       real(DP),                   intent(in)    :: dt
          !! Time interval over which drag acts
       ! Internals
+      integer(I8B), parameter :: WORK_PER_BODY = 100_I8B
+         !! Work of one body in the parallel loop, in pair units (5-170 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, npl
       real(DP) :: fac, GMcb, rho_g, cs, mfp, s, rho_p, umag
       real(DP), dimension(NDIM) :: vgas, u
@@ -455,7 +473,9 @@ contains
 
       gas = self%lipad_param
       GMcb = nbody_system%cb%Gmass
-      !$omp parallel do default(shared) schedule(static) &
+      nthr = 1
+      !$ nthr = omp_tuning_nthreads(WORK_PER_BODY * int(npl, I8B))
+      !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(static) &
       !$omp private(i, rho_g, cs, mfp, vgas, lgas, s, rho_p, lsize, u, umag)
       do i = 1, npl
          dv(:, i) = 0.0_DP
@@ -623,6 +643,10 @@ contains
       real(DP),                   intent(in)    :: dt
          !! Time interval over which Type I acts
       ! Internals
+      integer(I8B), parameter :: WORK_PER_PAIR = 25_I8B
+         !! Work of one body pair in the parallel loop, in pair units (about 24 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, j, npl
       real(DP) :: fac, GMcb, Gm, rcyl, sgn, ca, a, e, q, zs, h, sigma, spow, mu, mud, omega, ta, te, ti, erat, rlim
       real(DP) :: dgap, drepul
@@ -649,7 +673,9 @@ contains
       GMcb = nbody_system%cb%Gmass
       spow = gas%gas_density_index - gas%gas_flare
       lbig(1:npl) = (pl%status(1:npl) /= INACTIVE) .and. (pl%Gmass(1:npl) >= param%GMTINY)
-      !$omp parallel do default(shared) schedule(static) &
+      nthr = 1
+      !$ nthr = omp_tuning_nthreads(WORK_PER_PAIR * int(npl, I8B) * (1 + count(lbig(1:npl))))
+      !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(static) &
       !$omp private(i, j, k, Gm, rcyl, sgn, ca, a, e, q, zs, h, sigma, mu, mud, omega, ta, te, ti, erat, rlim, acc) &
       !$omp private(dgap, drepul, lingap)
       do i = 1, npl
@@ -1146,6 +1172,14 @@ contains
       real(DP),                     intent(in)    :: dt
          !! Stepsize
       ! Internals
+      integer(I8B), parameter :: WORK_TERMINAL = 10_I8B
+         !! Work of one terminal-velocity body in the parallel loop, in pair units (about 10 in the gallery examples)
+      integer(I8B), parameter :: WORK_SUBCYCLE = 3000_I8B
+         !! Work of one subcycled body in the parallel loop, in pair units (1700-13000 in the gallery examples)
+      integer(I8B) :: nterm
+         !! Number of coupled bodies in the terminal-velocity regime
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, j, npl, nemb, id
       integer(I8B) :: step_word
       integer(I8B), dimension(2) :: key
@@ -1210,7 +1244,10 @@ contains
                   end if
                end do
             end if
-            !$omp parallel do default(shared) private(i) schedule(dynamic)
+            nterm = count(lcoupled(1:npl) .and. (self%drag_regime(1:npl) == LIPAD_DRAG_TERMINAL))
+            nthr = 1
+            !$ nthr = omp_tuning_nthreads(WORK_TERMINAL * nterm + WORK_SUBCYCLE * (count(lcoupled(1:npl)) - nterm))
+            !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) private(i) schedule(dynamic)
             do i = 1, npl
                if (.not. lcoupled(i)) cycle
                select case(self%drag_regime(i))
@@ -1364,6 +1401,10 @@ contains
       real(DP),                   intent(in)    :: dt
          !! Step
       ! Internals
+      integer(I8B), parameter :: WORK_PER_BODY = 100_I8B
+         !! Work of one body in the parallel loop, in pair units (not measured: no gallery example sweeps dust)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: i, npl, ir, nr
       real(DP) :: fac, GMcb, rcyl, zs, zd, rho_g, cs, mfp, rho_d, area, s, m_ps
       real(DP), dimension(NDIM) :: vgas
@@ -1386,7 +1427,9 @@ contains
       allocate(dm(npl), iann(npl), total(nr), frac(nr))
       dm(:) = 0.0_DP
       iann(:) = 0
-      !$omp parallel do default(shared) schedule(static) &
+      nthr = 1
+      !$ nthr = omp_tuning_nthreads(WORK_PER_BODY * int(npl, I8B))
+      !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(static) &
       !$omp private(i, rcyl, ir, zs, zd, rho_g, cs, mfp, vgas, lvalid, area, rho_d, s, m_ps)
       do i = 1, npl
          if (pl%status(i) == INACTIVE) cycle

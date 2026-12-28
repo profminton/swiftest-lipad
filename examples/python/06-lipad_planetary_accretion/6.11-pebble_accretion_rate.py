@@ -39,6 +39,8 @@ everywhere else.
 
 import tempfile
 
+import astropy.constants as const
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.optimize import brentq
@@ -56,38 +58,40 @@ import swiftest
 # :math:`z_s`; the scale height is then :math:`H = z_s/\sqrt 2`, and the midplane density
 # :math:`\Sigma/(\sqrt\pi z_s) \propto r^{-9/4}`. (Reading :math:`h` as :math:`H` instead doubles the headwind
 # :math:`\eta v_K`, and moves the onset of pebble accretion up by more than an order of magnitude in mass, above the
-# 500 km planetesimals KL14 find growing.) The pebbles are 1.25 m across with a bulk density of 1 g/cm^3, which gives a
-# Stokes number close to 1 at 4.5 AU, where the drag is in the Stokes regime (the mean free path of the gas is 12 cm
-# there). They are 1% of the gas by mass, and turbulence keeps
+# 500 km planetesimals KL14 find growing.) The pebbles have a radius of 1.25 m and a bulk density of 1 g/cm^3,
+# which gives a Stokes number close to 1 at 4.5 AU, where the drag is in the Stokes regime (the mean free path of the
+# gas is 12 cm there). They are 1% of the gas by mass, and turbulence keeps
 # them in a layer whose midplane density equals that of the gas, as in KL14: a Gaussian of rms height
 # :math:`h_p = 0.01 H`. The turbulent diffusion of LIPAD_TURB_ALPHA holds a layer of rms height
-# :math:`h_p^2 = \alpha H^2/(6\tau)` (see the example on turbulence), which sets :math:`\alpha`.
+# :math:`h_p^2 = \alpha H^2/(6\tau)` (see the example on turbulence), which sets :math:`\alpha`. The theory works in the
+# simulation's units, so the quantities given in other units are converted to them for it.
 
-AU = float(swiftest.constants.AU2M)  # the constants are long doubles, which np.interp refuses on x86
-MSUN = float(swiftest.constants.MSun)
-MEARTH = float(swiftest.constants.MEarth) / MSUN
-GCC = 1e3 * AU**3 / MSUN  # 1 g/cm^3 in solar masses per AU^3
-GM = 4 * np.pi**2
+MEARTH = u.M_earth.to(u.Msun)
+GM = (const.G * const.M_sun).to_value(u.au**3 / u.yr**2)  # the simulation's G M_sun (sim.GU)
 GAMMA = 1.4  # adiabatic index of the gas (LIPAD_GAS_GAMMA)
-MFP_COEF = 8.85e-15 / (4 * np.pi**2)  # LIPAD's mean free path times gas density, in solar masses per AU^2
+# LIPAD's mean free path times gas density (molecular hydrogen), 8.85e-15 in its units of G M_sun / AU^2 with
+# G M_sun = 4 pi^2 AU^3/yr^2 and its solar mass of 1.98892e30 kg, here in solar masses per AU^2
+MFP_COEF = (8.85e-15 / (4 * np.pi**2) * 1.98892e30 * u.kg / u.au**2).to_value(u.Msun / u.au**2)
 
-SIGMA0 = 4500 * 10 * AU**2 / MSUN  # 4500 g/cm^2 at 1 AU
-ZS0 = 0.035
+SIGMA0 = 4500 * u.g / u.cm**2  # at 1 AU
+ZS0 = 0.035 * u.au
 FLARE = 1.25
 RHO_INDEX = 1 + FLARE
 RHO0 = SIGMA0 / (np.sqrt(np.pi) * ZS0)
-R0 = 4.5
-S_PEB = 1.25 / AU
-RHO_P = 1.0 * GCC
+R0 = 4.5  # AU
+S_PEB = 1.25 * u.m
+RHO_P = 1.0 * u.g / u.cm**3
 SOLIDS = 0.01
+sigma0, zs0, rho0 = SIGMA0.to_value(u.Msun / u.au**2), ZS0.to_value(u.au), RHO0.to_value(u.Msun / u.au**3)
+s_peb, rho_p = S_PEB.to_value(u.au), RHO_P.to_value(u.Msun / u.au**3)
 
 
 def gas(r):
     """Midplane density, adiabatic sound speed, pressure support and scale length of the gas, as in LIPAD."""
-    zs = ZS0 * r**FLARE
+    zs = zs0 * r**FLARE
     cs = np.sqrt(0.5 * GAMMA * GM / r) * zs / r
     eta = -0.5 * (zs / (np.sqrt(2) * r)) ** 2 * (2 * FLARE - 3 - RHO_INDEX)
-    return RHO0 * r**-RHO_INDEX, cs, eta, zs
+    return rho0 * r**-RHO_INDEX, cs, eta, zs
 
 
 def stopping_time(s, r, v):
@@ -100,13 +104,13 @@ def stopping_time(s, r, v):
         cd_fluid = 0.44 + 1.56 * mach**2
     else:
         cd_fluid = 2 * mach**2 + (1 - mach**2) * 24 * (1 + 0.15 * re**0.687) / re
-    return 8 * RHO_P * s / (3 * min(cd_fluid, cd_free) * rho * v)
+    return 8 * rho_p * s / (3 * min(cd_fluid, cd_free) * rho * v)
 
 
 rho_g, cs, eta, zs = gas(R0)
 omega, vk = np.sqrt(GM / R0**3), np.sqrt(GM / R0)
 H = zs / np.sqrt(2)
-TS = stopping_time(S_PEB, R0, eta * vk)
+TS = stopping_time(s_peb, R0, eta * vk)
 TAU = TS * omega
 HP = 0.01 * H
 ALPHA = 6 * TAU * (HP / H) ** 2
@@ -130,12 +134,12 @@ print(f"At {R0} AU: eta = {eta:.2e}, Stokes number of the pebbles = {TAU:.2f}, t
 MTR = 1e-11
 NTR = 3000
 RIN, ROUT = 4.2, 5.6
-TSTOP = 400.0
+TSTOP = 400.0  # yr
 TSPIN = 40.0  # spin-up of the pebble stream and of the embryos' first meals, left out of the rates
 RUNS = [np.array([1e-4, 3e-4, 1e-3]), np.array([3e-3, 1e-2, 3e-2]), np.array([0.1, 0.3]), np.array([1.0, 3.0, 10.0])]
 REPLICAS = [4, 4, 4, 1]
 
-sigma_r = SOLIDS * SIGMA0  # pebble surface density times r (Sigma ~ 1/r)
+sigma_r = SOLIDS * sigma0  # pebble surface density times r (Sigma ~ 1/r)
 scale = NTR * MTR / (2 * np.pi * sigma_r * (ROUT - RIN))
 flux = scale * 2 * np.pi * sigma_r * eta * np.sqrt(GM / ROUT)  # mass per year entering at ROUT
 rng = np.random.default_rng(2014)
@@ -155,12 +159,12 @@ def run(simdir, masses, replicas):
         simdir=simdir,
         integrator="symba",
         extensions=["lipad"],
-        tstop=TSTOP,
-        dt=0.05,
+        tstop=TSTOP * u.yr,
+        dt=0.05 * u.yr,
         istep_out=60,
         dump_cadence=0,
-        gmtiny=GM * 1e-10,
-        rmax=7.0,
+        gmtiny=1e-10 * u.Msun,
+        rmax=7.0 * u.au,
         general_relativity=False,
         seed=[14, 2014],
         verbose=False,
@@ -179,17 +183,18 @@ def run(simdir, masses, replicas):
         bondi=True,
         turbulence=True,
         turb_alpha=ALPHA,
-        radius_frag_min=1e-16,
-        radius_dust=1e-17,
-        rmin_disk=3.5,
-        rmax_disk=7.5,
-        gmembryo=GM * 1.0001e-10,
+        radius_frag_min=1e-16 * u.au,  # far below the pebbles, so that no pebble counts as a fragment or as dust
+        radius_dust=1e-17 * u.au,
+        rmin_disk=3.5 * u.au,
+        rmax_disk=7.5 * u.au,
+        gmembryo=1.0001e-10 * u.Msun,
         gen_file="gen.in",
-        gen_mass=MTR,
+        gen_mass=MTR * u.Msun,
     )
     sim.add_solar_system_body("Sun")
-    m = np.repeat(masses, replicas) * MEARTH
+    m = np.repeat(masses, replicas)
     rng.shuffle(m)
+    m = m * u.M_earth
     ne = m.size
     sim.add_body(
         name=[f"E{i:02d}" for i in range(ne)],
@@ -207,20 +212,20 @@ def run(simdir, masses, replicas):
         name=[f"P{i:05d}" for i in range(NTR)],
         rh=xv[:, :3],
         vh=xv[:, 3:],
-        mass=np.full(NTR, MTR),
-        radius=np.full(NTR, (3 * MTR / (4 * np.pi * RHO_P)) ** (1 / 3)),
-        radius_ps=np.full(NTR, S_PEB),
+        mass=np.full(NTR, MTR) * u.Msun,
+        radius=np.ones(NTR) * (3 * MTR * u.Msun / (4 * np.pi * RHO_P)) ** (1 / 3),
+        radius_ps=np.ones(NTR) * S_PEB,
     )
     # Adding bodies resets rmin to the radius of the central body, so it is set after the last one
-    sim.set_parameter(rmin=4.0)
+    sim.set_parameter(rmin=4.0 * u.au)
     sim.save()
     ngen = int(flux / MTR * TSTOP)
     tgen = np.sort(rng.uniform(0.0, TSTOP, ngen))
     xv = pebbles(ngen, ROUT)
     with (sim.simdir / "gen.in").open("w") as f:
-        f.write("# t  radius_ps  x y z vx vy vz\n")
+        f.write("# t  radius_ps  x y z vx vy vz\n")  # in the simulation's units
         for k in range(ngen):
-            f.write(" ".join(repr(float(x)) for x in [tgen[k], S_PEB, *xv[k]]) + "\n")
+            f.write(" ".join(repr(float(x)) for x in [tgen[k], s_peb, *xv[k]]) + "\n")
     sim.run()
     return sim.to_xarray("data")
 
@@ -278,7 +283,7 @@ def capture_radius(m, tau, ts):
 def mdot_kl14(m, sigp, hp):
     """KL14 Eq. 3: flux of the pebble layer through the disk of radius R_C, at least the embryo's own radius."""
     rc, vh = capture_radius(m, TAU, TS)
-    rc = max(rc, (3 * m / (4 * np.pi * RHO_P)) ** (1 / 3))
+    rc = max(rc, (3 * m / (4 * np.pi * rho_p)) ** (1 / 3))
     b = np.linspace(0.0, rc, 300)
     th = np.linspace(0.0, 2 * np.pi, 361)
     bb, tt = np.meshgrid(b, th, indexing="ij")
@@ -288,7 +293,7 @@ def mdot_kl14(m, sigp, hp):
 
 
 # Rates scaled to KL14's pebble density, and the theory for the measured layer of each set
-sig_kl14 = SOLIDS * SIGMA0 / R0
+sig_kl14 = SOLIDS * sigma0 / R0
 rate = np.array([c * MTR / (n * span) * sig_kl14 / sigp_all[k] for c, n, k in zip(captured, n_embryo, theory_scale, strict=True)])
 err = rate / np.sqrt(np.maximum(captured, 1))
 expect = np.array([mdot_kl14(m * MEARTH, sigp_all[k], hp_all[k]) for m, k in zip(mass, theory_scale, strict=True)])
@@ -316,7 +321,7 @@ good = np.isfinite(ratio) & (captured >= 5)
 
 def growth(radius_km, corrected):
     """Mass of an embryo of the given initial radius over 2000 years, by Euler steps of the rate."""
-    m = 4 / 3 * np.pi * (radius_km * 1e3 / AU) ** 3 * RHO_P
+    m = (4 / 3 * np.pi * (radius_km * u.km) ** 3 * RHO_P).to_value(u.Msun)
     times, masses = np.linspace(0.0, 2000.0, 2001), [m]
     for _ in times[1:]:
         f = 1.0

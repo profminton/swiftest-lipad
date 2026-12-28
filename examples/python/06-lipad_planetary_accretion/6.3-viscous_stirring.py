@@ -33,6 +33,7 @@ The four runs take a few minutes in all.
 
 import tempfile
 
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -41,29 +42,27 @@ import swiftest
 # %%
 # The Two Cases
 # -------------
-# Units are AU, solar masses and years. Each tracer stands for about four planetesimals, as in the paper.
+# Units are AU, solar masses and years; the masses and radii of the paper are given as astropy Quantities, which
+# Swiftest converts. Each tracer stands for about four planetesimals, as in the paper.
 
-MEARTH = 3.0034896e-6  # solar masses
-AU_KM = 1.495978707e8
-GM_SUN = 4 * np.pi**2
 TSTOP = 2000.0
 
 CASES = {
     "dispersion": {
         "title": "Dispersion-dominated (LDT12 Fig. 9)",
-        "mass": 0.26 * MEARTH,
+        "mass": 0.26 * u.M_earth,
         "nps": 800,
         "ntracer": 200,
-        "radius_km": 540.0,
+        "radius": 540.0 * u.km,
         "a": (0.94, 1.06),
         "rms0": 3e-5,
     },
     "shear": {
         "title": "Shear-dominated (LDT12 Fig. 10)",
-        "mass": 0.001 * MEARTH,
+        "mass": 0.001 * u.M_earth,
         "nps": 610,
         "ntracer": 152,
-        "radius_km": 93.0,
+        "radius": 93.0 * u.km,
         "a": (0.944, 1.056),
         "rms0": 1.2e-5,
     },
@@ -100,7 +99,7 @@ def rms_history(sim, names):
 
 
 def run_lipad(case, tmpdir):
-    s = case["radius_km"] / AU_KM
+    s = case["radius"]
     m_ps = case["mass"] / case["nps"]
     n = case["ntracer"]
     sim = swiftest.Simulation(
@@ -111,7 +110,7 @@ def run_lipad(case, tmpdir):
         dt=0.005,
         tstep_out=TSTOP / 40,
         dump_cadence=0,
-        gmtiny=GM_SUN * 1e-8,
+        gmtiny=1e-8 * u.Msun,
         general_relativity=False,
         seed=[2012, 34],  # the encounters are random; a fixed seed makes the run repeatable
         verbose=False,
@@ -134,9 +133,9 @@ def run_lipad(case, tmpdir):
     sim.add_body(
         name=names,
         **initial_orbits(case, n, np.random.default_rng(34)),
-        mass=np.full(n, case["mass"] / n),
-        radius=np.full(n, s),
-        mass_ps=np.full(n, m_ps),
+        mass=np.repeat(case["mass"] / n, n),
+        radius=np.repeat(s, n),
+        mass_ps=np.repeat(m_ps, n),
     )
     sim.run()
     return rms_history(sim, names)
@@ -167,8 +166,8 @@ def run_direct(case, tmpdir):
     sim.add_body(
         name=names,
         **initial_orbits(case, n, np.random.default_rng(340)),
-        mass=np.full(n, case["mass"] / n),
-        radius=np.full(n, case["radius_km"] / AU_KM / 100),
+        mass=np.repeat(case["mass"] / n, n),
+        radius=np.repeat(case["radius"] / 100, n),
     )
     sim.run()
     return rms_history(sim, names)

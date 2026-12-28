@@ -65,6 +65,7 @@ submodule(lipad) s_lipad_migrate
    !!
    !!    Minton, D.A., Levison, H.F., 2014. Planetary migration in a planetesimal disk: Why did Uranus and Neptune not
    !!       migrate? Icarus 232, 118-132.
+   use omp_tuning, only: omp_tuning_nthreads
    use swiftest
    implicit none
 
@@ -367,6 +368,10 @@ contains
       real(DP)                               :: deltaa
          !! Change in the semimajor axis
       ! Internals
+      integer(I8B), parameter :: WORK_PER_CLONE = 50000_I8B
+         !! Work of one clone in the parallel loop, in pair units (3e4-1.4e5 in the gallery examples)
+      integer(I4B) :: nthr
+         !! Threads for the parallel loop: 1 or the full team, by omp_tuning_nthreads
       integer(I4B) :: ntr, it, jt, nc, c, ic, itry, idraw, m
       integer(I4B), dimension(:), allocatable :: ctr_tr, ctr_clone, ctr_n, nclone_tr
       real(DP), dimension(:), allocatable :: dE
@@ -417,7 +422,9 @@ contains
          id_word = iand(int(pl%id(i), kind=I8B), 4294967295_I8B)
          allocate(dE(nc))
 
-         !$omp parallel do default(shared) schedule(dynamic) &
+         nthr = 1
+         !$ nthr = omp_tuning_nthreads(WORK_PER_CLONE * int(nc, I8B))
+         !$omp parallel do num_threads(nthr) if(nthr > 1) default(shared) schedule(dynamic) &
          !$omp private(ic, jt, mc, itry, idraw, m, u, prob, x, v, e_old, anew, enew, lok, wt)
          do ic = 1, nc
             dE(ic) = 0.0_DP

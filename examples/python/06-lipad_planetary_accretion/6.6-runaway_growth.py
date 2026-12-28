@@ -37,6 +37,7 @@ runs take about 10 seconds and a minute.
 
 import tempfile
 
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.special import gammaln, lambertw
@@ -46,15 +47,16 @@ import swiftest
 # %%
 # The Population and the Analytic Solution
 # -----------------------------------------
-# Units are AU, solar masses and years. With :math:`\gamma = 1 / (n_0 \, \mathrm{yr})`, :math:`\eta` is the time in
-# years.
+# Units are AU, solar masses and years; the planetesimal masses and sizes are given as astropy Quantities, which
+# Swiftest converts. With :math:`\gamma = 1 / (n_0 \, \mathrm{yr})`, :math:`\eta` is the time in years. Masses are
+# plotted in grams.
 
-AU_CM = 1.495978707e13
-MSUN_G = 1.98847e33
-M0_G = 1e6  # initial planetesimal mass (g)
+M0 = 1e6 * u.g  # initial planetesimal mass
+R0 = 40 * u.cm  # initial planetesimal radius
 N0 = 1e20  # initial number of planetesimals
-MTOT_G = N0 * M0_G
-RHO = M0_G / (4 / 3 * np.pi * 40.0**3) * AU_CM**3 / MSUN_G  # 40 cm for 1e6 g, in solar masses per cubic AU
+MTOT = N0 * M0
+RHO = M0 / (4 / 3 * np.pi * R0**3)
+M0_G, MTOT_G = M0.to_value(u.g), MTOT.to_value(u.g)
 
 
 def log_nk(k, eta):
@@ -111,9 +113,7 @@ def gel_fraction(eta):
 
 def run_lipad(tmpdir, ntracer, tstop, seed):
     """Returns eta, the planetesimal masses of the tracers (g; NaN once promoted) and the promoted mask."""
-    mtr = MTOT_G / ntracer / MSUN_G
-    m0 = M0_G / MSUN_G
-    s0 = (3 * m0 / (4 * np.pi * RHO)) ** (1 / 3)
+    mtr = MTOT / ntracer
     rng = np.random.default_rng(seed[1])
     sim = swiftest.Simulation(
         simdir=tmpdir,
@@ -128,18 +128,18 @@ def run_lipad(tmpdir, ntracer, tstop, seed):
         seed=seed,  # the collisions are random; a fixed seed makes the run repeatable
         verbose=False,
     )
-    sim.set_parameter(gmtiny=sim.GU * mtr * (1 + 1e-9), verbose=False)
+    sim.set_parameter(gmtiny=mtr * (1 + 1e-9), verbose=False)
     sim.lipad.set_parameter(
         nstat_ratio=1,
         density_ps=RHO,
-        radius_frag_min=0.1 * s0,
+        radius_frag_min=0.1 * R0,
         collisional_damping=False,
         viscous_stirring=False,
         dynamical_friction=False,
         fragmentation=False,
         collision_kernel="PRODUCT",
-        kernel_gamma=1 / N0,
-        kernel_mass0=m0,
+        kernel_gamma=1 / (N0 * u.yr),
+        kernel_mass0=M0,
         rmin_disk=0.5,
         rmax_disk=1.5,
     )
@@ -152,15 +152,15 @@ def run_lipad(tmpdir, ntracer, tstop, seed):
         capom=rng.uniform(0, 360, ntracer),
         omega=rng.uniform(0, 360, ntracer),
         capm=rng.uniform(0, 360, ntracer),
-        mass=np.full(ntracer, mtr),
-        radius=np.full(ntracer, s0),
-        mass_ps=np.full(ntracer, m0),
+        mass=np.repeat(mtr, ntracer),
+        radius=np.repeat(R0, ntracer),
+        mass_ps=np.repeat(M0, ntracer),
     )
     sim.run()
     data = sim.to_xarray("data")
     tracers = data.sel(name=[n for n in data.name.values if n.startswith("T")])
     promoted = (tracers.Gmass >= sim.param["GMTINY"]).values.T
-    mps = np.where(promoted, np.nan, tracers.mass_ps.values.T * MSUN_G)
+    mps = np.where(promoted, np.nan, (tracers.mass_ps.values.T * u.Msun).to_value(u.g))
     return data.time.values, mps, promoted
 
 
@@ -280,8 +280,8 @@ for ax in (ax1, ax2):
 # The mass distribution of the tracers follows Wetherill's solution down to the cyan line, where a single tracer
 # stands for more bodies than the distribution holds, at every :math:`\eta`, and the mass-weighted mean follows
 # :math:`m_0/(1-\eta)` until the runaway nears. The largest tracers lie between the largest analytic body and the
-# largest mass a tracer can resolve, and the runaway (the first promotion) comes at :math:`\eta \approx 1.01` with
-# 5000 tracers and :math:`\eta \approx 0.96` with 1000. Levison et al. found :math:`\eta = 1.05` and 1.09 with
+# largest mass a tracer can resolve, and the runaway (the first promotion) comes at :math:`\eta \approx 1.02` with
+# 5000 tracers and :math:`\eta \approx 0.94` with 1000. Levison et al. found :math:`\eta = 1.05` and 1.09 with
 # LIPAD, a 5-9% delay that they traced to the tracer resolution; in both codes the onset moves toward
 # :math:`\eta = 1` as the number of tracers grows. With 1000 tracers, each of :math:`10^{23}` g, the tail of the
 # distribution near the runaway mass is held by only a few tracers, so the first of them to break away does so early

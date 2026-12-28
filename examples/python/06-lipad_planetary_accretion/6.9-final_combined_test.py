@@ -22,6 +22,7 @@ a sub-embryo counts one. The run takes about an hour.
 
 import tempfile
 
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -30,16 +31,18 @@ import swiftest
 # %%
 # Units and the Planetesimals
 # ---------------------------
-# Units are AU, solar masses and years.
+# Units are AU, solar masses and years; the masses below are converted to solar masses.
 
-AU_CM = 1.495978707e13
-MSUN_G = 1.98847e33
-RHO = 2.0 * AU_CM**3 / MSUN_G  # 2 g/cm^3
-NREAL, MPS, NTRACER = 8.3e8, 4.8e18 / MSUN_G, 1000
+RHO = 2.0 * u.g / u.cm**3
+NREAL, MPS, NTRACER = 8.3e8, (4.8e18 * u.g).to_value(u.M_sun), 1000
 SNAPSHOTS = [1000, 5000, 10000, 50000]
 MTOT = NREAL * MPS
 MTR = MTOT / NTRACER
-print(f"Total mass {MTOT / 3.0034896e-6:.3f} Earth masses; each tracer stands for {NREAL / NTRACER:.2e} planetesimals")
+MTR_G = (MTR * u.M_sun).to_value(u.g)  # tracer mass in grams, for the plots
+print(
+    f"Total mass {(MTOT * u.M_sun).to_value(u.M_earth):.3f} Earth masses; "
+    f"each tracer stands for {NREAL / NTRACER:.2e} planetesimals"
+)
 
 # %%
 # The LIPAD Run
@@ -68,9 +71,9 @@ sim.set_parameter(gmtiny=sim.GU * MTR * (1 + 1e-7))
 sim.lipad.set_parameter(
     mass_embryo=1e-3,
     density_ps=RHO,
-    radius_frag_min=10e2 / AU_CM,  # 10 m
+    radius_frag_min=10 * u.m,
     migration=False,
-    gas_density0=1.18e-9 * AU_CM**3 / MSUN_G,
+    gas_density0=1.18e-9 * u.g / u.cm**3,
     gas_density_index=2.25,
     gas_scale_height0=0.05,
     gas_flare=1.25,
@@ -89,7 +92,7 @@ sim.add_body(
     omega=rng.uniform(0, 360, NTRACER),
     capm=rng.uniform(0, 360, NTRACER),
     mass=np.full(NTRACER, MTR),
-    radius=np.full(NTRACER, (3 * MTR / (4 * np.pi * RHO)) ** (1 / 3)),
+    radius=np.full(NTRACER, ((3 * MTR * u.M_sun / (4 * np.pi * RHO)) ** (1 / 3)).to_value(u.km)) * u.km,
     mass_ps=np.full(NTRACER, MPS),
 )
 sim.run()
@@ -108,7 +111,7 @@ def cumulative(k):
     """
     ok = np.isfinite(mass_out[:, k]) & (mass_out[:, k] > 0) & ~is_cb
     sub = ok & (gm_out[:, k] >= gmtiny)
-    m = np.where(sub, mass_out[:, k], mps_out[:, k])[ok] * MSUN_G
+    m = (np.where(sub, mass_out[:, k], mps_out[:, k])[ok] * u.M_sun).to_value(u.g)
     num = np.where(sub, 1.0, mass_out[:, k] / mps_out[:, k])[ok]
     order = np.argsort(-m)
     return m[order], np.cumsum(num[order]), sub[ok][order]
@@ -227,7 +230,7 @@ for ax, t in zip(axes.flat, SNAPSHOTS, strict=True):
     ax.plot(*LIPAD_FIG14[t], "--", color="0.45", lw=1.5, label="LIPAD (legacy), LDT12 Fig. 14")
     ax.step(m, n, where="post", color="k", lw=1.5, label="Swiftest-LIPAD")
     ax.plot(m[sub], n[sub], "o", color="k", ms=4, label="sub-embryos")
-    ax.axvline(MTR * MSUN_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
+    ax.axvline(MTR_G, color="#17becf", lw=1.5, label="tracer mass (promotion)")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlim(1e13, 1e27)

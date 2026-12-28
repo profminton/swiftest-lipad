@@ -38,6 +38,8 @@ each N-body step :math:`\Delta t`, the net effect of the kicks over it.
 
 import tempfile
 
+import astropy.constants as const
+import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -50,23 +52,24 @@ import swiftest
 # :math:`\rho_g = 1.4 \times 10^{-9} \, \mathrm{g\,cm^{-3}} \, (r / 1 \, \mathrm{AU})^{-2.75}`, Gaussian in height,
 # :math:`\rho_g \propto \exp(-z^2/z_s^2)`, with :math:`z_s = 0.047 \, \mathrm{AU} \, (r / 1 \, \mathrm{AU})^{1.25}`, so the
 # scale height is :math:`H = z_s / \sqrt{2}` and the isothermal sound speed :math:`c_s = H \Omega`. The grains have a
-# density of 3 g/cm^3.
+# density of 3 g/cm^3. The theory works in the simulation's units, so the densities and the grain radius are converted
+# to them for it.
 
-GCC = 1e3 * swiftest.constants.AU2M**3 / swiftest.constants.MSun  # 1 g/cm^3 in solar masses per AU^3
-RHO_G0 = 1.4e-9 * GCC
-RHO_P = 3.0 * GCC
-ZS0 = 0.047
-GM_SUN = 4 * np.pi**2
+RHO_G0 = 1.4e-9 * u.g / u.cm**3
+RHO_P = 3.0 * u.g / u.cm**3
+S = 1 * u.cm
+rho_g0, rho_p, s = RHO_G0.to_value(u.Msun / u.au**3), RHO_P.to_value(u.Msun / u.au**3), S.to_value(u.au)
+ZS0 = 0.047  # AU
+GM_SUN = (const.G * const.M_sun).to_value(u.au**3 / u.yr**2)  # the simulation's G M_sun (sim.GU)
 OMEGA = np.sqrt(GM_SUN)  # at 1 AU, per year
 H = ZS0 / np.sqrt(2)
-S = 0.01 / swiftest.constants.AU2M  # 1 cm
 V_TH = np.sqrt(8 / np.pi) * H * OMEGA
-ST = OMEGA * RHO_P * S / (RHO_G0 * V_TH)
+ST = OMEGA * rho_p * s / (rho_g0 * V_TH)
 print(f"Stokes number of the grains at 1 AU: {ST:.2e}")
 
 NTR = 200
 SIGMA0 = 0.01  # initial rms height, in AU
-TSTOP = 150.0
+TSTOP = 150 * u.yr
 ALPHAS = [0.0, 1e-4, 1e-3, 1e-2]
 
 # %%
@@ -90,17 +93,18 @@ with tempfile.TemporaryDirectory() as tmpdir:
             integrator="symba",
             extensions=["lipad"],
             tstop=TSTOP,
-            dt=0.05,
+            dt=0.05 * u.yr,
             istep_out=30,
             dump_cadence=0,
-            gmtiny=GM_SUN * 1e-9,
+            gmtiny=1e-9 * u.Msun,
             general_relativity=False,
             seed=[15, 2015],
             verbose=False,
         )
         lipad = {"gas_density0": RHO_G0, "density_ps": RHO_P, "nstat_ratio": 3, "collisional_damping": False}
         lipad |= {"viscous_stirring": False, "dynamical_friction": False, "migration": False, "short_tstop": True}
-        lipad |= {"radius_frag_min": 1e-16, "radius_dust": 1e-17}
+        # Far below the grains, so that no grain counts as a fragment or as dust
+        lipad |= {"radius_frag_min": 1e-16 * u.au, "radius_dust": 1e-17 * u.au}
         if alpha > 0:
             lipad |= {"turbulence": True, "turb_alpha": alpha}
         sim.lipad.set_parameter(**lipad)
@@ -113,9 +117,9 @@ with tempfile.TemporaryDirectory() as tmpdir:
             capom=capom,
             omega=np.zeros(NTR),
             capm=capm,
-            mass=np.full(NTR, 1e-12),
-            radius=np.full(NTR, S),
-            radius_ps=np.full(NTR, S),
+            mass=np.full(NTR, 1e-12) * u.Msun,
+            radius=np.ones(NTR) * S,
+            radius_ps=np.ones(NTR) * S,
         )
         sim.run()
         data = sim.to_xarray("data")
