@@ -1442,39 +1442,6 @@ contains
    end subroutine lipad_util_fill_pl
 
 
-   module subroutine lipad_util_resize_pl(self, nnew)
-      !! author: David A. Minton
-      !!
-      !! Checks the current size of a LIPAD massive body object against the requested size and resizes it if it is too small.
-      implicit none
-      ! Arguments
-      class(lipad_pl), intent(inout) :: self
-         !! LIPAD massive body object
-      integer(I4B),    intent(in)    :: nnew
-         !! New size needed
-
-      call util_resize(self%lipad_class, nnew)
-      call util_resize(self%drag_regime, nnew)
-      call util_resize(self%tstop, nnew)
-      call util_resize(self%lz_pending, nnew)
-      call util_resize(self%dust_growth, nnew)
-      call util_resize(self%mxfer_frac, nnew)
-      call lipad_util_resize_rows(self%mxfer_dm, nnew)
-      call util_resize(self%mass_ps, nnew)
-      call util_resize(self%mass_ps_comp, nnew)
-      call util_resize(self%radius_ps, nnew)
-      call util_resize(self%migr_count, nnew)
-      call util_resize(self%migr_accel, nnew)
-      call lipad_util_resize_rows(self%migr_dadt, nnew)
-      call util_resize(self%emfrag_partner, nnew)
-      call util_resize(self%emfrag_mass, nnew)
-      call util_resize(self%emfrag_radius_ps, nnew)
-      call util_resize(self%emfrag_q, nnew)
-
-      call symba_util_resize_pl(self, nnew)
-
-      return
-   end subroutine lipad_util_resize_pl
 
 
    module subroutine lipad_util_sort_pl(self, sortby, ascending)
@@ -1979,6 +1946,38 @@ contains
 
       return
    end subroutine lipad_addon_body_counts
+
+
+   module subroutine lipad_addon_swarm_bodies(self, nbody_system, lswarm, radius_member)
+      !! author: David A. Minton
+      !!
+      !! Marks the tracers and dust tracers as swarms: each stands for many planetesimals of radius radius_ps, not for one
+      !! coherent body. Embryos and sub-embryos are coherent bodies, and so are bodies not classified yet.
+      implicit none
+      ! Arguments
+      class(lipad_addon),                   intent(in)    :: self
+         !! LIPAD add-on
+      class(swiftest_nbody_system), target, intent(in)    :: nbody_system
+         !! Swiftest nbody system object
+      logical,  dimension(:),               intent(inout) :: lswarm
+         !! For each massive body, whether it is a swarm
+      real(DP), dimension(:),               intent(inout) :: radius_member
+         !! For each swarm, the radius of the planetesimals it stands for
+      ! Internals
+      integer(I4B) :: i
+
+      select type(pl => nbody_system%pl)
+      class is (lipad_pl)
+         if (.not. (allocated(pl%lipad_class) .and. allocated(pl%radius_ps))) return
+         do i = 1, min(pl%nbody, size(lswarm))
+            if ((pl%lipad_class(i) /= LIPAD_CLASS_TRACER) .and. (pl%lipad_class(i) /= LIPAD_CLASS_DUST)) cycle
+            lswarm(i) = .true.
+            radius_member(i) = pl%radius_ps(i)
+         end do
+      end select
+
+      return
+   end subroutine lipad_addon_swarm_bodies
 
 
    module subroutine lipad_addon_prepare_snapshot(self, nbody_system, param)

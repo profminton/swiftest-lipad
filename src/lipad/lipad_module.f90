@@ -488,8 +488,6 @@ module lipad
          !! Appends elements from one structure to another
       procedure :: fill              => lipad_util_fill_pl
          !! "Fills" bodies from one object into another depending on the results of a mask (uses the UNPACK intrinsic)
-      procedure :: resize            => lipad_util_resize_pl
-         !! Checks the current size of a LIPAD body against the requested size and resizes it if it is too small
       procedure :: sort              => lipad_util_sort_pl
          !! Sorts body arrays by a sortable component
       procedure :: rearrange         => lipad_util_sort_rearrange_pl
@@ -691,6 +689,8 @@ module lipad
          !! Deallocates all allocatables
       procedure :: body_counts      => lipad_addon_body_counts
          !! Counts the embryos, sub-embryos, tracers, and dust tracers, for the run's status report
+      procedure :: swarm_bodies     => lipad_addon_swarm_bodies
+         !! Marks the tracers and dust tracers as swarms of planetesimals of radius radius_ps
       procedure :: prepare_snapshot => lipad_addon_prepare_snapshot
          !! Takes the evolving LIPAD_* keys (restart_keys) into the frame's copy of the add-on
       procedure :: output_streams   => lipad_io_output_streams
@@ -1583,13 +1583,6 @@ module lipad
             !! Logical array of bodies to merge into the keeps
       end subroutine lipad_util_fill_pl
 
-      module subroutine lipad_util_resize_pl(self, nnew)
-         implicit none
-         class(lipad_pl), intent(inout) :: self
-            !! LIPAD massive body object
-         integer(I4B),    intent(in)    :: nnew
-            !! New size needed
-      end subroutine lipad_util_resize_pl
 
       module subroutine lipad_util_sort_pl(self, sortby, ascending)
          implicit none
@@ -1648,6 +1641,18 @@ module lipad
          integer(I8B),           dimension(:), allocatable, intent(out) :: counts
             !! Number of massive bodies of each class
       end subroutine lipad_addon_body_counts
+
+      module subroutine lipad_addon_swarm_bodies(self, nbody_system, lswarm, radius_member)
+         implicit none
+         class(lipad_addon),                   intent(in)    :: self
+            !! LIPAD add-on
+         class(swiftest_nbody_system), target, intent(in)    :: nbody_system
+            !! Swiftest nbody system object
+         logical,  dimension(:),               intent(inout) :: lswarm
+            !! For each massive body, whether it is a swarm
+         real(DP), dimension(:),               intent(inout) :: radius_member
+            !! For each swarm, the radius of the planetesimals it stands for
+      end subroutine lipad_addon_swarm_bodies
 
       module subroutine lipad_addon_prepare_snapshot(self, nbody_system, param)
          implicit none
