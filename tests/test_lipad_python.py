@@ -19,7 +19,7 @@ pytest.importorskip("pyarrow")
 
 import swiftest  # noqa: E402
 from swiftest import io  # noqa: E402
-from swiftest.lipad import LIPAD_SETTINGS  # noqa: E402
+from swiftest.lipad import LipadExtension  # noqa: E402
 
 GMTINY = 1e-9 * 4 * np.pi**2  # G * 1e-9 solar masses, in AU^3 / y^2
 
@@ -66,10 +66,73 @@ def test_lipad_set_parameter_writes_keys(tmp_path):
 
 def test_lipad_set_parameter_rejects_bad_values(tmp_path):
     sim = _sim(tmp_path / "sim")
-    with pytest.raises(ValueError, match="LIPAD_DUST"):
+    with pytest.raises(ValueError, match="dust must be one of"):
         sim.lipad.set_parameter(dust="keep")
     with pytest.raises(ValueError, match="mass_embryo or gmembryo"):
         sim.lipad.set_parameter(mass_embryo=1e-7, gmembryo=1e-6)
+
+
+def test_lipad_settings_take_quantities(tmp_path):
+    """Settings with units take astropy Quantities, converted to the simulation's units (AU, y, solar masses here)."""
+    u = pytest.importorskip("astropy.units")
+    from astropy import constants
+
+    sim = _sim(tmp_path / "sim")
+    out = sim.lipad.set_parameter(
+        gas_density0=1e-9 * u.g / u.cm**3,
+        rmax_disk=9.0e12 * u.m,
+        radius_dust=30 * u.um,
+        gas_tdecay=1 * u.Myr,
+        qstar_b=0.5 * u.erg * u.cm**3 / u.g**2,
+        mass_embryo=0.01 * u.M_earth,
+        nbin_s=30,
+    )
+    expected = {
+        "LIPAD_GAS_DENSITY0": (1e-9 * u.g / u.cm**3).to_value(u.Msun / u.au**3),
+        "LIPAD_RMAX_DISK": (9.0e12 * u.m).to_value(u.au),
+        "LIPAD_RADIUS_DUST": (30 * u.um).to_value(u.au),
+        "LIPAD_GAS_TDECAY": 1e6,
+        "LIPAD_QSTAR_B": (0.5 * u.erg * u.cm**3 / u.g**2).to_value(u.au**5 / u.Msun / u.yr**2),
+        "LIPAD_GMEMBRYO": (constants.G * 0.01 * u.M_earth).to_value(u.au**3 / u.yr**2),
+    }
+    for key, value in expected.items():
+        assert out[key] == pytest.approx(value, rel=1e-12), key
+    assert out["LIPAD_NBIN_S"] == 30
+    with pytest.raises(ValueError):
+        sim.lipad.set_parameter(rmax_disk=1 * u.s)  # wrong dimension
+    # A plain mass_embryo is in the simulation's mass unit
+    assert sim.lipad.set_parameter(mass_embryo=1e-7)["LIPAD_GMEMBRYO"] == pytest.approx(sim.GU * 1e-7)
+
+
+def test_lipad_values_follow_the_units(tmp_path):
+    """The planetesimal sizes of add_body take Quantities, and rescale_units converts them and the settings."""
+    u = pytest.importorskip("astropy.units")
+    sim = _sim(tmp_path / "sim")
+    sim.lipad.set_parameter(rmax_disk=60 * u.au, density_ps=2 * u.g / u.cm**3)
+    sim.add_body(name="T", a=1.5, mass=1e-12, radius=1e-9, mass_ps=1e18 * u.kg, radius_ps=10 * u.km)
+    tracer = sim.init_cond.isel(time=0).sel(name="T")
+    assert tracer.mass_ps.item() == pytest.approx((1e18 * u.kg).to_value(u.Msun), rel=1e-12)
+    assert tracer.radius_ps.item() == pytest.approx((10 * u.km).to_value(u.au), rel=1e-12)
+    sim.rescale_units(MU="kg", DU="m", TU="s")
+    tracer = sim.init_cond.isel(time=0).sel(name="T")
+    assert tracer.mass_ps.item() == pytest.approx(1e18, rel=1e-12)
+    assert tracer.radius_ps.item() == pytest.approx(1e4, rel=1e-12)
+    assert sim.param["LIPAD_RMAX_DISK"] == pytest.approx((60 * u.au).to_value(u.m), rel=1e-12)
+    assert sim.param["LIPAD_DENSITY_PS"] == pytest.approx(2000.0, rel=1e-12)
+
+
+def test_lipad_reads_fortran_exponents(tmp_path):
+    """A LIPAD value written as 1.5D-3 in the parameter file is read as a number."""
+    sim = _sim(tmp_path / "sim")
+    sim.lipad.set_parameter(radius_dust=2e-12)
+    sim.save()
+    param_file = sim.simdir / "param.yaml"
+    text = param_file.read_text()
+    lines = [line for line in text.splitlines() if line.strip().startswith("radius_dust:")]
+    assert len(lines) == 1, text
+    param_file.write_text(text.replace(lines[0], lines[0].split(":")[0] + ": 1.5D-12"))
+    again = swiftest.Simulation(simdir=sim.simdir, read_param=True, verbose=False)
+    assert again.param["LIPAD_RADIUS_DUST"] == pytest.approx(1.5e-12)
 
 
 def test_every_setting_has_a_key():
@@ -82,7 +145,7 @@ def test_every_setting_has_a_key():
         line = line.strip()
         if line.startswith('case("LIPAD_'):
             fortran_keys.add(line.split('"')[1])
-    assert {key for key, _, _ in LIPAD_SETTINGS.values()} == fortran_keys
+    assert {p.key for p in LipadExtension.settings().values()} == fortran_keys
 
 
 def test_planetesimal_sizes_round_trip(tmp_path):

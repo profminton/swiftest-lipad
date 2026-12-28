@@ -110,7 +110,7 @@ def test_add_and_remove(tmp_path):
     assert "LIPAD_NSTAT_RATIO" not in sim.param
     with pytest.raises(KeyError, match="Available extensions"):
         sim.add_extension("nonesuch")
-    with pytest.raises(TypeError, match="Unknown LIPAD parameter"):
+    with pytest.raises(TypeError, match="Unknown lipad setting"):
         sim.add_extension("lipad", rmin_disc=0.8)
 
 
