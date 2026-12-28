@@ -253,6 +253,11 @@ for t in SNAPSHOTS:
 # tracer is the radius of the planetesimals it stands for, and that of a sub-embryo its own radius. A marker's area
 # grows with the body's mass, so the sub-embryos stand out among the tracers, which all have the same mass. The color
 # scale starts at the smallest fragment, 10 m: dust tracers, whose planetesimals have ground below it, take its color.
+# The dust tracers all lie on a flat line at an eccentricity of about 0.0034. The grains they stand for are so small that
+# they move with the gas, which pressure support keeps a fraction :math:`\eta \approx 0.0017` slower than Keplerian.
+# A body that moves at that speed along a circle is at the aphelion of an orbit with :math:`e \approx 2\eta`, so this
+# is the eccentricity of the gas's own motion, not of the dust being stirred. :math:`\eta` grows as :math:`r^{1/2}` in
+# this disk, so the line hardly rises across it.
 
 from matplotlib.colors import LogNorm  # noqa: E402
 
