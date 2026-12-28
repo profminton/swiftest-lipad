@@ -12,6 +12,8 @@ enabled extension, and LIPAD and Ringmoons stacked on one SyMBA run.
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 import pytest
 
 import swiftest
@@ -24,6 +26,53 @@ SPIN = 360.0 * 365.25 / 1.025957  # Mars's rotation rate, degrees / yr
 def _ring_settings(sim: swiftest.Simulation) -> dict:
     """A grid of 32 bins out to 4 Mars radii, of 25 cm particles."""
     return {"nbins": 32, "r_outer": 4.0, "particle_radius": 0.25 * sim.M2DU, "particle_density": 1500.0 * sim.KG2MU / sim.M2DU**3}
+
+
+def _stacked_sim(simdir: Path, tstop: float = 0.01) -> swiftest.Simulation:
+    """Mars with a light ring, under SyMBA with LIPAD and Ringmoons (with conversions) stacked, in Mars units."""
+    sim = swiftest.Simulation(
+        simdir=simdir,
+        integrator="symba",
+        extensions=["lipad", "ringmoons"],
+        **MARS_UNITS,
+        tstop=tstop,
+        dt=1e-4,
+        tstep_out=tstop / 4,
+        tide_model="CONSTANT_Q",
+        verbose=False,
+    )
+    sim.clean()
+    sim.lipad.set_parameter(rmin_disk=5.0, rmax_disk=20.0, verbose=False)
+    sim.ringmoons.set_parameter(conversions=True, verbose=False, **_ring_settings(sim))
+    sim.add_body(name="Mars", mass=1.0, radius=1.0, rh=[0, 0, 0], vh=[0, 0, 0], rot=[0, 0, SPIN], Ip=[0.366] * 3, k2=0.164, Q=99.5)
+    sim.add_ring(mass_distribution={"type": "powerlaw", "sigma0": 1e-12 * sim.KG2MU / sim.M2DU**2, "alpha": 0.0, "edge": 4.0})
+    return sim
+
+
+def _run(sim: swiftest.Simulation) -> None:
+    gm = sim.init_cond["Gmass"].values.ravel()[0]
+    sim.set_parameter(minimum_fragment_gmass=1e-8 * gm, gmtiny=1e-12 * gm, seed=1, verbose=False)
+    sim.run()
+
+
+def _final_bodies(sim: swiftest.Simulation) -> set[str]:
+    """The names of the central and massive bodies in the last output frame. Seeds have a mass but no position."""
+    final = sim.to_xarray("data").isel(time=-1)
+    body = np.isfinite(final.rh.sel(space="x").values) | (final.particle_type.values == swiftest.CB_TYPE_NAME)
+    return {str(n) for n, m, b in zip(final.name.values, final.mass.values, body, strict=True) if b and np.isfinite(m)}
+
+
+def _final_seeds(simdir: Path, min_mass: float) -> pa.RecordBatch:
+    """The seeds of the last output frame heavier than min_mass (a nearly massless ring spawns seeds of ~1e-22)."""
+    out = simdir / "data.swiftest"
+    with pa.OSFile(str(out / "frames.arrows"), "rb") as src:
+        frames = pa_ipc.open_stream(src).read_all()
+    with pa.OSFile(str(out / "seed_states.arrows"), "rb") as src:
+        seeds = pa_ipc.open_stream(src).read_all()
+    offset = frames["seed_offset"][-1].as_py()
+    nseed = frames["nseed"][-1].as_py()
+    batch = seeds.slice(offset, nseed).combine_chunks().to_batches()[0] if nseed > 0 else seeds.slice(0, 0)
+    return batch.filter(pa.compute.greater(batch["mass"], min_mass))
 
 
 def test_registered():
@@ -75,24 +124,10 @@ def test_integrator_must_be_compatible(tmp_path):
 
 def test_lipad_and_ringmoons_stack_on_symba(tmp_path: Path):
     """Both add-ons ride on one SyMBA run: both write their streams, the run reads back with both enabled and their
-    settings, and the numerical energy error stays at round-off over a short run.
+    settings, LIPAD's tracers outside the ring stay bodies, and the numerical energy error stays at round-off over a
+    short run.
     """
-    sim = swiftest.Simulation(
-        simdir=tmp_path / "sim",
-        integrator="symba",
-        extensions=["lipad", "ringmoons"],
-        **MARS_UNITS,
-        tstop=0.01,
-        dt=1e-4,
-        tstep_out=0.0025,
-        tide_model="CONSTANT_Q",
-        verbose=False,
-    )
-    sim.clean()
-    sim.lipad.set_parameter(rmin_disk=5.0, rmax_disk=20.0, verbose=False)
-    sim.ringmoons.set_parameter(conversions=True, verbose=False, **_ring_settings(sim))
-    sim.add_body(name="Mars", mass=1.0, radius=1.0, rh=[0, 0, 0], vh=[0, 0, 0], rot=[0, 0, SPIN], Ip=[0.366] * 3, k2=0.164, Q=99.5)
-    sim.add_ring(mass_distribution={"type": "powerlaw", "sigma0": 1e-12 * sim.KG2MU / sim.M2DU**2, "alpha": 0.0, "edge": 4.0})
+    sim = _stacked_sim(tmp_path / "sim")
     sim.add_body(name="Moon", a=6.0, e=0.0, inc=0.0, mass=1e-8, radius=3e-3, rot=[0, 0, 0], Ip=[0.4] * 3)
     sim.add_body(
         name=["T1", "T2"],
@@ -103,9 +138,11 @@ def test_lipad_and_ringmoons_stack_on_symba(tmp_path: Path):
         rot=[[0, 0, 0]] * 2,
         Ip=[[0.4] * 3] * 2,
     )
-    gm = sim.init_cond["Gmass"].values.ravel()[0]
-    sim.set_parameter(minimum_fragment_gmass=1e-8 * gm, gmtiny=1e-12 * gm, seed=1, verbose=False)
-    sim.run()
+    _run(sim)
+
+    # The tracers are swarms, outside the ring, so Ringmoons leaves them alone though they are far lighter than a fragment
+    assert _final_bodies(sim) == {"Mars", "Moon", "T1", "T2"}
+    assert _final_seeds(sim.simdir, min_mass=1e-15).num_rows == 0
 
     streams = {p.name for p in (sim.simdir / "data.swiftest").glob("*.arrows")}
     assert {"lipad_state.arrows", "ring_states.arrows", "seed_states.arrows"} <= streams
@@ -117,3 +154,31 @@ def test_lipad_and_ringmoons_stack_on_symba(tmp_path: Path):
     assert out.ringmoons.get_parameter("nbins", "conversions") == {"RINGMOONS_NBINS": 32, "RINGMOONS_CONVERSIONS": True}
     dE = out.to_xarray("data")["dE_numerical"].values
     assert np.all(np.abs(dE[np.isfinite(dE)]) < 1e-12)
+
+
+def test_tracers_enter_the_ring_by_planetesimal_size(tmp_path: Path):
+    """
+    A LIPAD tracer is a swarm of planetesimals of radius radius_ps, so Ringmoons takes it in by their size rather than
+    by its total mass: inside the rigid Roche limit (about 1.74 Mars radii for 1500 kg/m^3 ring particles) it becomes
+    ring material, between the limit and the ring's outer edge (4 Mars radii) it becomes ring material if its
+    planetesimals are no larger than the ring's 25 cm particles, and otherwise one seed with the tracer's mass.
+    """
+    sim = _stacked_sim(tmp_path / "sim", tstop=0.002)
+    m = 1e-13
+    sim.add_body(
+        name=["Inside", "Fine", "Coarse", "Outside"],
+        a=[1.3, 2.5, 3.0, 7.0],
+        e=[0.0] * 4,
+        mass=[m] * 4,
+        radius=[1e-5] * 4,
+        radius_ps=[100.0 * sim.M2DU, 0.1 * sim.M2DU, 100.0 * sim.M2DU, 100.0 * sim.M2DU],
+        rot=[[0, 0, 0]] * 4,
+        Ip=[[0.4] * 3] * 4,
+    )
+    _run(sim)
+
+    assert _final_bodies(sim) == {"Mars", "Outside"}
+    seeds = _final_seeds(sim.simdir, min_mass=1e-15)
+    assert seeds.num_rows == 1
+    np.testing.assert_allclose(seeds["mass"].to_numpy(), [m], rtol=1e-12)
+    assert abs(seeds["a"].to_numpy()[0] - 3.0) < 0.01
