@@ -221,7 +221,9 @@ seeds and bodies are all at the same time.
   design, so the mass threshold does not apply to it. It is handed to Ringmoons once its semimajor axis is inside the
   outer edge of the ring's grid, by the size of its members: where they are no larger than the ring particles, or
   inside the rigid Roche limit, its mass becomes ring material; otherwise it becomes one seed with its total mass, as if
-  its members had gathered into one body. Outside the ring a swarm does not feel the ring as one body.
+  its members had gathered into one body. Outside the ring a swarm does not feel the ring as one body. The gallery
+  example :ref:`A debris disk around a ringed Mars
+  <sphx_glr_auto_examples_06-lipad_planetary_accretion_6.14-lipad_and_ringmoons.py>` hands LIPAD tracers over this way.
 
 Set ``gmtiny`` to ``minimum_fragment_gmass`` to make every SyMBA body interact fully with the others. A smaller
 ``gmtiny`` makes the lighter bodies semi-interacting, as in SyMBA.
